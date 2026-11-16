@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# ═══════════════════════════════════════════════════════════════
+# 안드로이드 — 결제를 앱 안에서 끝내게 한다 (TaamPayNavPlugin 등록)
+#
+# 왜 필요한가 (2026-11-16 운영 보고)
+#   토스 결제창에서 카카오페이를 누르면 카카오 결제 페이지가 크롬으로 빠졌다.
+#   회원은 카카오톡에서 결제한 뒤 앱으로 돌아오는데 결제는 크롬에 남아 승인이 안 되고,
+#   크롬으로 가면 로그인이 안 돼 「로그인이 필요합니다」가 반복됐다.
+#   native/android/TaamPayNavPlugin.java 가 결제 흐름 전체를 앱 WebView 안에 붙잡고
+#   intent:// · 결제 앱 스킴은 앱으로 정확히 띄운다 (자세한 규칙은 그 파일 머리말).
+#
+# 무엇을 하나 (android/ 는 저장소에 없다 — cap add 가 빌드마다 새로 만든다)
+#   ① native/android/TaamPayNavPlugin.java → MainActivity 옆에 복사 (package 를 맞춘다)
+#   ② MainActivity.onCreate 에서 super.onCreate 전에 registerPlugin(TaamPayNavPlugin.class)
+#   ③ MainActivity 에 앱 복귀 스킴 playtaam:// intent-filter
+#      (토스 card.appScheme — ISP/페이북 앱이 결제 뒤 이 스킴으로 앱을 다시 부른다)
+#   ④ 확인 — @capacitor/app 이 capacitor.plugins.json 에 등록됐는가 (appUrlOpen 복귀)
+#
+#   여러 번 돌려도 같은 결과(멱등). 무엇이든 예상과 다르면 실패로 끝낸다 —
+#   조용히 빠지면 또 크롬으로 새는 빌드가 스토어에 올라간다.
+#
+# 사용: python3 scripts/android_paynav.py   (저장소 루트 · cap add/sync android 뒤)
+# ═══════════════════════════════════════════════════════════════
+import json
+import os
+import re
+import sys
+
+ROOT = os.environ.get('TAAM_ROOT', '.')
+SRC_PLUGIN = os.path.join(ROOT, 'native/android/TaamPayNavPlugin.java')
+JAVA_DIR = os.path.join(ROOT, 'android/app/src/main/java')
+MANIFEST = os.path.join(ROOT, 'android/app/src/main/AndroidManifest.xml')
+PLUGINS_JSON = os.path.join(ROOT, 'android/app/src/main/assets/capacitor.plugins.json')
+
+RETURN_SCHEME = 'playtaam'
+REGISTER_LINE = 'registerPlugin(TaamPayNavPlugin.class);'
+
+
+def fail(msg):
+    print('❌ ' + msg)
+    sys.exit(1)
+
+
+def find_main_activity():
+    hits = []
+    for d, _, files in os.walk(JAVA_DIR):
+        for f in files:
+            if f == 'MainActivity.java':
+                hits.append(os.path.join(d, f))
+    if len(hits) != 1:
+        fail('MainActivity.java 를 정확히 하나 찾지 못했습니다: %r' % hits)
+    return hits[0]
+
+
+def copy_plugin(main_path):
+    src = open(SRC_PLUGIN, encoding='utf-8').read()
+    act = open(main_path, encoding='utf-8').read()
+    m = re.search(r'^\s*package\s+([A-Za-z0-9_.]+)\s*;', act, re.M)
+    if not m:
+        fail('MainActivity 의 package 줄을 찾지 못했습니다')
+    pkg = m.group(1)
+    new, n = re.subn(r'^package\s+[A-Za-z0-9_.]+\s*;', 'package %s;' % pkg, src, count=1, flags=re.M)
+    if n != 1:
+        fail('TaamPayNavPlugin.java 의 package 줄을 찾지 못했습니다')
+    dst = os.path.join(os.path.dirname(main_path), 'TaamPayNavPlugin.java')
+    open(dst, 'w', encoding='utf-8').write(new)
+    print('✅ 플러그인 복사:', dst, '(package %s)' % pkg)
+    return pkg
+
+
+def patch_main_activity(main_path):
+    src = open(main_path, encoding='utf-8').read()
+    if REGISTER_LINE in src:
+        print('ℹ️  MainActivity — 이미 등록됨')
+        return
+    # cap add 가 만드는 그대로의 모양(빈 클래스)만 고친다. 누가 손댄 MainActivity 면
+    # 어디에 넣어야 할지 모르니 멈춘다(엉뚱한 곳에 넣어 빌드를 깨는 것보다 낫다).
+    m = re.search(r'public\s+class\s+MainActivity\s+extends\s+BridgeActivity\s*\{\s*\}', src)
+    if not m:
+        fail('MainActivity 가 예상한 모양(빈 BridgeActivity)이 아닙니다 — 손으로 registerPlugin 을 넣으세요:\n' + src)
+    body = (
+        'public class MainActivity extends BridgeActivity {\n'
+        '\n'
+        '    @Override\n'
+        '    protected void onCreate(Bundle savedInstanceState) {\n'
+        '        // 결제 내비게이션 — 토스·카카오페이·카드사 결제를 앱 안에서 끝낸다 (scripts/android_paynav.py)\n'
+        '        // ⚠ super.onCreate 전에 등록해야 브리지가 만들어질 때 함께 올라간다\n'
+        '        ' + REGISTER_LINE + '\n'
+        '        super.onCreate(savedInstanceState);\n'
+        '    }\n'
+        '}'
+    )
+    src = src[:m.start()] + body + src[m.end():]
+    if 'import android.os.Bundle;' not in src:
+        src = re.sub(r'(import\s+com\.getcapacitor\.BridgeActivity\s*;)', r'import android.os.Bundle;\n\1', src, count=1)
+        if 'import android.os.Bundle;' not in src:
+            fail('MainActivity 에 import 를 넣지 못했습니다')
+    open(main_path, 'w', encoding='utf-8').write(src)
+    print('✅ MainActivity — registerPlugin(TaamPayNavPlugin.class) 추가')
+
+
+def patch_manifest():
+    src = open(MANIFEST, encoding='utf-8').read()
+    if ('android:scheme="%s"' % RETURN_SCHEME) in src:
+        print('ℹ️  매니페스트 — %s:// 이미 있음' % RETURN_SCHEME)
+        return
+    m = re.search(r'(<activity\b[^>]*android:name="[^"]*MainActivity"[^>]*>)', src)
+    if not m:
+        fail('매니페스트에서 MainActivity 를 찾지 못했습니다')
+    filt = ('\n            <!-- 결제 앱(ISP/페이북 등)에서 앱으로 돌아오는 스킴 — 토스 card.appScheme (scripts/android_paynav.py) -->'
+            '\n            <intent-filter>\n'
+            '                <action android:name="android.intent.action.VIEW" />\n'
+            '                <category android:name="android.intent.category.DEFAULT" />\n'
+            '                <category android:name="android.intent.category.BROWSABLE" />\n'
+            '                <data android:scheme="%s" />\n'
+            '            </intent-filter>' % RETURN_SCHEME)
+    src = src[:m.end()] + filt + src[m.end():]
+    open(MANIFEST, 'w', encoding='utf-8').write(src)
+    print('✅ 매니페스트 — %s:// intent-filter 추가' % RETURN_SCHEME)
+
+
+def check_app_plugin():
+    if not os.path.exists(PLUGINS_JSON):
+        fail('capacitor.plugins.json 이 없습니다 — cap sync android 가 먼저 돌아야 합니다')
+    data = json.load(open(PLUGINS_JSON, encoding='utf-8'))
+    classes = [p.get('classpath', '') for p in data if isinstance(p, dict)]
+    if 'com.capacitorjs.plugins.app.AppPlugin' not in classes:
+        fail('@capacitor/app 이 등록되지 않았습니다(npm install 확인) — 등록된 것: %r' % classes)
+    print('✅ @capacitor/app 등록됨 (appUrlOpen 복귀)')
+
+
+def main():
+    if not os.path.exists(SRC_PLUGIN):
+        fail('%s 없음' % SRC_PLUGIN)
+    main_path = find_main_activity()
+    copy_plugin(main_path)
+    patch_main_activity(main_path)
+    patch_manifest()
+    check_app_plugin()
+
+    # 결과를 다시 읽어 판정 — 선언이 아니라 결과를 본다
+    act = open(main_path, encoding='utf-8').read()
+    i_reg = act.find(REGISTER_LINE)
+    i_sup = act.find('super.onCreate(')
+    ok = (i_reg >= 0 and i_sup > i_reg
+          and os.path.exists(os.path.join(os.path.dirname(main_path), 'TaamPayNavPlugin.java'))
+          and ('android:scheme="%s"' % RETURN_SCHEME) in open(MANIFEST, encoding='utf-8').read())
+    if not ok:
+        fail('판정 실패 — 위 로그를 보세요')
+    print('==== MainActivity ====')
+    print(act)
+    print('✅ 결제 내비게이션 준비 완료 — 결제는 앱 안에서, 결제 앱은 앱으로')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,78 @@
+package com.playtaam.app;
+// 결제 내비게이션 판단 로직 회귀 — native/test/t_paynav.sh 가 실제 안드로이드 프레임워크(android-all)로 돌린다
+import android.content.Intent;
+import android.net.Uri;
+import java.util.*;
+public class DecideTest {
+  static int fails = 0, n = 0;
+  static void eq(String name, int want, int got) { n++; if (want != got) { fails++; System.out.println("❌ " + name + " want=" + want + " got=" + got); } else System.out.println("✅ " + name); }
+  static void ok(String name, boolean c) { n++; if (!c) { fails++; System.out.println("❌ " + name); } else System.out.println("✅ " + name); }
+  public static void main(String[] a) throws Exception {
+    Set<String> app = new HashSet<>(Arrays.asList("taam-app.vercel.app", "localhost"));
+    String APP = "https://taam-app.vercel.app/?x=1", TOSS = "https://pay.tosspayments.com/v2/abc", KAKAO = "https://online-pay.kakao.com/mockup/v1/T123/mInfo";
+    int D = TaamPayNavPlugin.DEFAULT, W = TaamPayNavPlugin.IN_WEBVIEW, I = TaamPayNavPlugin.LAUNCH_INTENT, S = TaamPayNavPlugin.LAUNCH_SCHEME;
+    // 앱 화면에서
+    eq("앱→토스 결제창(3단)", W, TaamPayNavPlugin.decide(Uri.parse("https://pay.tosspayments.com/x"), APP, app));
+    eq("앱→토스 4단 호스트", W, TaamPayNavPlugin.decide(Uri.parse("https://a.b.tosspayments.com/x"), APP, app));
+    eq("앱→toss.im", W, TaamPayNavPlugin.decide(Uri.parse("https://pay.toss.im/x"), APP, app));
+    eq("앱→앱(같은 호스트)", D, TaamPayNavPlugin.decide(Uri.parse("https://taam-app.vercel.app/legal/refund.html"), APP, app));
+    eq("앱→외부 링크(타벨로그) 종전대로 크롬", D, TaamPayNavPlugin.decide(Uri.parse("https://tabelog.com/x"), APP, app));
+    eq("앱→카카오 채널 링크 종전대로", D, TaamPayNavPlugin.decide(Uri.parse("https://pf.kakao.com/_abc"), APP, app));
+    eq("앱→play 스토어", D, TaamPayNavPlugin.decide(Uri.parse("https://play.google.com/store/apps/details?id=com.playtaam.app"), APP, app));
+    eq("앱→tel:", D, TaamPayNavPlugin.decide(Uri.parse("tel:0212345678"), APP, app));
+    eq("앱→mailto:", D, TaamPayNavPlugin.decide(Uri.parse("mailto:a@b.c"), APP, app));
+    eq("앱→kakaotalk:// (알려진 결제 스킴)", S, TaamPayNavPlugin.decide(Uri.parse("kakaotalk://kakaopay/pg?url=x"), APP, app));
+    eq("앱→intent://", I, TaamPayNavPlugin.decide(Uri.parse("intent://x#Intent;scheme=y;end"), APP, app));
+    eq("앱→data:", D, TaamPayNavPlugin.decide(Uri.parse("data:text/html,hi"), APP, app));
+    eq("앱→about:blank", D, TaamPayNavPlugin.decide(Uri.parse("about:blank"), APP, app));
+    // 결제 화면(토스·카카오)에서
+    eq("토스→카카오 결제 페이지 앱 안", W, TaamPayNavPlugin.decide(Uri.parse(KAKAO), TOSS, app));
+    eq("토스→카드사 페이지 앱 안", W, TaamPayNavPlugin.decide(Uri.parse("https://mpi.hyundaicard.com/x"), TOSS, app));
+    eq("카카오→토스 콜백 앱 안", W, TaamPayNavPlugin.decide(Uri.parse("https://api.tosspayments.com/cb"), KAKAO, app));
+    eq("카카오→successUrl(앱) 기본=앱 안", D, TaamPayNavPlugin.decide(Uri.parse("https://taam-app.vercel.app/?toss_pay=success&paymentKey=k&orderId=taamtkt_1&amount=100"), KAKAO, app));
+    eq("카카오→intent://카카오톡", I, TaamPayNavPlugin.decide(Uri.parse("intent://kakaopay/pg?url=https%3A%2F%2Fx#Intent;scheme=kakaotalk;package=com.kakao.talk;end"), KAKAO, app));
+    eq("카카오→kakaotalk://", S, TaamPayNavPlugin.decide(Uri.parse("kakaotalk://kakaopay/pg?url=x"), KAKAO, app));
+    eq("카드사→ispmobile://", S, TaamPayNavPlugin.decide(Uri.parse("ispmobile://TID=1"), TOSS, app));
+    eq("결제 중 모르는 스킴(은행앱)", S, TaamPayNavPlugin.decide(Uri.parse("newbankapp://pay?x=1"), TOSS, app));
+    eq("결제 중 market://", S, TaamPayNavPlugin.decide(Uri.parse("market://details?id=com.kakao.talk"), TOSS, app));
+    eq("결제 중 play 스토어 https → 스토어 앱(기본)", D, TaamPayNavPlugin.decide(Uri.parse("https://play.google.com/store/apps/details?id=x"), TOSS, app));
+    eq("결제 중 tel:", S, TaamPayNavPlugin.decide(Uri.parse("tel:15881234"), TOSS, app));
+    eq("결제 중 about:blank iframe", D, TaamPayNavPlugin.decide(Uri.parse("about:blank"), TOSS, app));
+    eq("결제 중 javascript:", D, TaamPayNavPlugin.decide(Uri.parse("javascript:void(0)"), TOSS, app));
+    // 현재 주소를 모를 때·오류 화면
+    eq("현재 null → 외부 링크 기본", D, TaamPayNavPlugin.decide(Uri.parse("https://tabelog.com"), null, app));
+    eq("현재 about:blank → 기본", D, TaamPayNavPlugin.decide(Uri.parse("https://tabelog.com"), "about:blank", app));
+    eq("오류 화면(localhost) → 외부 링크 기본", D, TaamPayNavPlugin.decide(Uri.parse("https://tabelog.com"), "https://localhost/error.html", app));
+    eq("대문자 호스트·스킴", W, TaamPayNavPlugin.decide(Uri.parse("HTTPS://PAY.TOSSPAYMENTS.COM/x"), APP, app));
+    eq("대문자 앱 호스트", D, TaamPayNavPlugin.decide(Uri.parse("https://TAAM-APP.vercel.app/?toss_pay=success"), KAKAO, app));
+    eq("가짜 토스 접미(eviltosspayments.com)", D, TaamPayNavPlugin.decide(Uri.parse("https://eviltosspayments.com/x"), APP, app));
+    eq("null url", D, TaamPayNavPlugin.decide(null, APP, app));
+    // 리다이렉트 사슬 — 앱 화면이 아직 「커밋된」 채 토스 → 302 → 카카오 (getUrl() 은 앱 화면)
+    eq("사슬: 앱(커밋)→카카오, 방금 토스로 보냄 → 앱 안", W, TaamPayNavPlugin.decide(Uri.parse(KAKAO), APP, app, true));
+    eq("사슬: 방금 토스로 보냄 → intent://", I, TaamPayNavPlugin.decide(Uri.parse("intent://x#Intent;scheme=kakaotalk;end"), APP, app, true));
+    eq("사슬: 방금 토스로 보냄 → 은행 앱 스킴", S, TaamPayNavPlugin.decide(Uri.parse("newbankapp://x"), APP, app, true));
+    eq("사슬 중 successUrl(앱) → 기본(앱 안)", D, TaamPayNavPlugin.decide(Uri.parse("https://taam-app.vercel.app/?toss_pay=success"), APP, app, true));
+    eq("사슬 중 play 스토어 → 기본(스토어 앱)", D, TaamPayNavPlugin.decide(Uri.parse("https://play.google.com/store/apps/details?id=x"), APP, app, true));
+    eq("토스로 보낸 적 없음 → 앱 화면의 카카오 링크는 종전대로", D, TaamPayNavPlugin.decide(Uri.parse(KAKAO), APP, app, false));
+    // 앱 호스트 읽기
+    Set<String> h = new HashSet<>(); TaamPayNavPlugin.addHostOf(h, "https://taam-app.vercel.app"); TaamPayNavPlugin.addHostOf(h, null); TaamPayNavPlugin.addHostOf(h, "");
+    ok("addHostOf", h.equals(new HashSet<>(Arrays.asList("taam-app.vercel.app"))));
+    ok("isPackageName ok", TaamPayNavPlugin.isPackageName("com.kakao.talk"));
+    ok("isPackageName 주입 차단", !TaamPayNavPlugin.isPackageName("com.x&id=evil") && !TaamPayNavPlugin.isPackageName("nodot") && !TaamPayNavPlugin.isPackageName(null));
+    // intent 정리 (크롬과 같은 방식)
+    Intent it = Intent.parseUri("intent://kakaopay/pg?url=https%3A%2F%2Fx#Intent;scheme=kakaotalk;package=com.kakao.talk;S.browser_fallback_url=https%3A%2F%2Fm.kakaopay.com%2Ff;launchFlags=0x400000C3;component=com.evil/.X;end", Intent.URI_INTENT_SCHEME);
+    TaamPayNavPlugin.sanitize(it);
+    ok("intent data = kakaotalk://kakaopay/pg?...", "kakaotalk://kakaopay/pg?url=https%3A%2F%2Fx".equals(String.valueOf(it.getData())));
+    ok("intent package", "com.kakao.talk".equals(it.getPackage()));
+    ok("intent BROWSABLE", it.hasCategory(Intent.CATEGORY_BROWSABLE));
+    ok("intent component 비움", it.getComponent() == null);
+    ok("intent URI 권한 플래그 제거", (it.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) == 0);
+    ok("intent 다른 플래그는 유지(NO_HISTORY)", (it.getFlags() & 0x40000000) != 0); ok("intent PERSISTABLE·PREFIX 제거", (it.getFlags() & 0xC0) == 0);
+    ok("browser_fallback_url", "https://m.kakaopay.com/f".equals(it.getStringExtra("browser_fallback_url")));
+    Intent it2 = Intent.parseUri("intent:#Intent;action=android.intent.action.VIEW;SEL;component=a.b/.C;end", Intent.URI_INTENT_SCHEME);
+    TaamPayNavPlugin.sanitize(it2);
+    ok("selector 정리", it2.getSelector() == null || (it2.getSelector().getComponent() == null && it2.getSelector().hasCategory(Intent.CATEGORY_BROWSABLE)));
+    System.out.println((fails == 0 ? "✅ 전부 통과 " : "❌ 실패 " + fails + " / ") + n + "건");
+    System.exit(fails == 0 ? 0 : 1);
+  }
+}

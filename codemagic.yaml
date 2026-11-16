@@ -31,7 +31,11 @@ workflows:
         #     ("The train version '1.02' is closed for new build submissions").
         #     1.02 는 그대로 출시하고, allowNavigation(결제창을 앱 안에서 열기)이
         #     들어간 이 빌드를 1.03 으로 낸다.
-        MARKETING_VERSION: "1.03"
+        #
+        #   🆕 2026-11-16: 1.04 — 결제 내비게이션(TaamPayNav 플러그인 · @capacitor/app).
+        #     카카오페이 등 결제가 브라우저로 새던 것을 앱 안에서 끝낸다. 1.03 의 기차가
+        #     닫혀 있어도 올라가도록 올린다 (아직 1.03 이 심사 전이어도 더 높은 번호는 받는다).
+        MARKETING_VERSION: "1.04"
       node: 22
       xcode: latest
 
@@ -56,6 +60,8 @@ workflows:
           - 'codemagic.yaml'
           - 'capacitor.config.json'
           - 'assets/**'
+          - 'native/ios/**'              # 🆕 2026-11-16 결제 내비게이션 플러그인(Swift)
+          - 'scripts/ios_paynav*'
 
     scripts:
       - name: STEP A — print versions
@@ -286,6 +292,19 @@ workflows:
           set -e
           python3 scripts/ios_push_appdelegate.py
 
+      # 🆕 2026-11-16: 결제를 앱 안에서 끝낸다 (native/ios/TaamPayNavPlugin.swift)
+      #   토스 결제창에서 카카오페이를 고르면 카카오 결제 페이지가 allowNavigation 밖이라
+      #   Safari 로 빠졌고, successUrl 도 Safari(로그인 안 됨)에서 열려 승인이 막혔다.
+      #   플러그인이 결제 흐름(앱이 아닌 페이지에서 출발한 이동)을 앱 WebView 안에 붙잡고,
+      #   결제 앱 스킴은 앱으로(없으면 App Store) 연다. 앱 화면의 외부 링크는 종전대로 Safari.
+      #   ⚠ cap sync 뒤(packageClassList) · 구글 로그인 스텝 뒤(CFBundleURLTypes:0) 여야 한다.
+      - name: 결제 내비게이션 (TaamPayNav 플러그인 · playtaam:// · 결제 앱 스킴)
+        script: |
+          set -e
+          gem list -i xcodeproj >/dev/null 2>&1 || gem install xcodeproj --no-document
+          python3 scripts/ios_paynav.py
+          ruby scripts/ios_paynav_xcodeproj.rb
+
       - name: 네이티브 앱 아이콘 생성 (TAAM — assets/icon.png 1024)
         script: |
           set -e
@@ -372,6 +391,28 @@ workflows:
           fi
           exit 0
 
+      # 🆕 2026-11-16: 결제 내비게이션이 서명된 앱에 「실제로」 들어갔는지 — 빠졌으면 TestFlight 에 올리지 않는다.
+      #   파일만 있고 타깃·목록에서 빠지면 빌드는 멀쩡히 끝나는데 플러그인이 조용히 안 올라간다
+      #   (그러면 카카오페이가 다시 Safari 로 샌다).
+      - name: 결제 내비게이션 포함 확인 (IPA)
+        script: |
+          set +e
+          cd "$CM_BUILD_DIR"
+          IPA=$(ls build/ios/ipa/*.ipa 2>/dev/null | head -1)
+          if [ -z "$IPA" ]; then echo "IPA 없음 — 빌드 실패했을 것"; exit 0; fi
+          rm -rf /tmp/ipapay && mkdir -p /tmp/ipapay
+          unzip -q "$IPA" -d /tmp/ipapay
+          APP=$(ls -d /tmp/ipapay/Payload/*.app 2>/dev/null | head -1)
+          if [ -z "$APP" ]; then echo ".app 을 찾지 못함"; exit 1; fi
+          EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist" 2>/dev/null)
+          FAIL=0
+          if grep -q '"TaamPayNavPlugin"' "$APP/capacitor.config.json"; then echo "✅ packageClassList 에 TaamPayNavPlugin"; else echo "❌ packageClassList 에 TaamPayNavPlugin 없음"; FAIL=1; fi
+          if grep -q '"AppPlugin"' "$APP/capacitor.config.json"; then echo "✅ packageClassList 에 AppPlugin(@capacitor/app)"; else echo "❌ AppPlugin 없음"; FAIL=1; fi
+          if [ -n "$EXE" ] && grep -a -q "TaamPayNavPlugin" "$APP/$EXE"; then echo "✅ 실행 파일에 TaamPayNavPlugin 클래스"; else echo "❌ 실행 파일에 TaamPayNavPlugin 클래스 없음 (exe=$EXE)"; FAIL=1; fi
+          if /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes" "$APP/Info.plist" | grep -q "playtaam"; then echo "✅ playtaam:// URL 스킴"; else echo "❌ playtaam:// URL 스킴 없음"; FAIL=1; fi
+          if /usr/libexec/PlistBuddy -c "Print :LSApplicationQueriesSchemes" "$APP/Info.plist" | grep -q "kakaotalk"; then echo "✅ LSApplicationQueriesSchemes"; else echo "❌ LSApplicationQueriesSchemes 없음"; FAIL=1; fi
+          exit $FAIL
+
     artifacts:
       - build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log
@@ -420,7 +461,8 @@ workflows:
         # 🆕 2026.08: iOS(MARKETING_VERSION)와 같은 표시 버전을 쓴다.
         #   두 스토어의 버전 표기가 갈리면 "안드로이드는 몇 버전이냐" 를 매번 따로 확인해야 한다.
         #   versionCode 는 아래에서 BUILD_NUMBER 로 계속 올라가므로 Play 업로드에는 지장 없다.
-        MARKETING_VERSION: "1.03"
+        #   🆕 2026-11-16: 1.04 — 결제 내비게이션(TaamPayNav 플러그인 · @capacitor/app). iOS 와 같이 올린다.
+        MARKETING_VERSION: "1.04"
       node: 22
       java: 21          # ⚠ Capacitor 8 안드로이드 = JDK 21 필수 (미지정 시 invalid source release: 21)
 
@@ -556,6 +598,25 @@ workflows:
           PY
           echo "==== AndroidManifest ===="; cat android/app/src/main/AndroidManifest.xml
           python3 -c "import xml.dom.minidom,sys; xml.dom.minidom.parse('android/app/src/main/AndroidManifest.xml'); print('✅ XML 파싱 OK')"
+
+      # 🆕 2026-11-16: 결제를 앱 안에서 끝낸다 (native/android/TaamPayNavPlugin.java)
+      #   무슨 일이 있었나
+      #     토스 결제창은 앱 안에서 뜨는데(allowNavigation), 카카오페이를 누르면 카카오 결제
+      #     페이지가 allowNavigation 밖이라 Capacitor 가 크롬으로 던졌다. 회원은 카카오톡에서
+      #     결제하고 앱으로 돌아오는데 결제는 크롬에 남아 승인이 안 되고 홀드만 풀렸다.
+      #     크롬으로 가면 successUrl 이 로그인 안 된 크롬에서 열려 「로그인이 필요합니다」.
+      #   무엇이 바뀌나
+      #     · 결제 흐름(앱이 아닌 페이지에서 출발한 이동)은 전부 앱 WebView 안에 머문다
+      #     · intent:// · 결제 앱 스킴은 앱으로 정확히 띄운다(없으면 Play 스토어)
+      #     · 결제 페이지에서만 뒤로 버튼 = WebView 뒤로가기 · 앱 화면의 외부 링크는 종전대로 크롬
+      #     · playtaam:// (결제 앱 → 앱 복귀) · @capacitor/app (appUrlOpen — App Links 복귀)
+      #   ⚠ cap sync 뒤여야 한다(capacitor.plugins.json 확인). 실패하면 빌드를 세운다.
+      - name: 결제 내비게이션 (TaamPayNav 플러그인 · playtaam://)
+        script: |
+          set -e
+          python3 scripts/android_paynav.py
+          grep -n "playtaam\|autoVerify" android/app/src/main/AndroidManifest.xml
+          python3 -c "import xml.dom.minidom; xml.dom.minidom.parse('android/app/src/main/AndroidManifest.xml'); print('✅ XML 파싱 OK')"
 
       # 🆕 2026.08: versionCode 자동 증가 (Play 는 같은 versionCode 재업로드를 거부)
       #   Capacitor 가 생성하는 build.gradle 은 항상 versionCode 1 → 두 번째 업로드부터 실패.
@@ -725,6 +786,24 @@ workflows:
             exit 1
           fi
           echo "✅ AD_ID 권한 없음 — Play 광고 ID 선언 '아니요' 와 일치"
+
+      # 🆕 2026-11-16: 결제 내비게이션이 산출물에 「실제로」 들어갔는지 — 선언이 아니라 결과를 본다.
+      - name: 결제 내비게이션 포함 확인 (APK · 병합 매니페스트)
+        script: |
+          set -e
+          APK=$(find android/app/build/outputs/apk -name '*release*.apk' 2>/dev/null | head -1)
+          if [ -z "$APK" ]; then echo "❌ 릴리스 APK 를 찾지 못함"; exit 1; fi
+          echo "검사 대상: $APK"
+          FAIL=0
+          for C in "Lcom/playtaam/app/TaamPayNavPlugin;" "Lcom/capacitorjs/plugins/app/AppPlugin;"; do
+            if unzip -p "$APK" 'classes*.dex' | grep -a -q "$C"; then echo "✅ $C"; else echo "❌ $C 없음"; FAIL=1; fi
+          done
+          if unzip -p "$APK" assets/capacitor.plugins.json | grep -q "com.capacitorjs.plugins.app.AppPlugin"; then echo "✅ capacitor.plugins.json 에 AppPlugin"; else echo "❌ capacitor.plugins.json 에 AppPlugin 없음"; FAIL=1; fi
+          if unzip -p "$APK" assets/capacitor.config.json | grep -q '"disableBackButtonHandler": *true'; then echo "✅ 뒤로 버튼 종전 동작(disableBackButtonHandler)"; else echo "❌ disableBackButtonHandler 없음 — 앱 화면에서 뒤로 버튼이 먹통이 된다"; FAIL=1; fi
+          MERGED=$(find android/app/build/intermediates -name AndroidManifest.xml -path '*merged_manifest*release*' 2>/dev/null | head -1)
+          [ -n "$MERGED" ] || MERGED=$(find android/app/build/intermediates -name AndroidManifest.xml -path '*merged_manifest*' 2>/dev/null | head -1)
+          if [ -n "$MERGED" ] && grep -q 'android:scheme="playtaam"' "$MERGED"; then echo "✅ playtaam:// intent-filter ($MERGED)"; else echo "❌ playtaam:// intent-filter 없음"; FAIL=1; fi
+          exit $FAIL
 
     artifacts:
       - android/app/build/outputs/**/*.aab
