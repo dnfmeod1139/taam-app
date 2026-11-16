@@ -28,14 +28,14 @@ package com.playtaam.app;
 //      .sanitizeQueryIntentActivitiesIntent)과 똑같이 정리한다: 실행 플래그는 크롬 허용 목록만 ·
 //      BROWSABLE 추가 · component 비움 · **selector 없앰**(crbug.com/1254422). 데이터가 content: ·
 //      file: · javascript: · 브라우저 내부 스킴이면 띄우지 않는다(크롬과 같다).
-//      앱이 없으면 browser_fallback_url(앱 안) → 없으면 Play 스토어(package=).
+//      앱이 없으면 browser_fallback_url(결제 중이면 앱 안 · 앱 화면에서 온 것은 크롬 — 머리말 9) → 없으면 Play 스토어(package=).
 //      ⚠ Capacitor 기본은 intent:// 를 ACTION_VIEW 로 던져 ActivityNotFound 로 끝났다.
 //      ⚠ 2026-11-16 적대 리뷰(S2-AND-R1): 첫 판은 selector 를 남기고 위험한 실행 플래그도 남겼다 —
 //        selector 가 있으면 안드로이드는 대상을 selector 로만 고르고 본 인텐트(action·data·extras)는
 //        대상의 intent-filter 와 대조하지 않는다. 결제 페이지(또는 거기서 이어진 페이지)의 스크립트가
 //        TAAM 을 통해 다른 앱의 BROWSABLE 화면에 그 앱이 받지 않을 데이터를 보낼 수 있었다.
 //   3) 그 밖의 앱 스킴(kakaotalk:// · ispmobile:// · market:// …)
-//      결제 중이거나 알려진 결제 앱 스킴이면 ACTION_VIEW, 앱이 없으면 Play 스토어.
+//      결제 중이거나 알려진 결제 앱 스킴이면 ACTION_VIEW(intent:// 와 같은 정리 — 머리말 9), 앱이 없으면 Play 스토어.
 //      앱 화면에서 누른 tel: · mailto: 등은 기본 정책 그대로.
 //   4) 뒤로 버튼 — 결제 페이지에서만 WebView 뒤로가기(결제창 → 앱 화면).
 //      앱 화면에서는 종전 그대로(시스템 기본). @capacitor/app 의 뒤로 처리는
@@ -52,6 +52,22 @@ package com.playtaam.app;
 //   7) 다시 만들어진 앱이 처음 연 링크를 또 받지 않게 — MainActivity.onCreate 가 resetStaleLaunchIntent 를
 //      부른다(프로세스 복원 · 최근 앱에서 다시 엶). @capacitor/app 이 그 링크(결제 복귀 App Link 등)를
 //      appUrlOpen 으로 또 쏘아 옛 결제 확인이 엉뚱하게 다시 돌던 것(2026-11-16 적대 리뷰 S2-BUILD-2).
+//   8) 웹 권한(위치·카메라·마이크 …) — 앱 출처(taam-app.vercel.app · localhost)와 토스(tosspayments.com — 1.03 에서도
+//      앱 안이던 곳)만 Capacitor 그대로, 그 밖의 출처는 거절한다(PayChromeClient).
+//      ⚠ 2026-11-16 적대 리뷰 3차(S2R2-AND-B1): Capacitor 의 BridgeWebChromeClient 는 출처를 보지 않고 앱이 가진 권한으로
+//        허용한다(위치 callback.invoke(origin, true, false) · 카메라 request.grant). 결제 흐름을 앱 안에 붙잡으면서
+//        카카오·카드사 페이지와 거기서 이어진 아무 사이트가 TAAM 의 위치(지도 「내 위치」)·카메라 권한을 묻지도 않고 받았다.
+//        1.03 에서는 그 페이지들이 크롬에서 돌아 출처마다 따로 물었다.
+//   9) 앱 화면에서 온 앱 실행은 크롬과 같은 선으로 —
+//      · intent:// 의 browser_fallback_url 은 결제 중일 때만 앱 안에 연다. 앱 화면에서 온 것은 크롬으로(머리말 1 의 「앱 화면의
+//        외부 링크 = 크롬」과 같다). 종전엔 앱 화면의 iframe(유튜브·지도 embed)이 제스처 없이 intent://…;S.browser_fallback_url=…
+//        하나로 아무 사이트를 앱 최상위 화면(주소창 없음)에 띄우고, 그 사이트는 「결제 페이지」 대접(뒤로 · 앱 안 · 앱 스킴)을 받았다
+//        (S2R2-AND-B2).
+//      · 결제 중이 아닌 화면의 하위 프레임이 사용자 동작 없이 앱 스킴(intent:// 포함)으로 가는 것은 막는다 — 크롬
+//        (shouldBlockSubframeAppLaunches)과 같다. 결제 페이지 안의 iframe 은 그대로 둔다(국내 PG·카드사가 숨은 iframe 으로
+//        앱을 띄운다).
+//      · 앱 스킴 실행 인텐트도 intent:// 와 똑같이 정리한다(BROWSABLE · component · selector · 플래그) — 웹에서 부를 수 없게
+//        BROWSABLE 을 뺀 다른 앱의 화면에 닿지 않게(S2R2-AND-B3 · 크롬은 외부 프로토콜에 언제나 BROWSABLE 을 붙인다).
 //
 // 결과: 카카오톡에서 결제를 마치고 앱으로 돌아오면 WebView 는 카카오 결제 페이지에
 //   그대로 있고, 그 페이지가 토스 → successUrl(앱 주소)로 이어 간다. 승인은 로그인된
@@ -80,12 +96,16 @@ import android.os.Bundle;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.webkit.CookieManager;
+import android.webkit.GeolocationPermissions;
+import android.webkit.PermissionRequest;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
+import android.webkit.WebChromeClient;
 import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
 import com.getcapacitor.Bridge;
+import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.Logger;
 import com.getcapacitor.Plugin;
@@ -114,6 +134,12 @@ public class TaamPayNavPlugin extends Plugin {
 
     /** 결제를 「시작」하는 호스트 — 앱 화면에서 가도 앱 안에서 연다 (하위 도메인 깊이 무관). */
     static final String[] PAY_START_HOSTS = { "tosspayments.com", "toss.im" };
+
+    /**
+     * 웹 권한(위치·카메라·마이크 …)을 Capacitor 그대로 맡기는 바깥 호스트 — capacitor.config.json allowNavigation(*.tosspayments.com)
+     * 과 같다. 1.03 에서도 앱 안에서 돌던 곳이라 종전 동작을 지킨다. 앱 자신의 호스트는 appHosts 가 따로 본다(머리말 8).
+     */
+    static final String[] PERMISSION_HOSTS = { "tosspayments.com" };
 
     /** 결제 중이어도 스토어 앱으로 보낸다(기본 정책 = 외부). */
     static final String[] STORE_HOSTS = { "play.google.com", "market.android.com" };
@@ -176,6 +202,11 @@ public class TaamPayNavPlugin extends Plugin {
     // failUrl — 리스너와 무관하게) · 앱을 떠난 지 30초. 결제 페이지 안의 토스 이동(카카오 → 토스)은
     // 시각을 새로 찍지 않는다 — 찍으면 돌아온 앱 화면에서 30초 동안 외부 링크가 앱 안에 갇혔다.
     private volatile long payStartAt = 0;
+    // 웹 권한 거름(머리말 8) — load() 에서 만들고(BridgeWebChromeClient 생성자가 registerForActivityResult 를 부른다 —
+    // 액티비티가 STARTED 가 되기 전이어야 한다) 첫 handleOnStart 에서 WebView 에 단다(Bridge.loadWebView 가 기본
+    // 클라이언트를 단 뒤다).
+    private PayChromeClient chromeClient;
+    private boolean chromeInstalled = false;
 
     @Override
     public void load() {
@@ -200,6 +231,14 @@ public class TaamPayNavPlugin extends Plugin {
             }
         } catch (Exception e) {
             Logger.warn(TAG, "WebViewClient 교체 실패 — 결제 페이지 오류 화면은 종전대로: " + e.getMessage());
+        }
+
+        // 웹 권한 거름 — 여기서 만들기만 한다(registerForActivityResult 는 STARTED 전) · 다는 것은 handleOnStart (머리말 8)
+        try {
+            chromeClient = new PayChromeClient(bridge, this);
+        } catch (Exception e) {
+            chromeClient = null;
+            Logger.warn(TAG, "권한 거름 클라이언트를 만들지 못함 — 웹 권한은 종전대로: " + e.getMessage());
         }
 
         // 서드파티 쿠키 — 카드사·간편결제 인증 iframe (토스 웹뷰 가이드)
@@ -265,10 +304,43 @@ public class TaamPayNavPlugin extends Plugin {
                 Logger.warn(TAG, "페이지 리스너 연결 실패 — 다음 시작 때 다시: " + e.getMessage());
             }
         }
+        if (!chromeInstalled) installChromeClient();
         try {
             syncBack(bridge.getWebView()); // 이미 떠 있는 페이지 기준으로 뒤로 버튼을 맞춘다
         } catch (Exception e) {
             // 무시 — 다음 페이지 이벤트가 맞춘다
+        }
+    }
+
+    /**
+     * 웹 권한 거름 클라이언트를 WebView 에 단다 — 한 번만. Capacitor 기본(BridgeWebChromeClient 그대로)일 때만 바꾼다:
+     * 다른 플러그인이 자기 클라이언트로 바꿔 놓았으면 건드리지 않는다(종전 동작). getWebChromeClient 는 API 26+ —
+     * 그 아래면 모른 채 단다(Capacitor 가 단 기본이 유일한 길이다).
+     */
+    private void installChromeClient() {
+        if (chromeClient == null) {
+            chromeInstalled = true;
+            return;
+        }
+        try {
+            WebView wv = bridge.getWebView();
+            if (wv == null) return; // 다음 시작 때 다시
+            WebChromeClient cur = null;
+            try {
+                cur = wv.getWebChromeClient();
+            } catch (Throwable t) {
+                cur = null; // API 24·25 — 메서드 없음
+            }
+            if (cur == null || cur.getClass() == BridgeWebChromeClient.class) {
+                wv.setWebChromeClient(chromeClient);
+                Logger.debug(TAG, "웹 권한 거름 — 앱 출처 · tosspayments.com 만 Capacitor 그대로");
+            } else if (cur != chromeClient) {
+                Logger.warn(TAG, "다른 WebChromeClient 가 있어 웹 권한 거름은 종전대로 — " + cur.getClass().getName());
+            }
+            chromeInstalled = true;
+        } catch (Exception e) {
+            chromeInstalled = true; // 한 번 실패하면 종전 동작 그대로 둔다(매 시작마다 다시 만지지 않는다)
+            Logger.warn(TAG, "웹 권한 거름을 달지 못함 — 종전대로: " + e.getMessage());
         }
     }
 
@@ -280,6 +352,7 @@ public class TaamPayNavPlugin extends Plugin {
             long started = payStartAt;
             boolean pending = started > 0 && (now() - started) < PAY_START_WINDOW_MS;
             String cur = currentUrl();
+            boolean inPay = pending || isPaymentPage(cur, appHosts);
             int d = decide(url, cur, appHosts, pending);
             if (isAppUrl(url, appHosts)) payStartAt = 0; // successUrl · failUrl — 결제 흐름이 앱으로 돌아온다
             switch (d) {
@@ -289,7 +362,7 @@ public class TaamPayNavPlugin extends Plugin {
                     return Boolean.FALSE;
                 }
                 case LAUNCH_INTENT:
-                    launchIntentUri(url.toString());
+                    launchIntentUri(url.toString(), inPay);
                     return Boolean.TRUE;
                 case LAUNCH_SCHEME:
                     launchScheme(url);
@@ -378,6 +451,57 @@ public class TaamPayNavPlugin extends Plugin {
         return h != null && !appHosts.contains(h);
     }
 
+    /**
+     * 웹 권한을 Capacitor 그대로 맡길 출처인가 — http(s) 이고 앱 호스트이거나 PERMISSION_HOSTS(tosspayments.com) (머리말 8).
+     * 모르는 모양(null · "null" 불투명 출처 · 다른 스킴)은 거절 쪽이다.
+     */
+    static boolean isTrustedOrigin(String origin, Set<String> appHosts) {
+        if (origin == null || origin.length() == 0) return false;
+        Uri o;
+        try {
+            o = Uri.parse(origin);
+        } catch (Exception e) {
+            return false;
+        }
+        String s = lower(o.getScheme());
+        if (!"http".equals(s) && !"https".equals(s)) return false;
+        String h = lower(o.getHost());
+        if (h == null || h.length() == 0) return false;
+        return appHosts.contains(h) || hostIn(h, PERMISSION_HOSTS);
+    }
+
+    /**
+     * 막을 하위 프레임 이동인가 — 결제 중이 아닌 화면에서, 사용자 동작 없이, 하위 프레임이 앱 스킴(intent:// 포함)으로 간다
+     * (머리말 9 · 크롬 shouldBlockSubframeAppLaunches). http(s) · WebView 스킴은 여기 오지 않거나 손대지 않는다.
+     */
+    static boolean blocksFrameAppLaunch(Uri url, boolean mainFrame, boolean gesture, boolean inPayment) {
+        if (mainFrame || gesture || inPayment || url == null) return false;
+        String s = lower(url.getScheme());
+        if (s == null || s.equals("http") || s.equals("https")) return false;
+        return !PASS_SCHEMES.contains(s);
+    }
+
+    boolean trustsOrigin(String origin) {
+        try {
+            return isTrustedOrigin(origin, appHosts);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** WebViewClient 가 묻는다 — 지금 결제 중인가(머리말 9). UI 스레드에서 불린다. */
+    boolean blocksFrameAppLaunch(WebResourceRequest request) {
+        try {
+            if (request == null) return false;
+            long started = payStartAt;
+            boolean pending = started > 0 && (now() - started) < PAY_START_WINDOW_MS;
+            boolean inPay = pending || isPaymentPage(currentUrl(), appHosts);
+            return blocksFrameAppLaunch(request.getUrl(), request.isForMainFrame(), request.hasGesture(), inPay);
+        } catch (Exception e) {
+            return false; // 모르면 종전 동작
+        }
+    }
+
     static boolean hostIn(String host, String[] suffixes) {
         for (String s : suffixes) {
             if (host.equals(s) || host.endsWith("." + s)) return true;
@@ -438,7 +562,7 @@ public class TaamPayNavPlugin extends Plugin {
 
     // ═══ 실행 ═══
 
-    private void launchIntentUri(String url) {
+    private void launchIntentUri(String url, boolean inPayment) {
         Intent intent;
         try {
             intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
@@ -457,7 +581,9 @@ public class TaamPayNavPlugin extends Plugin {
             return;
         }
 
-        // 앱이 없다 — 페이지가 준 대체 주소가 있으면 그쪽(앱 안), 없으면 스토어
+        // 앱이 없다 — 페이지가 준 대체 주소가 있으면 그쪽, 없으면 스토어
+        //   대체 주소는 결제 중일 때만 앱 안에 연다. 앱 화면에서 온 것은 크롬으로 — 앱 최상위 화면을 남의 사이트로
+        //   갈아 끼우지 않는다(머리말 9 · S2R2-AND-B2). loadUrl 은 shouldOverrideUrlLoading 을 지나지 않는다.
         String fallback = intent.getStringExtra("browser_fallback_url");
         if (fallback != null) {
             Uri fb = Uri.parse(fallback);
@@ -466,8 +592,10 @@ public class TaamPayNavPlugin extends Plugin {
                 String fh = lower(fb.getHost());
                 if (fh != null && hostIn(fh, STORE_HOSTS)) {
                     tryStart(new Intent(Intent.ACTION_VIEW, fb));
-                } else {
+                } else if (inPayment) {
                     loadInWebView(fallback);
+                } else {
+                    openOutside(fb);
                 }
                 return;
             }
@@ -480,7 +608,16 @@ public class TaamPayNavPlugin extends Plugin {
     }
 
     private void launchScheme(Uri url) {
-        Intent intent = new Intent(Intent.ACTION_VIEW, url);
+        // 크롬이 외부 프로토콜에 만드는 것과 같은 인텐트 — VIEW + 데이터 + intent:// 와 같은 정리(BROWSABLE 등)
+        //   BROWSABLE 이 없으면 웹에서 부르지 못하게 BROWSABLE 을 뺀 다른 앱의 화면에도 닿는다(S2R2-AND-B3).
+        //   결제 앱(카카오톡 · ISP · 카드사)·market: · tel: 등은 크롬에서 열리므로 이미 BROWSABLE 을 선언한다.
+        Intent intent = new Intent(Intent.ACTION_VIEW);
+        intent.setData(url);
+        sanitize(intent);
+        if (isBlockedIntent(intent)) {
+            Logger.warn(TAG, "띄우지 않는 스킴 — " + url.getScheme());
+            return;
+        }
         if (tryStart(intent)) {
             Logger.debug(TAG, "앱 실행 — " + url.getScheme());
             return;
@@ -495,6 +632,14 @@ public class TaamPayNavPlugin extends Plugin {
         String pkg = SCHEME_PACKAGES.get(scheme);
         if (pkg != null) openStore(pkg);
         else Logger.warn(TAG, "실행할 앱이 없음 — " + scheme);
+    }
+
+    /** 앱 밖(크롬 등 그 주소를 받는 앱)으로 연다 — Capacitor 기본 정책과 같은 ACTION_VIEW + 크롬과 같은 정리. */
+    private void openOutside(Uri url) {
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setData(url);
+        sanitize(i);
+        if (!tryStart(i)) Logger.warn(TAG, "대체 주소를 열 앱이 없음 — " + url.getHost());
     }
 
     private void openStore(String pkg) {
@@ -605,6 +750,16 @@ public class TaamPayNavPlugin extends Plugin {
             this.plugin = plugin;
         }
 
+        /** 결제 중이 아닌 화면의 하위 프레임이 사용자 동작 없이 앱을 띄우려 하면 아무것도 하지 않고 막는다(머리말 9). */
+        @Override
+        public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+            if (plugin.blocksFrameAppLaunch(request)) {
+                Logger.warn(TAG, "사용자 동작 없는 하위 프레임의 앱 실행을 막음 — " + request.getUrl().getScheme());
+                return true;
+            }
+            return super.shouldOverrideUrlLoading(view, request);
+        }
+
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
             if (plugin.keepsOwnErrorPage(request)) {
@@ -639,6 +794,52 @@ public class TaamPayNavPlugin extends Plugin {
             } catch (Exception e) {
                 Logger.debug(TAG, "오류 리스너 알림 생략 — " + e.getMessage());
             }
+        }
+    }
+
+    // ═══ 웹 권한 거름 (머리말 8) ═══
+
+    /**
+     * Capacitor 의 BridgeWebChromeClient 를 그대로 이어받는다(알림창 · 파일 선택 · 전체 화면 …) — 바꾸는 것은 권한 둘:
+     * 앱 출처 · tosspayments.com 이 아닌 출처의 위치 요청과 권한 요청(카메라 · 마이크 · MIDI · 보호된 미디어 ID)은
+     * 묻지 않고 거절한다. 앱 출처는 종전 그대로(지도 「내 위치」 · 사진 촬영).
+     * ⚠ 앱 화면에 박힌 다른 출처의 iframe(유튜브 광고 영상 · 지도 embed)도 거절된다 — 그 iframe 들은 권한을 쓰지 않는다
+     *   (유튜브 일반 영상은 보호된 미디어 ID 가 필요 없다).
+     */
+    static class PayChromeClient extends BridgeWebChromeClient {
+
+        private final TaamPayNavPlugin plugin;
+
+        PayChromeClient(Bridge bridge, TaamPayNavPlugin plugin) {
+            super(bridge);
+            this.plugin = plugin;
+        }
+
+        @Override
+        public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+            if (!plugin.trustsOrigin(origin)) {
+                Logger.warn(TAG, "앱 밖 출처의 위치 요청을 거절 — " + origin);
+                callback.invoke(origin, false, false);
+                return;
+            }
+            super.onGeolocationPermissionsShowPrompt(origin, callback);
+        }
+
+        @Override
+        public void onPermissionRequest(PermissionRequest request) {
+            String origin = null;
+            try {
+                Uri o = request.getOrigin();
+                origin = o == null ? null : o.toString();
+            } catch (Exception e) {
+                origin = null;
+            }
+            if (!plugin.trustsOrigin(origin)) {
+                Logger.warn(TAG, "앱 밖 출처의 권한 요청을 거절 — " + origin);
+                request.deny();
+                return;
+            }
+            super.onPermissionRequest(request);
         }
     }
 

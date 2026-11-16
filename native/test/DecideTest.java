@@ -123,6 +123,30 @@ public class DecideTest {
     ok("처음 인텐트: 최근 앱의 푸시 탭 → 바꾼다", TaamPayNavPlugin.isStaleLaunch(false, push));
     Intent launcher = new Intent(Intent.ACTION_MAIN); launcher.addCategory(Intent.CATEGORY_LAUNCHER);
     ok("처음 인텐트: 런처 시작 → 바꿀 것 없음", !TaamPayNavPlugin.isStaleLaunch(true, launcher) && !TaamPayNavPlugin.isStaleLaunch(false, null));
+    // 푸시 탭(FCM click_action OPEN_TAAM — 2026-11-16 적대 리뷰 3차 OPEN_TAAM): 새로 연 것은 그대로, 다시 만들어진 것은 바꾼다
+    Intent ot = new Intent("OPEN_TAAM"); ot.setPackage("com.playtaam.app"); ot.putExtra("google.message_id", "0:1"); ot.putExtra("url", "/?ticket=1");
+    ok("처음 인텐트: 새로 연 푸시 탭(OPEN_TAAM) → 그대로(푸시 플러그인이 받아야 한다)", !TaamPayNavPlugin.isStaleLaunch(false, ot));
+    Intent oth = new Intent(ot); oth.addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY);
+    ok("처음 인텐트: 최근 앱의 푸시 탭(OPEN_TAAM) → 바꾼다(옛 푸시 url 을 또 열지 않게)", TaamPayNavPlugin.isStaleLaunch(false, oth) && TaamPayNavPlugin.isStaleLaunch(true, ot));
+    // 웹 권한 출처 (2026-11-16 적대 리뷰 3차 S2R2-AND-B1) — 앱 · tosspayments.com 만 Capacitor 그대로
+    ok("권한 출처: 앱 · 대문자 · 끝 슬래시", TaamPayNavPlugin.isTrustedOrigin("https://taam-app.vercel.app", app) && TaamPayNavPlugin.isTrustedOrigin("HTTPS://TAAM-APP.VERCEL.APP/", app));
+    ok("권한 출처: 오류 화면 localhost · 토스(하위 도메인 깊이 무관)", TaamPayNavPlugin.isTrustedOrigin("https://localhost/", app) && TaamPayNavPlugin.isTrustedOrigin("https://pay.tosspayments.com", app)
+        && TaamPayNavPlugin.isTrustedOrigin("https://a.b.tosspayments.com/", app));
+    ok("권한 출처: 카카오 · 카드사 · toss.im(1.03 에서도 앱 밖) · 아무 사이트 = 아님", !TaamPayNavPlugin.isTrustedOrigin("https://online-pay.kakao.com", app)
+        && !TaamPayNavPlugin.isTrustedOrigin("https://mpi.hyundaicard.com", app) && !TaamPayNavPlugin.isTrustedOrigin("https://pay.toss.im", app)
+        && !TaamPayNavPlugin.isTrustedOrigin("https://promo.example", app));
+    ok("권한 출처: 흉내 · 불투명 · 빈 값 · 다른 스킴 = 아님", !TaamPayNavPlugin.isTrustedOrigin("https://taam-app.vercel.app.evil.example", app)
+        && !TaamPayNavPlugin.isTrustedOrigin("https://eviltosspayments.com", app) && !TaamPayNavPlugin.isTrustedOrigin("null", app)
+        && !TaamPayNavPlugin.isTrustedOrigin(null, app) && !TaamPayNavPlugin.isTrustedOrigin("", app) && !TaamPayNavPlugin.isTrustedOrigin("file:///x", app)
+        && !TaamPayNavPlugin.isTrustedOrigin("data:text/html,x", app));
+    // 하위 프레임 앱 실행 (S2R2-AND-B2) — 결제 중이 아닌 화면 · 하위 프레임 · 제스처 없음 · 앱 스킴만 막는다
+    ok("하위 프레임: 앱 화면 · 제스처 없음 · intent:// · 앱 스킴 = 막음", TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("intent://x#Intent;scheme=y;end"), false, false, false)
+        && TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("kakaotalk://x"), false, false, false) && TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("market://details?id=x"), false, false, false));
+    ok("하위 프레임: 메인 프레임 · 제스처 있음 · 결제 중 = 막지 않음", !TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("kakaotalk://x"), true, false, false)
+        && !TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("kakaotalk://x"), false, true, false) && !TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("ispmobile://x"), false, false, true));
+    ok("하위 프레임: http(s) · about · data · blob = 막지 않음", !TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("https://x.example"), false, false, false)
+        && !TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("about:blank"), false, false, false) && !TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("data:text/html,x"), false, false, false)
+        && !TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("blob:https://x/1"), false, false, false) && !TaamPayNavPlugin.blocksFrameAppLaunch(null, false, false, false));
     System.out.println((fails == 0 ? "✅ 전부 통과 " : "❌ 실패 " + fails + " / ") + n + "건");
     System.exit(fails == 0 ? 0 : 1);
   }

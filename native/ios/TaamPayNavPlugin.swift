@@ -30,6 +30,20 @@
 //       ⚠ 남는 것: 네이티브가 결과·이벤트를 돌려줄 때(evaluateJavaScript)는 그 순간 메인 프레임에 떠 있는
 //         문서로 간다 — 앱 화면이 결제로 떠난 뒤 늦게 도착한 결과·푸시 이벤트는 결제 페이지가 받을 수 있다
 //         (Capacitor 구조 · 안드로이드도 같다). 호출은 못 하므로 새로 가져갈 수는 없다.
+//   · 결제 흐름 표시(inPayFlow) — 앱 안에서 결제 페이지(토스 · 결제 중 이어진 페이지)로 보내면 켜고, 앱 화면(server.url 호스트)이
+//       다시 커밋되면 끈다. 그동안 앱 화면이 아닌 곳(오류 화면 capacitor://localhost 포함)에서 출발한 이동은 「결제 중」이다.
+//       ⚠ 2026-11-16 적대 리뷰 3차(S2-IOS-R2-1): 「결제 중」을 WKWebView.url 하나로 정했다. 결제 페이지가 실패해 Capacitor 가
+//         error.html 로 바꾼 뒤 그 화면의 「이전 화면으로」(history.back)를 누르면 WebKit 이 정책을 물을 때 WKWebView.url 이
+//         아직 error.html 이라 「앱 화면」으로 보였고, 카카오·카드사 페이지가 Safari(로그인 안 됨)로 빠졌다 — 처음 신고 그대로.
+//   · 이동 실패 다루기(TaamWebViewProxy — Capacitor 의 navigationDelegate 앞에 선다)
+//       취소된 이동(NSURLErrorCancelled -999 · 정책 변경 WebKitErrorDomain 102)은 오류 화면을 띄우지 않는다 — 실패가 아니다.
+//         결제 페이지의 3xx 가 앱 스킴(kakaotalk:// · ispmobile:// · itms-appss://)으로 가면 이 플러그인이 앱을 열고 이동을 취소하는데,
+//         WebKit 은 그것을 102 로 알리고 Capacitor 는 무엇이든 error.html 로 바꿨다(결제 앱을 열 때마다 오류 화면).
+//       결제 페이지(앱이 아닌 http(s))의 실패는 error.html?pay=1 — 「이전 화면으로 · 결제 계속」을 첫 버튼으로 둔 같은 화면.
+//         그 화면에서 뒤로는 결제 흐름 표시 덕에 앱 안에 머문다. 앱 화면의 실패는 종전대로(Capacitor 의 error.html).
+//   · 웹 권한 — 카메라·마이크(getUserMedia) · 기기 방향·움직임은 앱 출처와 토스(tosspayments.com — 1.03 에도 앱 안)만
+//       Capacitor 그대로(허용), 그 밖의 출처는 거절한다. Capacitor 는 출처를 보지 않고 .grant 한다
+//       (WebViewDelegationHandler requestMediaCapturePermissionFor) — 안드로이드 S2R2-AND-B1 과 같은 구멍.
 //
 // 등록: ios/App/App/capacitor.config.json 의 packageClassList 에 "TaamPayNavPlugin" 을
 //   더한다 — npm 플러그인과 같은 길(CapacitorBridge.registerPlugins → NSClassFromString).
@@ -86,11 +100,41 @@ public class TaamPayNavPlugin: CAPPlugin, CAPBridgedPlugin {
         "kftc-bankpay": "https://apps.apple.com/app/id398456030"
     ]
 
+    /// 웹 권한(카메라·마이크 · 기기 방향)을 Capacitor 그대로 맡기는 바깥 호스트 — capacitor.config.json allowNavigation 과 같다
+    private static let permissionHosts: [String] = ["tosspayments.com"]
+
     /// Capacitor iOS 의 메시지 핸들러 이름 — WebViewDelegationHandler 의 handlerName("bridge", private) 과 같은 글자
     static let bridgeHandlerName = "bridge"
 
+    /// 결제 흐름 표시 — 결제 페이지로 보냈다(머리말). 앱 화면이 커밋되면 끈다.
+    private var inPayFlow = false
+    /// 마지막으로 커밋된 메인 프레임 주소(TaamWebViewProxy.didCommit) — 실패한 주소를 모를 때 결제 중이었나를 본다
+    private var lastCommittedURL: URL?
+    /// WKWebView 의 navigationDelegate · uiDelegate 는 weak — 플러그인이 쥔다
+    private var webViewProxy: TaamWebViewProxy?
+
     override public func load() {
         installBridgeGate()
+        installWebViewProxy()
+    }
+
+    /// Capacitor 의 WebViewDelegationHandler 앞에 프록시를 세운다 — CAPBridgeViewController.prepareWebView 가 델리게이트를 단 뒤
+    /// 브리지를 만들므로(registerPlugins → load) 여기서는 이미 달려 있다. 다른 것이 달려 있으면(다른 플러그인) 손대지 않는다.
+    private func installWebViewProxy() {
+        guard let capBridge = bridge as? CapacitorBridge, let webView = capBridge.webView else {
+            CAPLog.print("⚡️  TaamPayNav: WebView 를 찾지 못해 이동 실패 다루기 · 웹 권한 거름을 세우지 못함")
+            return
+        }
+        let handler = capBridge.webViewDelegationHandler
+        guard webView.navigationDelegate === handler, webView.uiDelegate === handler else {
+            CAPLog.print("⚡️  TaamPayNav: 다른 WebView 델리게이트가 있어 이동 실패 다루기 · 웹 권한 거름은 종전대로")
+            return
+        }
+        let proxy = TaamWebViewProxy(target: handler, plugin: self)
+        webViewProxy = proxy
+        webView.navigationDelegate = proxy
+        webView.uiDelegate = proxy
+        CAPLog.print("⚡️  TaamPayNav: WebView 델리게이트 프록시 — 취소 오류 무시 · 결제 페이지 오류 화면 · 웹 권한 거름")
     }
 
     /// Capacitor 의 "bridge" 핸들러를 문지기로 바꿔 단다 — 브리지가 만들어지는 중(CapacitorBridge.init →
@@ -114,8 +158,12 @@ public class TaamPayNavPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc override public func shouldOverrideLoad(_ navigationAction: WKNavigationAction) -> NSNumber? {
         guard let url = navigationAction.request.url,
               let scheme = url.scheme?.lowercased() else { return nil }
+        // 앱 화면 · 앱 오류 화면(capacitor://localhost/error.html) — 언제나 기본 정책(앱 안). 결제 흐름 표시가 켜져 있어도
+        // 오류 화면을 앱 스킴처럼 밖으로 열지 않는다.
+        if isAppURL(url) { return nil }
         let currentURL: URL? = bridge?.webView?.url
-        let inPayment = isPaymentPage(currentURL)
+        // 결제 중 = 지금 화면이 결제 페이지 · 또는 결제 흐름 표시가 켜져 있고 지금 화면이 앱 화면이 아님(오류 화면 위의 뒤로 — 머리말)
+        let inPayment = isPaymentPage(currentURL) || (inPayFlow && !isAppPage(currentURL))
 
         if scheme == "http" || scheme == "https" {
             // 새 창·iframe 은 기본 정책에 맡긴다 (iframe 은 원래 허용된다)
@@ -123,14 +171,24 @@ public class TaamPayNavPlugin: CAPPlugin, CAPBridgedPlugin {
             guard let host = url.host?.lowercased() else { return nil }
             if isAppHost(host) { return nil }                                     // successUrl 포함 — 기본 정책이 앱 안에서 연다
             if TaamPayNavPlugin.hostIn(host, TaamPayNavPlugin.storeHosts) { return nil }
-            if TaamPayNavPlugin.hostIn(host, TaamPayNavPlugin.payStartHosts) { return NSNumber(value: false) }   // 토스 결제창
-            if inPayment { return NSNumber(value: false) }                        // 카카오페이·카드사 등 — 앱 안
+            if TaamPayNavPlugin.hostIn(host, TaamPayNavPlugin.payStartHosts) {    // 토스 결제창
+                inPayFlow = true
+                return NSNumber(value: false)
+            }
+            if inPayment {                                                        // 카카오페이·카드사 등 — 앱 안
+                inPayFlow = true
+                return NSNumber(value: false)
+            }
             return nil                                                            // 앱 화면의 외부 링크 — 종전대로 Safari
         }
         if TaamPayNavPlugin.passSchemes.contains(scheme) { return nil }
 
         let storeURL = TaamPayNavPlugin.appStoreURLs[scheme]
         if !inPayment && storeURL == nil { return nil }                           // 앱 화면의 tel: · mailto: 등 — 기본 정책
+        // 앱 화면의 iframe(유튜브 광고 · 지도 embed)이 결제 앱 스킴으로 가도 앱을 열지 않는다 — 기본 정책(iframe 은 허용 →
+        // 앱 스킴은 못 읽어 끝난다 · 1.03 과 같다). 결제 페이지 안의 iframe 은 그대로 연다(국내 PG·카드사가 숨은 iframe 으로
+        // 앱을 띄운다). 안드로이드 머리말 9(S2R2-AND-B2 · 크롬 shouldBlockSubframeAppLaunches)와 같은 선 — iOS 는 사용자 동작을 못 본다.
+        if !inPayment, let frame = navigationAction.targetFrame, !frame.isMainFrame { return nil }
 
         var target: URL = url
         if scheme == "itmss", let https = URL(string: "https" + String(url.absoluteString.dropFirst(5))) {
@@ -145,6 +203,79 @@ public class TaamPayNavPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
         return NSNumber(value: true)
+    }
+
+    /// 앱 자신의 주소인가 — 스킴·호스트가 server.url(https://taam-app.vercel.app) 또는 localURL(capacitor://localhost)과 같다
+    private func isAppURL(_ url: URL) -> Bool {
+        guard let config = bridge?.config, let s = url.scheme?.lowercased(), let h = url.host?.lowercased() else { return false }
+        for base in [config.serverURL, config.localURL] where base.scheme?.lowercased() == s && base.host?.lowercased() == h {
+            return true
+        }
+        return false
+    }
+
+    /// 지금 화면이 앱 화면(http(s) · server.url 호스트)인가 — 결제 흐름 표시를 끄는 곳. 오류 화면(capacitor://localhost)은 아니다.
+    private func isAppPage(_ url: URL?) -> Bool {
+        guard let u = url, let s = u.scheme?.lowercased(), s == "http" || s == "https",
+              let h = u.host?.lowercased(), let sh = bridge?.config.serverURL.host?.lowercased() else { return false }
+        return h == sh
+    }
+
+    // ═══ TaamWebViewProxy 가 부른다 ═══
+
+    /// 메인 프레임이 커밋됐다 — 앱 화면이면 결제 흐름이 끝났다(successUrl · failUrl · 뒤로)
+    func noteCommitted(_ url: URL?) {
+        lastCommittedURL = url
+        if isAppPage(url) { inPayFlow = false }
+    }
+
+    /// 메인 프레임 이동 실패 — true 면 여기서 끝냈다(Capacitor 의 errorPath 를 부르지 않는다). 머리말 「이동 실패 다루기」.
+    func handleNavigationFailure(_ webView: WKWebView, error: Error) -> Bool {
+        let ns = error as NSError
+        if TaamPayNavPlugin.isCancelLike(domain: ns.domain, code: ns.code) {
+            CAPLog.print("⚡️  TaamPayNav: 취소된 이동 — 오류 화면을 띄우지 않음", ns.domain, String(ns.code))
+            return true
+        }
+        let failing = TaamPayNavPlugin.failingURL(of: ns)
+        let payFailure: Bool
+        if let f = failing {
+            payFailure = isPaymentPage(f)
+        } else {
+            payFailure = isPaymentPage(lastCommittedURL) || inPayFlow
+        }
+        guard payFailure, let errorURL = bridge?.config.errorPathURL else { return false }
+        inPayFlow = true
+        var comps = URLComponents(url: errorURL, resolvingAgainstBaseURL: false)
+        comps?.query = "pay=1"
+        webView.load(URLRequest(url: comps?.url ?? errorURL))
+        CAPLog.print("⚡️  TaamPayNav: 결제 페이지 연결 실패 — 결제 안내 오류 화면", ns.domain, String(ns.code))
+        return true
+    }
+
+    /// 웹 권한을 Capacitor 그대로 맡길 출처인가 — 앱 출처(server.url · localURL) 또는 http(s) tosspayments.com
+    func trustsOrigin(scheme: String, host: String) -> Bool {
+        guard let config = bridge?.config else { return false }
+        let s = scheme.lowercased()
+        let h = host.lowercased()
+        if h.isEmpty { return false }
+        for base in [config.serverURL, config.localURL] where base.scheme?.lowercased() == s && base.host?.lowercased() == h {
+            return true
+        }
+        return (s == "https" || s == "http") && TaamPayNavPlugin.hostIn(h, TaamPayNavPlugin.permissionHosts)
+    }
+
+    /// 실패가 아니라 취소다 — 다른 이동이 앞섰다(-999) · 정책이 막았다(102: 앱 스킴으로 가는 3xx · 다운로드)
+    static func isCancelLike(domain: String, code: Int) -> Bool {
+        if domain == NSURLErrorDomain && code == NSURLErrorCancelled { return true }
+        if domain == "WebKitErrorDomain" && code == 102 { return true }
+        return false
+    }
+
+    /// 실패한 주소 — NSURLErrorFailingURLErrorKey(URL) 또는 …StringErrorKey(문자열)
+    static func failingURL(of error: NSError) -> URL? {
+        if let u = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL { return u }
+        if let str = error.userInfo[NSURLErrorFailingURLStringErrorKey] as? String { return URL(string: str) }
+        return nil
     }
 
     private func isAppHost(_ host: String) -> Bool {
@@ -215,5 +346,95 @@ final class TaamBridgeGate: NSObject, WKScriptMessageHandler {
         let s = scheme.lowercased()
         let h = host.lowercased()
         return allowed.contains { $0.scheme == s && $0.host == h }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// WebView 델리게이트 프록시 (2026-11-16 적대 리뷰 3차 S2-IOS-R2-1 — 위 머리말)
+//   Capacitor 의 WebViewDelegationHandler 대신 navigationDelegate · uiDelegate 로 달린다. 직접 다루는 것은 다섯뿐:
+//     · didCommit — 결제 흐름 표시를 끈다(앱 화면) · Capacitor 가 구현하면 그대로 부른다
+//     · didFailProvisionalNavigation · didFail — 취소 오류 무시 · 결제 페이지 오류 화면(error.html?pay=1) · 나머지는 Capacitor 그대로
+//     · requestMediaCapturePermissionFor · requestDeviceOrientationAndMotionPermissionFor — 앱 밖 출처는 거절 · 나머지는 Capacitor 그대로
+//   그 밖의 델리게이트 메서드(정책 결정 · 시작 · 완료 · 인증 · 프로세스 종료 · 알림창 · 확인창 …)는 전부 forwardingTarget 으로
+//   Capacitor 핸들러에 그대로 간다. WebKit 은 델리게이트를 달 때 responds(to:) 로 무엇을 부를지 정하므로, Capacitor 핸들러가 하는
+//   것은 이 프록시도 한다고 답한다. 시그니처는 Capacitor 8.6.2 WebViewDelegationHandler 와 같은 글자다.
+//   target · plugin 은 weak — 핸들러는 CapacitorBridge 가, 프록시는 플러그인이 쥔다.
+//   프로토콜 채택은 확장(extension)에 둔다 — WebKit 델리게이트 프로토콜은 @MainActor 라 클래스 선언에서 채택하면 클래스 전체가
+//   메인 액터로 추론되고(SE-0316), NSObject 의 responds(to:) · forwardingTarget(for:) 재정의와 격리가 어긋난다.
+// ═══════════════════════════════════════════════════════════════
+final class TaamWebViewProxy: NSObject {
+    private weak var target: WebViewDelegationHandler?
+    private weak var plugin: TaamPayNavPlugin?
+
+    init(target: WebViewDelegationHandler, plugin: TaamPayNavPlugin) {
+        self.target = target
+        self.plugin = plugin
+        super.init()
+    }
+
+    override func responds(to aSelector: Selector!) -> Bool {
+        if super.responds(to: aSelector) { return true }
+        return target?.responds(to: aSelector) ?? false
+    }
+
+    override func forwardingTarget(for aSelector: Selector!) -> Any? {
+        if let t = target, t.responds(to: aSelector) { return t }
+        return super.forwardingTarget(for: aSelector)
+    }
+}
+
+// MARK: - WKNavigationDelegate — 셋만 직접 · 나머지는 forwardingTarget
+
+extension TaamWebViewProxy: WKNavigationDelegate {
+
+    // The force unwrap is part of the protocol declaration, so we should keep it.
+    // swiftlint:disable:next implicitly_unwrapped_optional
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        plugin?.noteCommitted(webView.url)
+        let d: WKNavigationDelegate? = target
+        d?.webView?(webView, didCommit: navigation)
+    }
+
+    // swiftlint:disable:next implicitly_unwrapped_optional
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if plugin?.handleNavigationFailure(webView, error: error) == true { return }
+        target?.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
+    }
+
+    // swiftlint:disable:next implicitly_unwrapped_optional
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if plugin?.handleNavigationFailure(webView, error: error) == true { return }
+        target?.webView(webView, didFail: navigation, withError: error)
+    }
+}
+
+// MARK: - WKUIDelegate — 권한 둘만 직접 · 알림창 등은 forwardingTarget
+
+extension TaamWebViewProxy: WKUIDelegate {
+
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        guard let p = plugin, p.trustsOrigin(scheme: origin.`protocol`, host: origin.host), let t = target else {
+            CAPLog.print("⚡️  TaamPayNav: 앱 밖 출처의 카메라·마이크 요청을 거절 —", origin.`protocol` + "://" + origin.host)
+            decisionHandler(.deny)
+            return
+        }
+        t.webView(webView, requestMediaCapturePermissionFor: origin, initiatedByFrame: frame, type: type, decisionHandler: decisionHandler)
+    }
+
+    func webView(_ webView: WKWebView,
+                 requestDeviceOrientationAndMotionPermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        guard let p = plugin, p.trustsOrigin(scheme: origin.`protocol`, host: origin.host), let t = target else {
+            decisionHandler(.deny)
+            return
+        }
+        t.webView(webView, requestDeviceOrientationAndMotionPermissionFor: origin, initiatedByFrame: frame, decisionHandler: decisionHandler)
     }
 }

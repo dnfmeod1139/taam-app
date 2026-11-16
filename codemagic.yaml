@@ -412,6 +412,9 @@ workflows:
           if [ -n "$EXE" ] && grep -a -q "TaamPayNavPlugin" "$APP/$EXE"; then echo "✅ 실행 파일에 TaamPayNavPlugin 클래스"; else echo "❌ 실행 파일에 TaamPayNavPlugin 클래스 없음 (exe=$EXE)"; FAIL=1; fi
           # 2026-11-16 적대 리뷰 S2-IOS-1 — 결제 중 앱 안에 뜬 다른 사이트가 네이티브 플러그인을 못 부르게 하는 문지기
           if [ -n "$EXE" ] && grep -a -q "TaamBridgeGate" "$APP/$EXE"; then echo "✅ 실행 파일에 TaamBridgeGate(브리지 문지기)"; else echo "❌ 실행 파일에 TaamBridgeGate 없음 (exe=$EXE)"; FAIL=1; fi
+          # 2026-11-16 적대 리뷰 3차 S2-IOS-R2-1 — 결제 페이지 오류 화면의 뒤로가 Safari 로 빠지지 않게 · 취소 오류 무시 · 웹 권한 거름
+          if [ -n "$EXE" ] && grep -a -q "TaamWebViewProxy" "$APP/$EXE"; then echo "✅ 실행 파일에 TaamWebViewProxy(이동 실패 · 웹 권한)"; else echo "❌ 실행 파일에 TaamWebViewProxy 없음 (exe=$EXE)"; FAIL=1; fi
+          if grep -q "pay=1" "$APP/public/error.html" 2>/dev/null; then echo "✅ error.html 결제 안내(?pay=1)"; else echo "❌ error.html 에 결제 안내(?pay=1) 없음 — www 복사 확인"; FAIL=1; fi
           if /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes" "$APP/Info.plist" | grep -q "playtaam"; then echo "✅ playtaam:// URL 스킴"; else echo "❌ playtaam:// URL 스킴 없음"; FAIL=1; fi
           if /usr/libexec/PlistBuddy -c "Print :LSApplicationQueriesSchemes" "$APP/Info.plist" | grep -q "kakaotalk"; then echo "✅ LSApplicationQueriesSchemes"; else echo "❌ LSApplicationQueriesSchemes 없음"; FAIL=1; fi
           exit $FAIL
@@ -427,6 +430,7 @@ workflows:
           echo "════ 출시 다음 단계 (iOS $MARKETING_VERSION · 빌드 $B) ════"
           echo "① TestFlight 에서 확인: 로그인 · 푸시 · 소셜 로그인 · 카카오페이 결제(카카오톡 승인 → 앱 복귀 → 결제 완료)"
           echo "   · 결제 페이지에서 바깥 링크로 간 뒤 그 페이지가 네이티브 브리지를 못 부르는지(콘솔: TaamPayNav 앱 밖 출처의 브리지 호출을 버림)"
+          echo "   · 결제 페이지에서 연결이 끊기면 「결제 페이지에 연결할 수 없습니다」 → 「이전 화면으로 · 결제 계속」이 Safari 가 아니라 앱 안으로 가는지"
           echo "② App Store Connect 에서 이 빌드를 제출·출시한다 (이 워크플로는 제출하지 않는다)"
           echo "③ 스토어에 실제로 출시된 뒤에만 — sql/app_version_force_update.sql 정책(min_build = latest_build = 새 빌드번호):"
           echo "   update public.app_config set value = jsonb_set(jsonb_set(value, '{ios,min_build}', '$B'::jsonb), '{ios,latest_build}', '$B'::jsonb), updated_at = now() where key = 'app_version';"
@@ -547,6 +551,12 @@ workflows:
       #   ⚠ 도메인의 /.well-known/assetlinks.json 과 서명 지문이 맞아야 검증된다.
       #     틀리면 조용히 실패한다(그냥 크롬으로 감) — 오류가 안 뜬다.
       #     확인: adb shell pm get-app-links com.playtaam.app
+      #   🔧 2026-11-16(적대 리뷰 3차 APPLINK-PATHS): 경로를 루트 「/」 하나로 좁힌다(android:path="/").
+      #     종전엔 두 호스트의 모든 경로를 앱이 받았는데 앱은 결제 복귀(/?toss_pay= · /?toss_done=) 밖의 링크를 버렸다 —
+      #     문자·카톡으로 보낸 결제 링크 /pay/?t= 와 /card/ 를 누르면 앱 첫 화면만 열리고 결제 페이지가 사라졌다.
+      #     이제 /pay/ · /card/ · /legal/ … 는 종전(2026-08-29 전)처럼 브라우저에서 열린다. 루트 링크(?invite= · ?ticket=)는
+      #     앱이 받아 index.html 의 _taamRouteAppLink 가 그 주소로 연다. 토스 successUrl·failUrl 과 크롬 「TAAM 앱 열기」
+      #     (intent://taam-app.vercel.app/?toss_done=…)은 모두 「/」 라 그대로 앱으로 온다.
       - name: App Links intent-filter 주입
         script: |
           set -ex
@@ -564,6 +574,7 @@ workflows:
           # 검증 대상에서 뺀다 (2026-09-07). www 링크를 다시 쓰려면 리다이렉트부터 풀어야 한다.
           hosts = ['taam-app.vercel.app', 'playtaam.com']
           data = '\n'.join('                <data android:scheme="https" android:host="%s" />' % h for h in hosts)
+          data += '\n                <data android:path="/" />'   # 루트만 — /pay/ · /card/ 는 브라우저로 (위 머리말)
           filt = ('\n            <intent-filter android:autoVerify="true">\n'
                   '                <action android:name="android.intent.action.VIEW" />\n'
                   '                <category android:name="android.intent.category.DEFAULT" />\n'
@@ -817,7 +828,7 @@ workflows:
           if [ -z "$APK" ]; then echo "❌ 릴리스 APK 를 찾지 못함"; exit 1; fi
           echo "검사 대상: $APK"
           FAIL=0
-          for C in "Lcom/playtaam/app/TaamPayNavPlugin;" "Lcom/playtaam/app/TaamPayNavPlugin\$PayWebViewClient;" "Lcom/capacitorjs/plugins/app/AppPlugin;"; do
+          for C in "Lcom/playtaam/app/TaamPayNavPlugin;" "Lcom/playtaam/app/TaamPayNavPlugin\$PayWebViewClient;" "Lcom/playtaam/app/TaamPayNavPlugin\$PayChromeClient;" "Lcom/capacitorjs/plugins/app/AppPlugin;"; do
             if unzip -p "$APK" 'classes*.dex' | grep -a -q -F "$C"; then echo "✅ $C"; else echo "❌ $C 없음"; FAIL=1; fi
           done
           # 2026-11-16 적대 리뷰 S2-BUILD-2 — 다시 만들어진 앱이 처음 연 결제 복귀 링크를 또 받지 않게(MainActivity 가 부른다)
@@ -827,6 +838,22 @@ workflows:
           MERGED=$(find android/app/build/intermediates -name AndroidManifest.xml -path '*merged_manifest*release*' 2>/dev/null | head -1)
           [ -n "$MERGED" ] || MERGED=$(find android/app/build/intermediates -name AndroidManifest.xml -path '*merged_manifest*' 2>/dev/null | head -1)
           if [ -n "$MERGED" ] && grep -q 'android:scheme="playtaam"' "$MERGED"; then echo "✅ playtaam:// intent-filter ($MERGED)"; else echo "❌ playtaam:// intent-filter 없음"; FAIL=1; fi
+          # 2026-11-16 적대 리뷰 3차 OPEN_TAAM — 푸시 탭(FCM click_action)을 받는 화면 · APPLINK-PATHS — App Links 는 루트만
+          if [ -n "$MERGED" ] && grep -q 'android:name="OPEN_TAAM"' "$MERGED"; then echo "✅ 푸시 탭 OPEN_TAAM intent-filter"; else echo "❌ OPEN_TAAM intent-filter 없음 — 푸시를 눌러도 앱이 안 열린다"; FAIL=1; fi
+          if [ -n "$MERGED" ] && python3 - "$MERGED" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          A = '{http://schemas.android.com/apk/res/android}'
+          ok = False
+          for f in ET.parse(sys.argv[1]).getroot().iter('intent-filter'):
+              if f.get(A + 'autoVerify') != 'true':
+                  continue
+              d = f.findall('data')
+              paths = [x.get(A + 'path') for x in d if x.get(A + 'path') is not None]
+              other = [x for x in d if x.get(A + 'pathPrefix') is not None or x.get(A + 'pathPattern') is not None or x.get(A + 'pathAdvancedPattern') is not None]
+              ok = paths == ['/'] and not other
+          sys.exit(0 if ok else 1)
+          PY
+          then echo "✅ App Links 는 루트(/)만 — /pay/ · /card/ 는 브라우저"; else echo "❌ App Links 경로가 루트 하나가 아니다"; FAIL=1; fi
           exit $FAIL
 
       # 🆕 2026-11-16: 출시 다음 단계 — 이 워크플로는 main 머지로 돌지 않고(triggering 없음) Play 에 올리지도 않는다
@@ -841,6 +868,7 @@ workflows:
           echo "════ 출시 다음 단계 (Android $MARKETING_VERSION · versionCode $B) ════"
           echo "① 위 「결제 내비게이션 포함 확인」이 전부 ✅ 인지 본다"
           echo "② APK 로 실기기 확인: 카카오페이 결제(카카오톡 승인 → 앱 복귀 → 결제 완료) · 결제 페이지에서 뒤로 · 앱 화면 외부 링크는 크롬"
+          echo "   · 앱을 뒤로 보낸 채 TAAM 푸시를 눌러 그 화면이 열리는지(OPEN_TAAM) · 결제 링크 문자(/pay/?t=)는 브라우저로 열리는지(App Links 루트만)"
           echo "③ AAB(android/app/build/outputs/bundle/release/*.aab)를 Play Console 에 손으로 올린다 (google_play 자동 게시 꺼짐)"
           echo "④ Play 에 실제로 출시된 뒤에만 — sql/app_version_force_update.sql 정책(min_build = latest_build = 새 빌드번호):"
           echo "   update public.app_config set value = jsonb_set(jsonb_set(value, '{android,min_build}', '$B'::jsonb), '{android,latest_build}', '$B'::jsonb), updated_at = now() where key = 'app_version';"

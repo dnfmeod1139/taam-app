@@ -18,7 +18,13 @@
 #         옛 ?toss_pay=success&paymentKey=… 를 또 받아 결제 확인이 엉뚱하게 다시 돌았다)
 #   ③ MainActivity 에 앱 복귀 스킴 playtaam:// intent-filter
 #      (토스 card.appScheme — ISP/페이북 앱이 결제 뒤 이 스킴으로 앱을 다시 부른다)
-#   ④ 확인 — @capacitor/app 이 capacitor.plugins.json 에 등록됐는가 (appUrlOpen 복귀)
+#   ④ MainActivity 에 푸시 탭 action OPEN_TAAM intent-filter (+ DEFAULT)
+#      send-push 가 FCM android.notification.click_action = "OPEN_TAAM" 으로 보낸다. 앱이 뒤에 있거나 꺼져 있을 때
+#      알림을 누르면 FCM 은 new Intent("OPEN_TAAM").setPackage(앱) 를 연다 — 받는 화면이 없으면 아무 일도 안 일어나
+#      푸시를 눌러도 앱이 안 열리고 알림 url 도 안 열렸다(2026-11-16 적대 리뷰 3차 OPEN_TAAM · 2026-08 부터).
+#      MainActivity 는 singleTask 라 떠 있으면 onNewIntent 로 받고, @capacitor/push-notifications 가 extras
+#      (google.message_id)를 보고 pushNotificationActionPerformed 를 쏜다.
+#   ⑤ 확인 — @capacitor/app 이 capacitor.plugins.json 에 등록됐는가 (appUrlOpen 복귀)
 #
 #   여러 번 돌려도 같은 결과(멱등). 무엇이든 예상과 다르면 실패로 끝낸다 —
 #   조용히 빠지면 또 크롬으로 새는 빌드가 스토어에 올라간다.
@@ -37,6 +43,7 @@ MANIFEST = os.path.join(ROOT, 'android/app/src/main/AndroidManifest.xml')
 PLUGINS_JSON = os.path.join(ROOT, 'android/app/src/main/assets/capacitor.plugins.json')
 
 RETURN_SCHEME = 'playtaam'
+PUSH_ACTION = 'OPEN_TAAM'   # supabase/functions/send-push/index.ts 의 android.notification.click_action 과 같은 글자
 REGISTER_LINE = 'registerPlugin(TaamPayNavPlugin.class);'
 RESET_LINE = 'TaamPayNavPlugin.resetStaleLaunchIntent(this, savedInstanceState);'
 
@@ -128,6 +135,24 @@ def patch_manifest():
     print('✅ 매니페스트 — %s:// intent-filter 추가' % RETURN_SCHEME)
 
 
+def patch_push_action():
+    src = open(MANIFEST, encoding='utf-8').read()
+    if ('android:name="%s"' % PUSH_ACTION) in src:
+        print('ℹ️  매니페스트 — %s 이미 있음' % PUSH_ACTION)
+        return
+    m = re.search(r'(<activity\b[^>]*android:name="[^"]*MainActivity"[^>]*>)', src)
+    if not m:
+        fail('매니페스트에서 MainActivity 를 찾지 못했습니다')
+    filt = ('\n            <!-- 푸시 알림 탭 — send-push 의 FCM click_action (scripts/android_paynav.py) -->'
+            '\n            <intent-filter>\n'
+            '                <action android:name="%s" />\n'
+            '                <category android:name="android.intent.category.DEFAULT" />\n'
+            '            </intent-filter>' % PUSH_ACTION)
+    src = src[:m.end()] + filt + src[m.end():]
+    open(MANIFEST, 'w', encoding='utf-8').write(src)
+    print('✅ 매니페스트 — %s intent-filter 추가(푸시 탭)' % PUSH_ACTION)
+
+
 def check_app_plugin():
     if not os.path.exists(PLUGINS_JSON):
         fail('capacitor.plugins.json 이 없습니다 — cap sync android 가 먼저 돌아야 합니다')
@@ -145,6 +170,7 @@ def main():
     copy_plugin(main_path)
     patch_main_activity(main_path)
     patch_manifest()
+    patch_push_action()
     check_app_plugin()
 
     # 결과를 다시 읽어 판정 — 선언이 아니라 결과를 본다
@@ -154,7 +180,8 @@ def main():
     i_sup = act.find('super.onCreate(')
     ok = (i_reg >= 0 and i_sup > i_reg and 0 <= i_rst < i_sup
           and os.path.exists(os.path.join(os.path.dirname(main_path), 'TaamPayNavPlugin.java'))
-          and ('android:scheme="%s"' % RETURN_SCHEME) in open(MANIFEST, encoding='utf-8').read())
+          and ('android:scheme="%s"' % RETURN_SCHEME) in open(MANIFEST, encoding='utf-8').read()
+          and open(MANIFEST, encoding='utf-8').read().count('android:name="%s"' % PUSH_ACTION) == 1)
     if not ok:
         fail('판정 실패 — 위 로그를 보세요')
     print('==== MainActivity ====')

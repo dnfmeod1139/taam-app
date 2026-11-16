@@ -18,6 +18,10 @@
 #      (2026-11-16 적대 리뷰 S2-IOS-1: 결제 중 앱 안에 뜬 다른 사이트가 Capacitor 플러그인을 부를 수 있었다)
 #   ⑤ 출시 다음 단계(native/test/release_check.py · PyYAML) — codemagic.yaml 두 워크플로 끝 스텝이 앱이 읽는
 #      빌드 번호로 app_version SQL 을 찍는지 실제로 bash 로 돌려 본다 (2026-11-16 적대 리뷰 S2-BUILD-3)
+#   ⑥ 매니페스트(native/test/manifest_check.py · PyYAML) — codemagic 「App Links intent-filter 주입」 → android_paynav.py 를
+#      CI 순서대로 돌린 매니페스트: 푸시 탭 OPEN_TAAM 필터 · App Links 는 루트(/)만 · APK 확인 스텝이 빠진 것을 잡는지
+#      (2026-11-16 적대 리뷰 3차 OPEN_TAAM · APPLINK-PATHS). android-all 이 있으면 실제 IntentFilter 로 맞춰 본다(ManifestTest).
+#   ⑦ iOS 결제 내비게이션(native/test/ios_nav_check.py) — 오류 화면·뒤로·취소 오류·웹 권한(2026-11-16 적대 리뷰 3차 S2-IOS-R2-1)
 #
 #   Xcode 타깃 등록(ios_paynav_xcodeproj.rb)·Swift 컴파일은 macOS 가 필요하다 —
 #   Codemagic 의 「결제 내비게이션 포함 확인 (IPA)」 스텝이 결과를 본다.
@@ -128,15 +132,28 @@ if (cd "$D" && TAAM_ROOT=. python3 "$ROOT/scripts/ios_paynav.py" >/dev/null 2>&1
 if python3 "$ROOT/native/test/ios_gate_check.py" "$ROOT/native/ios/TaamPayNavPlugin.swift" >"$TMP/ig.log" 2>&1; then ok "ios: 브리지 문지기 $(grep -c '^✅' "$TMP/ig.log")건"; else ng "ios: 브리지 문지기"; grep -v '^✅' "$TMP/ig.log"; fi
 if python3 "$ROOT/native/test/release_check.py" "$ROOT/codemagic.yaml" >"$TMP/rc.log" 2>&1; then ok "출시 다음 단계 $(grep -c '^✅' "$TMP/rc.log")건"; else ng "출시 다음 단계(codemagic.yaml)"; grep -v '^✅' "$TMP/rc.log"; fi
 
+# ── ⑥ 매니페스트 (CI 순서: App Links 스텝 → android_paynav.py) ──
+M="$TMP/m"; mkandroid "$M"
+MAN="$M/android/app/src/main/AndroidManifest.xml"
+python3 - "$ROOT/codemagic.yaml" "$M" <<'PY0' || ng "android: codemagic App Links 스텝을 돌리지 못함"
+import subprocess, sys, yaml
+st = [s for s in yaml.safe_load(open(sys.argv[1], encoding='utf-8'))['workflows']['android-capacitor-workflow']['scripts'] if s.get('name', '').startswith('App Links intent-filter 주입')]
+sys.exit(subprocess.run(['bash', '-c', st[0]['script']], cwd=sys.argv[2], capture_output=True).returncode if len(st) == 1 else 1)
+PY0
+if (cd "$M" && TAAM_ROOT=. python3 "$ROOT/scripts/android_paynav.py" >/dev/null 2>&1); then ok "android: App Links 뒤 결제 내비게이션"; else ng "android: App Links 뒤 결제 내비게이션"; fi
+if python3 "$ROOT/native/test/manifest_check.py" "$ROOT" "$M" >"$TMP/mc.log" 2>&1; then ok "android: 매니페스트 $(grep -c '^✅' "$TMP/mc.log")건(푸시 탭 · App Links 루트 · APK 확인 스텝)"; else ng "android: 매니페스트"; grep -v '^✅' "$TMP/mc.log"; fi
+if python3 "$ROOT/native/test/ios_nav_check.py" "$ROOT/native/ios/TaamPayNavPlugin.swift" "$ROOT/www/error.html" >"$TMP/in.log" 2>&1; then ok "ios: 결제 내비게이션 $(grep -c '^✅' "$TMP/in.log")건(오류 화면 · 뒤로 · 웹 권한)"; else ng "ios: 결제 내비게이션"; grep -v '^✅' "$TMP/in.log"; fi
+
 # ── ③ 안드로이드 컴파일 + 판단 로직 (android-all 이 있을 때만) ──
 JAR=${ANDROID_ALL_JAR:-}
 if [ -n "$JAR" ] && [ -f "$JAR" ] && command -v javac >/dev/null; then
   OUT="$TMP/out"; mkdir -p "$OUT"
   if javac -nowarn -encoding UTF-8 -cp "$JAR" -d "$OUT" $(find "$ROOT/native/test/stubs" -name '*.java') \
-       "$A"/android/app/src/main/java/com/playtaam/app/*.java "$ROOT/native/test/DecideTest.java" "$ROOT/native/test/LifecycleTest.java" >"$TMP/javac.log" 2>&1; then
+       "$A"/android/app/src/main/java/com/playtaam/app/*.java "$ROOT/native/test/DecideTest.java" "$ROOT/native/test/LifecycleTest.java" "$ROOT/native/test/ManifestTest.java" >"$TMP/javac.log" 2>&1; then
     ok "android: MainActivity + TaamPayNavPlugin 컴파일"
     if java -Dstdout.encoding=UTF-8 -cp "$JAR:$OUT" com.playtaam.app.DecideTest >"$TMP/dt.log" 2>&1; then ok "android: 판단 $(tail -1 "$TMP/dt.log")"; else ng "android: 판단 로직"; grep -v '^✅' "$TMP/dt.log"; fi
     if java -Dstdout.encoding=UTF-8 -cp "$JAR:$OUT" com.playtaam.app.LifecycleTest >"$TMP/lt.log" 2>&1; then ok "android: 생명주기 $(tail -1 "$TMP/lt.log")"; else ng "android: 생명주기(리스너·뒤로·결제 출발 표시)"; grep -v '^✅' "$TMP/lt.log"; fi
+    if java -Dstdout.encoding=UTF-8 -cp "$JAR:$OUT" com.playtaam.app.ManifestTest "$MAN" >"$TMP/mt.log" 2>&1; then ok "android: 매니페스트 해석 $(tail -1 "$TMP/mt.log")"; else ng "android: 매니페스트 해석(IntentFilter)"; grep -v '^✅' "$TMP/mt.log"; fi
   else
     ng "android: 컴파일"; grep -v '^Picked up' "$TMP/javac.log" | head -30
   fi

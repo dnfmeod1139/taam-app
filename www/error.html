@@ -15,10 +15,10 @@
 </style></head>
 <body><div class="w"><div class="b">
   <div style="font-size:34px">📡</div>
-  <h1>TAAM 에 연결할 수 없습니다</h1>
-  <p>인터넷 연결을 확인한 뒤 다시 시도해 주세요.<br>Wi-Fi·데이터가 켜져 있는데도 계속 이 화면이면, 기기 날짜·시간이 맞는지도 확인해 주세요.
+  <h1 id="t">TAAM 에 연결할 수 없습니다</h1>
+  <p id="m">인터넷 연결을 확인한 뒤 다시 시도해 주세요.<br>Wi-Fi·데이터가 켜져 있는데도 계속 이 화면이면, 기기 날짜·시간이 맞는지도 확인해 주세요.
   <small>Could not reach TAAM. Check your connection and try again.</small></p>
-  <button onclick="location.replace('https://taam-app.vercel.app/?r=' + Date.now())">다시 시도 · Retry</button>
+  <button id="rt" onclick="location.replace('https://taam-app.vercel.app/?r=' + Date.now())">다시 시도 · Retry</button>
   <!-- 🆕 2026-11-16 결제 도중(카카오페이·카드사 페이지 · 결제 완료 화면) 연결이 끊긴 경우 — 이전 화면으로 돌아가 결제를 이어 간다.
        「다시 시도」는 앱 첫 화면으로 가서 진행 중이던 결제 정보를 잃는다. 기록이 있을 때만 보인다. -->
   <button class="g" id="bk" style="display:none" onclick="history.back()">이전 화면으로 · Back</button>
@@ -28,6 +28,20 @@
 <script>
   // ES5 만 — 오래된 WebView 에서도 이 화면은 떠야 한다
   try { if (window.history && history.length > 1) { document.getElementById('bk').style.display = 'block'; document.getElementById('bn').style.display = 'block'; } } catch(e){}
+  // 🆕 2026-11-16(적대 리뷰 3차 S2-IOS-R2-1) 결제 페이지(카카오페이·카드사·토스) 연결이 끊겨 앱(iOS 1.04 TaamPayNav)이 ?pay=1 로 띄웠다 —
+  //   「이전 화면으로」가 결제를 이어 가는 길이므로 첫 버튼으로 올리고, 「다시 시도」(앱 첫 화면 — 진행 중인 결제를 잃는다)는 아래로.
+  try {
+    if (/[?&]pay=1(&|$)/.test(location.search || '') && window.history && history.length > 1) {
+      var bk = document.getElementById('bk'), rt = document.getElementById('rt');
+      document.getElementById('t').textContent = '결제 페이지에 연결할 수 없습니다';
+      document.getElementById('m').innerHTML = '연결이 잠시 끊겼습니다. 결제는 아직 끝나지 않았을 수 있습니다.<br>「이전 화면으로」를 눌러 결제를 이어 가 주세요.'
+        + '<small>The payment page could not be reached. Tap Back to continue your payment.</small>';
+      bk.className = ''; bk.textContent = '이전 화면으로 · 결제 계속 · Back';
+      rt.className = 'g'; rt.textContent = 'TAAM 첫 화면으로 · Home';
+      rt.parentNode.insertBefore(bk, rt);
+      document.getElementById('bn').innerHTML = '첫 화면으로 가면 진행 중이던 결제를 다시 해야 할 수 있습니다.<br>Going home may require paying again.';
+    }
+  } catch(e){}
   try { document.getElementById('d').textContent = (navigator.onLine ? 'online' : 'offline') + ' · ' + new Date().toISOString().slice(0,16) + ' · ' + (navigator.userAgent||'').slice(0,90); } catch(e){}
 </script>
 </body></html>

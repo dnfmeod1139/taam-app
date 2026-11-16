@@ -8,8 +8,11 @@ package com.getcapacitor;
 //      나머지는 ACTION_VIEW(크롬) — 여기서는 externalOpened 에 적는다 (Bridge.java:389-427)
 //   ⑤ WebViewClient 는 생성자 맨 앞에서 만들고(Bridge.java:209) 플러그인 load() 뒤 loadWebView() 가 WebView 에 단다
 //      (:281) — load() 에서 setWebViewClient 로 바꾼 것이 그대로 쓰인다. errorPath = error.html (capacitor.config.json)
+//   ⑥ loadWebView() 가 webView.setWebChromeClient(new BridgeWebChromeClient(this)) — 플러그인 load() 뒤(:280).
+//      BridgeWebChromeClient 생성자는 registerForActivityResult 를 부른다 — STARTED 뒤면 예외(:1008 · androidx).
+//      스텁은 onStart() 가 handleOnStart 를 다 부른 뒤(onActivityPostStarted) STARTED 로 본다.
 //   웹뷰는 생성자에서 null 이다 — 평범한 JVM 에는 WebView 공급자가 없어 CookieManager 를 부를 수 없다.
-//   테스트는 create() 뒤에 webView 를 꽂는다.
+//   테스트는 create() 뒤에 webView 를 꽂고 기본 크롬 클라이언트를 단다(loadWebView 의 그 줄).
 import android.net.Uri;
 import android.webkit.WebView;
 import androidx.appcompat.app.AppCompatActivity;
@@ -57,7 +60,16 @@ public class Bridge {
   void setWebViewListeners(List<WebViewListener> l) { this.webViewListeners = l; } //        Bridge.java:1477
   public void addWebViewListener(WebViewListener l) { webViewListeners.add(l); } //          Bridge.java:1497
   public void removeWebViewListener(WebViewListener l) { webViewListeners.remove(l); }
-  public void onStart() { for (Plugin p : plugins.values()) p.handleOnStart(); } //          Bridge.java:1344
+  public void onStart() { for (Plugin p : plugins.values()) p.handleOnStart(); started = true; } // Bridge.java:1344
+  // ── 웹 권한 흉내(BridgeWebChromeClient 스텁이 읽는다) ──
+  public boolean appHasPermission = true;   // 회원이 이미 TAAM 에 위치·카메라를 허용했다(지도 「내 위치」 · 사진 촬영)
+  public boolean dialogAnswer = true;        // 안드로이드 권한 대화상자에서 누를 답
+  public int systemDialogs = 0, launchers = 0;
+  public boolean started = false;            // 액티비티 STARTED — 이 뒤 registerForActivityResult 는 예외
+  public void registerForActivityResultStub() { //                                           Bridge.java:1008
+    if (started) throw new IllegalStateException("LifecycleOwner is attempting to register while current state is STARTED");
+    launchers++;
+  }
   public Plugin getPlugin(Class<? extends Plugin> c) { return plugins.get(c.getName()); }
   public boolean launchIntent(Uri url) { //                                                  Bridge.java:389
     for (Plugin p : plugins.values()) {
