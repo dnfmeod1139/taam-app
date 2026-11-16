@@ -24,10 +24,16 @@ package com.playtaam.app;
 //        토스 결제창에서 출발한 이동은 전부 앱 안에 머문다.
 //      · Play 스토어 주소 → 기본 정책(스토어 앱)
 //      · 그 밖(앱 화면에서 누른 외부 링크) → 기본 정책 그대로(크롬) — 종전과 같다
-//   2) intent:// — Intent.parseUri 로 풀어 결제 앱을 직접 띄운다(크롬과 같은 정리:
-//      BROWSABLE 추가 · component/selector 비움 · URI 권한 플래그 제거).
+//   2) intent:// — Intent.parseUri 로 풀어 결제 앱을 직접 띄운다. 크롬(ExternalNavigationHandler
+//      .sanitizeQueryIntentActivitiesIntent)과 똑같이 정리한다: 실행 플래그는 크롬 허용 목록만 ·
+//      BROWSABLE 추가 · component 비움 · **selector 없앰**(crbug.com/1254422). 데이터가 content: ·
+//      file: · javascript: · 브라우저 내부 스킴이면 띄우지 않는다(크롬과 같다).
 //      앱이 없으면 browser_fallback_url(앱 안) → 없으면 Play 스토어(package=).
 //      ⚠ Capacitor 기본은 intent:// 를 ACTION_VIEW 로 던져 ActivityNotFound 로 끝났다.
+//      ⚠ 2026-11-16 적대 리뷰(S2-AND-R1): 첫 판은 selector 를 남기고 위험한 실행 플래그도 남겼다 —
+//        selector 가 있으면 안드로이드는 대상을 selector 로만 고르고 본 인텐트(action·data·extras)는
+//        대상의 intent-filter 와 대조하지 않는다. 결제 페이지(또는 거기서 이어진 페이지)의 스크립트가
+//        TAAM 을 통해 다른 앱의 BROWSABLE 화면에 그 앱이 받지 않을 데이터를 보낼 수 있었다.
 //   3) 그 밖의 앱 스킴(kakaotalk:// · ispmobile:// · market:// …)
 //      결제 중이거나 알려진 결제 앱 스킴이면 ACTION_VIEW, 앱이 없으면 Play 스토어.
 //      앱 화면에서 누른 tel: · mailto: 등은 기본 정책 그대로.
@@ -36,6 +42,16 @@ package com.playtaam.app;
 //      capacitor.config.json plugins.App.disableBackButtonHandler=true 로 꺼 둔다.
 //   5) 서드파티 쿠키 허용 — 일부 카드사·간편결제 인증 화면이 iframe 쿠키를 쓴다
 //      (토스 웹뷰 연동 가이드 권장).
+//   6) 결제 페이지의 오류 화면 — 결제 페이지(앱이 아닌 http(s) 메인 프레임)가 네트워크 오류·HTTP 4xx/5xx 를
+//      내면 Capacitor 의 errorPath(https://localhost/error.html 「TAAM 에 연결할 수 없습니다」 → 앱 홈)로
+//      갈아 끼우지 않고 WebView 자기 오류 화면(또는 그 서버의 오류 페이지)을 그대로 둔다 — 크롬과 같다.
+//      그 화면은 「결제 페이지」라 뒤로 버튼이 결제 페이지로 돌아가 다시 시도할 수 있다(BridgeWebViewClient 를
+//      이어받은 PayWebViewClient · 앱 화면의 오류는 종전대로 error.html).
+//      ⚠ 2026-11-16 적대 리뷰(S2-AND-R2): 첫 판은 카카오에서 돌아온 뒤 토스 콜백이 한 번 실패하면 error.html 로
+//        바뀌고, 플러그인은 localhost 를 「앱 화면」으로 봐 뒤로가 앱을 나갔다 — 승인이 안 되고 홀드만 풀렸다.
+//   7) 다시 만들어진 앱이 처음 연 링크를 또 받지 않게 — MainActivity.onCreate 가 resetStaleLaunchIntent 를
+//      부른다(프로세스 복원 · 최근 앱에서 다시 엶). @capacitor/app 이 그 링크(결제 복귀 App Link 등)를
+//      appUrlOpen 으로 또 쏘아 옛 결제 확인이 엉뚱하게 다시 돌던 것(2026-11-16 적대 리뷰 S2-BUILD-2).
 //
 // 결과: 카카오톡에서 결제를 마치고 앱으로 돌아오면 WebView 는 카카오 결제 페이지에
 //   그대로 있고, 그 페이지가 토스 → successUrl(앱 주소)로 이어 간다. 승인은 로그인된
@@ -56,21 +72,31 @@ package com.playtaam.app;
 //   종전 동작)로 물러난다. 결제 화면이 이 코드 때문에 멈추는 일은 없어야 한다.
 // ═══════════════════════════════════════════════════════════════
 
+import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.webkit.CookieManager;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
+import com.getcapacitor.Bridge;
+import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.Logger;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.WebViewListener;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.lang.reflect.Method;
 import java.net.URISyntaxException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -98,9 +124,28 @@ public class TaamPayNavPlugin extends Plugin {
     /** 결제 앱 스킴 → 패키지 (앱이 없을 때 Play 스토어로). intent:// 는 package= 가 먼저다. */
     static final Map<String, String> SCHEME_PACKAGES = new HashMap<String, String>();
 
+    /**
+     * intent:// 정리 때 남기는 실행 플래그 — 크롬 ExternalNavigationHandler.ALLOWED_INTENT_FLAGS 와 같다.
+     * 그 밖(CLEAR_TASK · FORWARD_RESULT · EXCLUDE_FROM_RECENTS · NO_HISTORY · URI 권한 …)은 지운다.
+     */
+    static final int ALLOWED_INTENT_FLAGS = Intent.FLAG_EXCLUDE_STOPPED_PACKAGES
+        | Intent.FLAG_ACTIVITY_CLEAR_TOP
+        | Intent.FLAG_ACTIVITY_SINGLE_TOP
+        | Intent.FLAG_ACTIVITY_MATCH_EXTERNAL
+        | Intent.FLAG_ACTIVITY_NEW_TASK
+        | Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+        | Intent.FLAG_ACTIVITY_NEW_DOCUMENT
+        | Intent.FLAG_ACTIVITY_RETAIN_IN_RECENTS
+        | Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT;
+
+    /** intent:// 의 데이터로 다른 앱에 넘기지 않는 스킴 — 크롬과 같다(브라우저 내부 · content · file · fido) + javascript. */
+    static final Set<String> BLOCKED_INTENT_SCHEMES = new HashSet<String>();
+
     static {
         String[] pass = { "about", "data", "blob", "javascript", "file", "content", "filesystem", "chrome" };
         for (String s : pass) PASS_SCHEMES.add(s);
+        String[] blocked = { "about", "chrome", "chrome-native", "devtools", "content", "file", "fido", "javascript" };
+        for (String s : blocked) BLOCKED_INTENT_SCHEMES.add(s);
 
         SCHEME_PACKAGES.put("kakaotalk", "com.kakao.talk"); //             카카오페이
         SCHEME_PACKAGES.put("supertoss", "viva.republica.toss"); //        토스페이
@@ -141,6 +186,20 @@ public class TaamPayNavPlugin extends Plugin {
             if (internal != null && internal.length() > 0) appHosts.add(internal.toLowerCase(Locale.ROOT));
         } catch (Exception e) {
             Logger.warn(TAG, "앱 호스트를 읽지 못함: " + e.getMessage());
+        }
+
+        // 결제 페이지의 오류 화면 — errorPath(앱 오류 화면)로 갈아 끼우지 않는 WebViewClient (머리말 6)
+        //   Bridge 생성자 안(registerAllPlugins → load)이라 바로 뒤 loadWebView() 가 이 클라이언트를 WebView 에 단다.
+        //   다른 플러그인이 이미 자기 클라이언트로 바꿔 놓았으면 건드리지 않는다(종전 동작).
+        try {
+            BridgeWebViewClient cur = bridge.getWebViewClient();
+            if (cur == null || cur.getClass() == BridgeWebViewClient.class) {
+                bridge.setWebViewClient(new PayWebViewClient(bridge, this));
+            } else {
+                Logger.warn(TAG, "다른 WebViewClient 가 있어 결제 페이지 오류 화면은 종전대로 — " + cur.getClass().getName());
+            }
+        } catch (Exception e) {
+            Logger.warn(TAG, "WebViewClient 교체 실패 — 결제 페이지 오류 화면은 종전대로: " + e.getMessage());
         }
 
         // 서드파티 쿠키 — 카드사·간편결제 인증 iframe (토스 웹뷰 가이드)
@@ -346,23 +405,35 @@ public class TaamPayNavPlugin extends Plugin {
     }
 
     /**
-     * intent:// 를 크롬과 같은 방식으로 정리한다 — 웹 페이지가 공개되지 않은 화면(컴포넌트)을
-     * 직접 열거나, 우리 앱의 파일(FileProvider) 권한을 넘기지 못하게.
+     * intent:// 를 크롬과 **똑같이** 정리한다 (ExternalNavigationHandler.sanitizeQueryIntentActivitiesIntent) —
+     * 웹 페이지가 공개되지 않은 화면(컴포넌트)을 직접 열거나, 우리 앱의 파일(FileProvider) 권한을 넘기거나,
+     * selector 로 대상의 intent-filter 를 비켜 가지 못하게.
+     *   · 실행 플래그 — 크롬 허용 목록(ALLOWED_INTENT_FLAGS)만 남긴다(URI 권한 플래그도 여기서 빠진다)
+     *   · BROWSABLE 추가 · component 비움
+     *   · selector 없앰 — selector 가 있으면 안드로이드는 대상을 selector 로만 고르고 본 인텐트(action·data·
+     *     extras)는 대상 필터와 대조하지 않는다(crbug.com/1254422). 국내 결제 intent(카카오톡 · ISP · 카드사)는
+     *     SEL; 을 쓰지 않는다 — 크롬에서 그대로 도는 모양이다.
+     * ⚠ selector 의 package(스토어 대체 경로)가 필요하면 이 함수 **전에** selectorPackage() 로 읽어 둔다.
      */
     static Intent sanitize(Intent intent) {
+        intent.setFlags(intent.getFlags() & ALLOWED_INTENT_FLAGS);
         intent.addCategory(Intent.CATEGORY_BROWSABLE);
         intent.setComponent(null);
-        int grant = Intent.FLAG_GRANT_READ_URI_PERMISSION
-            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-            | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION;
-        intent.setFlags(intent.getFlags() & ~grant);
-        Intent selector = intent.getSelector();
-        if (selector != null) {
-            selector.addCategory(Intent.CATEGORY_BROWSABLE);
-            selector.setComponent(null);
-        }
+        intent.setSelector(null);
         return intent;
+    }
+
+    /** selector 의 package — sanitize() 가 selector 를 없애기 전에 읽는다(앱이 없을 때 Play 스토어로). */
+    static String selectorPackage(Intent intent) {
+        Intent sel = intent == null ? null : intent.getSelector();
+        return sel == null ? null : sel.getPackage();
+    }
+
+    /** 다른 앱에 넘기지 않는 데이터인가 — content: · file: · javascript: · 브라우저 내부 스킴 (크롬과 같다). */
+    static boolean isBlockedIntent(Intent intent) {
+        if (intent == null) return true;
+        String s = lower(intent.getScheme());
+        return s != null && BLOCKED_INTENT_SCHEMES.contains(s);
     }
 
     // ═══ 실행 ═══
@@ -375,7 +446,12 @@ public class TaamPayNavPlugin extends Plugin {
             Logger.warn(TAG, "intent 주소를 해석하지 못함");
             return;
         }
+        String selPkg = selectorPackage(intent); // 정리하면 selector 가 없어진다 — 스토어 대체 경로용으로 먼저 읽는다
         sanitize(intent);
+        if (isBlockedIntent(intent)) {
+            Logger.warn(TAG, "띄우지 않는 intent 데이터 — " + intent.getScheme());
+            return;
+        }
         if (tryStart(intent)) {
             Logger.debug(TAG, "앱 실행 — intent " + intent.getScheme() + " / " + intent.getPackage());
             return;
@@ -397,7 +473,7 @@ public class TaamPayNavPlugin extends Plugin {
             }
         }
         String pkg = intent.getPackage();
-        if (pkg == null && intent.getSelector() != null) pkg = intent.getSelector().getPackage();
+        if (pkg == null) pkg = selPkg;
         if (pkg == null) pkg = SCHEME_PACKAGES.get(lower(intent.getScheme()));
         if (pkg != null) openStore(pkg);
         else Logger.warn(TAG, "실행할 앱이 없고 대체 경로도 없음 — " + intent.getScheme());
@@ -489,5 +565,114 @@ public class TaamPayNavPlugin extends Plugin {
         } finally {
             syncBack(wv);
         }
+    }
+
+    // ═══ 결제 페이지의 오류 화면 (머리말 6) ═══
+
+    /**
+     * 이 오류는 WebView 자기 화면으로 둘 것인가 — 결제 페이지(앱이 아닌 http(s))의 메인 프레임 오류.
+     * 앱 화면(앱 호스트 · localhost)·하위 프레임·그 밖의 스킴은 false = Capacitor 그대로(메인 프레임이면 error.html).
+     */
+    static boolean keepsOwnErrorPage(Uri url, boolean mainFrame, Set<String> appHosts) {
+        if (!mainFrame || url == null) return false;
+        String s = lower(url.getScheme());
+        if (!"http".equals(s) && !"https".equals(s)) return false;
+        String h = lower(url.getHost());
+        return h != null && !appHosts.contains(h);
+    }
+
+    boolean keepsOwnErrorPage(WebResourceRequest request) {
+        try {
+            return request != null && keepsOwnErrorPage(request.getUrl(), request.isForMainFrame(), appHosts);
+        } catch (Exception e) {
+            return false; // 모르면 종전 동작
+        }
+    }
+
+    /**
+     * Capacitor 의 BridgeWebViewClient 를 그대로 이어받는다 — 바꾸는 것은 결제 페이지 메인 프레임 오류 하나:
+     * errorPath(앱 오류 화면)로 갈아 끼우지 않고 WebView 가 보여 주는 오류 화면(또는 서버의 오류 페이지)을 둔다.
+     * 페이지 리스너(onReceivedError · onReceivedHttpError)는 종전처럼 부른다.
+     */
+    static class PayWebViewClient extends BridgeWebViewClient {
+
+        private final Bridge capBridge;
+        private final TaamPayNavPlugin plugin;
+
+        PayWebViewClient(Bridge bridge, TaamPayNavPlugin plugin) {
+            super(bridge);
+            this.capBridge = bridge;
+            this.plugin = plugin;
+        }
+
+        @Override
+        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            if (plugin.keepsOwnErrorPage(request)) {
+                dispatchError(view, false);
+                return;
+            }
+            super.onReceivedError(view, request, error);
+        }
+
+        @Override
+        public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
+            if (plugin.keepsOwnErrorPage(request)) {
+                dispatchError(view, true);
+                return;
+            }
+            super.onReceivedHttpError(view, request, errorResponse);
+        }
+
+        /** 종전처럼 페이지 리스너에 알린다 — Bridge.getWebViewListeners() 는 패키지 전용이라 리플렉션(실패해도 알림만 빠진다). */
+        @SuppressWarnings("unchecked")
+        private void dispatchError(WebView view, boolean http) {
+            try {
+                Method m = Bridge.class.getDeclaredMethod("getWebViewListeners");
+                m.setAccessible(true);
+                Object o = m.invoke(capBridge);
+                if (!(o instanceof List)) return;
+                for (Object l : new ArrayList<Object>((List<Object>) o)) {
+                    if (!(l instanceof WebViewListener)) continue;
+                    if (http) ((WebViewListener) l).onReceivedHttpError(view);
+                    else ((WebViewListener) l).onReceivedError(view);
+                }
+            } catch (Exception e) {
+                Logger.debug(TAG, "오류 리스너 알림 생략 — " + e.getMessage());
+            }
+        }
+    }
+
+    // ═══ 다시 만들어진 앱이 처음 연 링크를 또 받지 않게 (머리말 7) ═══
+
+    /**
+     * MainActivity.onCreate 에서 super.onCreate **전에** 부른다(scripts/android_paynav.py).
+     *   BridgeActivity.load() 는 언제나 onNewIntent(getIntent()) 를 부르고, @capacitor/app 은 VIEW+데이터면
+     *   appUrlOpen 을 다시 쏜다(retainUntilConsumed). getIntent() 는 그 task 를 처음 연 인텐트 그대로라
+     *   ① 프로세스가 죽었다 되살아날 때(savedInstanceState 있음) ② 최근 앱에서 다시 열 때(FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+     *   이미 처리한 링크(크롬 「TAAM 앱 열기」의 ?toss_pay=success&paymentKey=… · ?toss_done=1 · 푸시 탭)가 또 들어가
+     *   옛 결제 확인·「결제가 완료되었어요」가 뜬금없이 다시 돌았다. 그 두 경우만 런처 인텐트로 바꿔 둔다.
+     * 예외는 삼킨다 — 실패하면 종전 동작(옛 링크를 한 번 더 받는다).
+     */
+    public static void resetStaleLaunchIntent(Activity activity, Bundle savedInstanceState) {
+        try {
+            if (activity == null) return;
+            Intent cur = activity.getIntent();
+            if (!isStaleLaunch(savedInstanceState != null, cur)) return;
+            Intent fresh = new Intent(Intent.ACTION_MAIN);
+            fresh.addCategory(Intent.CATEGORY_LAUNCHER);
+            if (cur.getComponent() != null) fresh.setComponent(cur.getComponent());
+            activity.setIntent(fresh);
+            Logger.debug(TAG, "다시 만들어짐 — 처음 연 인텐트를 런처 인텐트로 바꿈");
+        } catch (Exception e) {
+            Logger.warn(TAG, "처음 연 인텐트를 바꾸지 못함 — 종전대로: " + e.getMessage());
+        }
+    }
+
+    /** 다시 만들어진 시작인가 + 다시 보내면 안 되는 것(데이터 · extras · MAIN 이 아닌 action)을 싣고 있나. */
+    static boolean isStaleLaunch(boolean restored, Intent intent) {
+        if (intent == null) return false;
+        boolean fromHistory = (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0;
+        if (!restored && !fromHistory) return false;
+        return intent.getData() != null || intent.getExtras() != null || !Intent.ACTION_MAIN.equals(intent.getAction());
     }
 }

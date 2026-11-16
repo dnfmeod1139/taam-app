@@ -7,6 +7,11 @@ import androidx.lifecycle.LifecycleOwner;
 public class ComponentActivity extends android.app.Activity implements LifecycleOwner {
   private OnBackPressedDispatcher d;
   public java.util.List<Intent> started;
+  /** 이 인텐트를 받을 앱이 없다고 칠 조건 — 테스트가 정한다(없으면 언제나 실행됨) */
+  public java.util.function.Predicate<Intent> notFound;
   public final OnBackPressedDispatcher getOnBackPressedDispatcher() { if (d == null) d = new OnBackPressedDispatcher(); return d; }
-  @Override public void startActivity(Intent intent) { if (started == null) started = new java.util.ArrayList<>(); started.add(intent); }
+  @Override public void startActivity(Intent intent) {
+    if (notFound != null && notFound.test(intent)) throw new android.content.ActivityNotFoundException("테스트: 받을 앱 없음");
+    if (started == null) started = new java.util.ArrayList<>(); started.add(intent);
+  }
 }

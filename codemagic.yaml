@@ -62,6 +62,7 @@ workflows:
           - 'assets/**'
           - 'native/ios/**'              # 🆕 2026-11-16 결제 내비게이션 플러그인(Swift)
           - 'scripts/ios_paynav*'
+          - 'www/error.html'             # 🆕 2026-11-16 네이티브 오류 화면(server.errorPath) — 결제 도중 「이전 화면으로」
 
     scripts:
       - name: STEP A — print versions
@@ -409,9 +410,28 @@ workflows:
           if grep -q '"TaamPayNavPlugin"' "$APP/capacitor.config.json"; then echo "✅ packageClassList 에 TaamPayNavPlugin"; else echo "❌ packageClassList 에 TaamPayNavPlugin 없음"; FAIL=1; fi
           if grep -q '"AppPlugin"' "$APP/capacitor.config.json"; then echo "✅ packageClassList 에 AppPlugin(@capacitor/app)"; else echo "❌ AppPlugin 없음"; FAIL=1; fi
           if [ -n "$EXE" ] && grep -a -q "TaamPayNavPlugin" "$APP/$EXE"; then echo "✅ 실행 파일에 TaamPayNavPlugin 클래스"; else echo "❌ 실행 파일에 TaamPayNavPlugin 클래스 없음 (exe=$EXE)"; FAIL=1; fi
+          # 2026-11-16 적대 리뷰 S2-IOS-1 — 결제 중 앱 안에 뜬 다른 사이트가 네이티브 플러그인을 못 부르게 하는 문지기
+          if [ -n "$EXE" ] && grep -a -q "TaamBridgeGate" "$APP/$EXE"; then echo "✅ 실행 파일에 TaamBridgeGate(브리지 문지기)"; else echo "❌ 실행 파일에 TaamBridgeGate 없음 (exe=$EXE)"; FAIL=1; fi
           if /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes" "$APP/Info.plist" | grep -q "playtaam"; then echo "✅ playtaam:// URL 스킴"; else echo "❌ playtaam:// URL 스킴 없음"; FAIL=1; fi
           if /usr/libexec/PlistBuddy -c "Print :LSApplicationQueriesSchemes" "$APP/Info.plist" | grep -q "kakaotalk"; then echo "✅ LSApplicationQueriesSchemes"; else echo "❌ LSApplicationQueriesSchemes 없음"; FAIL=1; fi
           exit $FAIL
+
+      # 🆕 2026-11-16: 출시 다음 단계 — 이 워크플로는 TestFlight 까지만 간다(App Store 제출은 사람이).
+      #   그리고 스토어에 나가도 옛 앱(1.03)에는 업데이트 안내가 안 뜬다 — taamCheckAppUpdate 는
+      #   app_config.app_version 의 빌드 번호만 보는데 그 값은 손으로 올려야 한다(적대 리뷰 S2-BUILD-3).
+      #   여기 찍는 번호 = 위 「빌드 버전을 User-Agent 에 새김」의 APP_UA_BUILD 와 같은 식(앱이 읽는 숫자).
+      - name: 출시 다음 단계 (수동 — App Store 제출 · 업데이트 안내 번호)
+        script: |
+          set +e
+          B=$(($BUILD_NUMBER + 1))
+          echo "════ 출시 다음 단계 (iOS $MARKETING_VERSION · 빌드 $B) ════"
+          echo "① TestFlight 에서 확인: 로그인 · 푸시 · 소셜 로그인 · 카카오페이 결제(카카오톡 승인 → 앱 복귀 → 결제 완료)"
+          echo "   · 결제 페이지에서 바깥 링크로 간 뒤 그 페이지가 네이티브 브리지를 못 부르는지(콘솔: TaamPayNav 앱 밖 출처의 브리지 호출을 버림)"
+          echo "② App Store Connect 에서 이 빌드를 제출·출시한다 (이 워크플로는 제출하지 않는다)"
+          echo "③ 스토어에 실제로 출시된 뒤에만 — sql/app_version_force_update.sql 정책(min_build = latest_build = 새 빌드번호):"
+          echo "   update public.app_config set value = jsonb_set(jsonb_set(value, '{ios,min_build}', '$B'::jsonb), '{ios,latest_build}', '$B'::jsonb), updated_at = now() where key = 'app_version';"
+          echo "   (강제 없이 권장만 하려면 latest_build 만 올린다)"
+          exit 0
 
     artifacts:
       - build/ios/ipa/*.ipa
@@ -468,6 +488,8 @@ workflows:
 
     # ⚠ keystore 업로드 전엔 실패하므로 자동 트리거 없음 — 준비 후 'Start new build'로 수동 실행.
     #   (안정화되면 위 ios 처럼 triggering 추가 가능)
+    #   ⚠ 2026-11-16: 그래서 main 에 머지해도 결제 내비게이션(1.04)은 안드로이드 회원에게 가지 않는다 —
+    #     이 워크플로를 손으로 돌리고 AAB 를 Play 에 손으로 올린다(맨 끝 「출시 다음 단계」 스텝이 순서·번호를 찍는다).
 
     scripts:
       - name: npm install (prod only)
@@ -795,15 +817,35 @@ workflows:
           if [ -z "$APK" ]; then echo "❌ 릴리스 APK 를 찾지 못함"; exit 1; fi
           echo "검사 대상: $APK"
           FAIL=0
-          for C in "Lcom/playtaam/app/TaamPayNavPlugin;" "Lcom/capacitorjs/plugins/app/AppPlugin;"; do
-            if unzip -p "$APK" 'classes*.dex' | grep -a -q "$C"; then echo "✅ $C"; else echo "❌ $C 없음"; FAIL=1; fi
+          for C in "Lcom/playtaam/app/TaamPayNavPlugin;" "Lcom/playtaam/app/TaamPayNavPlugin\$PayWebViewClient;" "Lcom/capacitorjs/plugins/app/AppPlugin;"; do
+            if unzip -p "$APK" 'classes*.dex' | grep -a -q -F "$C"; then echo "✅ $C"; else echo "❌ $C 없음"; FAIL=1; fi
           done
+          # 2026-11-16 적대 리뷰 S2-BUILD-2 — 다시 만들어진 앱이 처음 연 결제 복귀 링크를 또 받지 않게(MainActivity 가 부른다)
+          if unzip -p "$APK" 'classes*.dex' | grep -a -q -F "resetStaleLaunchIntent"; then echo "✅ MainActivity 처음 인텐트 정리(resetStaleLaunchIntent)"; else echo "❌ resetStaleLaunchIntent 없음"; FAIL=1; fi
           if unzip -p "$APK" assets/capacitor.plugins.json | grep -q "com.capacitorjs.plugins.app.AppPlugin"; then echo "✅ capacitor.plugins.json 에 AppPlugin"; else echo "❌ capacitor.plugins.json 에 AppPlugin 없음"; FAIL=1; fi
           if unzip -p "$APK" assets/capacitor.config.json | grep -q '"disableBackButtonHandler": *true'; then echo "✅ 뒤로 버튼 종전 동작(disableBackButtonHandler)"; else echo "❌ disableBackButtonHandler 없음 — 앱 화면에서 뒤로 버튼이 먹통이 된다"; FAIL=1; fi
           MERGED=$(find android/app/build/intermediates -name AndroidManifest.xml -path '*merged_manifest*release*' 2>/dev/null | head -1)
           [ -n "$MERGED" ] || MERGED=$(find android/app/build/intermediates -name AndroidManifest.xml -path '*merged_manifest*' 2>/dev/null | head -1)
           if [ -n "$MERGED" ] && grep -q 'android:scheme="playtaam"' "$MERGED"; then echo "✅ playtaam:// intent-filter ($MERGED)"; else echo "❌ playtaam:// intent-filter 없음"; FAIL=1; fi
           exit $FAIL
+
+      # 🆕 2026-11-16: 출시 다음 단계 — 이 워크플로는 main 머지로 돌지 않고(triggering 없음) Play 에 올리지도 않는다
+      #   (google_play 꺼짐). 카카오페이가 크롬으로 새던 신고는 안드로이드였다 — 이 빌드를 손으로 돌리고 AAB 를
+      #   손으로 올려야 회원에게 간다. 그리고 옛 앱(1.03)에 업데이트 안내를 띄우려면 app_config.app_version 을
+      #   손으로 올린다(적대 리뷰 S2-BUILD-3). 여기 찍는 번호 = versionCode = APP_UA_BUILD(앱이 읽는 숫자).
+      #   ⚠ 1단계(웹·서버 — 크롬으로 빠진 결제를 로그인 없이 마무리)를 먼저 내보낸다 — 1.03 회원은 그것에만 기댄다.
+      - name: 출시 다음 단계 (수동 — Play 업로드 · 업데이트 안내 번호)
+        script: |
+          set +e
+          B=$((1000 + $BUILD_NUMBER))
+          echo "════ 출시 다음 단계 (Android $MARKETING_VERSION · versionCode $B) ════"
+          echo "① 위 「결제 내비게이션 포함 확인」이 전부 ✅ 인지 본다"
+          echo "② APK 로 실기기 확인: 카카오페이 결제(카카오톡 승인 → 앱 복귀 → 결제 완료) · 결제 페이지에서 뒤로 · 앱 화면 외부 링크는 크롬"
+          echo "③ AAB(android/app/build/outputs/bundle/release/*.aab)를 Play Console 에 손으로 올린다 (google_play 자동 게시 꺼짐)"
+          echo "④ Play 에 실제로 출시된 뒤에만 — sql/app_version_force_update.sql 정책(min_build = latest_build = 새 빌드번호):"
+          echo "   update public.app_config set value = jsonb_set(jsonb_set(value, '{android,min_build}', '$B'::jsonb), '{android,latest_build}', '$B'::jsonb), updated_at = now() where key = 'app_version';"
+          echo "   (강제 없이 권장만 하려면 latest_build 만 올린다)"
+          exit 0
 
     artifacts:
       - android/app/build/outputs/**/*.aab

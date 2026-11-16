@@ -71,7 +71,8 @@ public class DecideTest {
     ok("addHostOf", h.equals(new HashSet<>(Arrays.asList("taam-app.vercel.app"))));
     ok("isPackageName ok", TaamPayNavPlugin.isPackageName("com.kakao.talk"));
     ok("isPackageName 주입 차단", !TaamPayNavPlugin.isPackageName("com.x&id=evil") && !TaamPayNavPlugin.isPackageName("nodot") && !TaamPayNavPlugin.isPackageName(null));
-    // intent 정리 (크롬과 같은 방식)
+    // intent 정리 — 크롬 ExternalNavigationHandler.sanitizeQueryIntentActivitiesIntent 와 똑같이
+    //   2026-11-16 적대 리뷰(S2-AND-R1): 첫 판은 selector 와 크롬이 지우는 실행 플래그를 남겼다 — 아래 「selector 없음」·「플래그」 는 옛 판에서 ❌
     Intent it = Intent.parseUri("intent://kakaopay/pg?url=https%3A%2F%2Fx#Intent;scheme=kakaotalk;package=com.kakao.talk;S.browser_fallback_url=https%3A%2F%2Fm.kakaopay.com%2Ff;launchFlags=0x400000C3;component=com.evil/.X;end", Intent.URI_INTENT_SCHEME);
     TaamPayNavPlugin.sanitize(it);
     ok("intent data = kakaotalk://kakaopay/pg?...", "kakaotalk://kakaopay/pg?url=https%3A%2F%2Fx".equals(String.valueOf(it.getData())));
@@ -79,11 +80,49 @@ public class DecideTest {
     ok("intent BROWSABLE", it.hasCategory(Intent.CATEGORY_BROWSABLE));
     ok("intent component 비움", it.getComponent() == null);
     ok("intent URI 권한 플래그 제거", (it.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) == 0);
-    ok("intent 다른 플래그는 유지(NO_HISTORY)", (it.getFlags() & 0x40000000) != 0); ok("intent PERSISTABLE·PREFIX 제거", (it.getFlags() & 0xC0) == 0);
+    ok("intent 크롬 허용 밖 플래그 제거(NO_HISTORY)", (it.getFlags() & 0x40000000) == 0); ok("intent PERSISTABLE·PREFIX 제거", (it.getFlags() & 0xC0) == 0);
     ok("browser_fallback_url", "https://m.kakaopay.com/f".equals(it.getStringExtra("browser_fallback_url")));
+    int allowed = Intent.FLAG_EXCLUDE_STOPPED_PACKAGES | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_MATCH_EXTERNAL
+        | Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK | Intent.FLAG_ACTIVITY_NEW_DOCUMENT | Intent.FLAG_ACTIVITY_RETAIN_IN_RECENTS | Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT;
+    ok("허용 목록 = 크롬 ALLOWED_INTENT_FLAGS", TaamPayNavPlugin.ALLOWED_INTENT_FLAGS == allowed);
+    // CLEAR_TASK(0x8000) · FORWARD_RESULT(0x2000000) · EXCLUDE_FROM_RECENTS(0x800000) · REORDER_TO_FRONT(0x20000) · CLEAR_TOP(0x4000000) · NEW_TASK(0x10000000)
+    Intent fl = Intent.parseUri("intent://x#Intent;scheme=kakaotalk;launchFlags=0x16828000;end", Intent.URI_INTENT_SCHEME);
+    TaamPayNavPlugin.sanitize(fl);
+    ok("플래그: CLEAR_TASK·FORWARD_RESULT·EXCLUDE_FROM_RECENTS·REORDER_TO_FRONT 제거, CLEAR_TOP·NEW_TASK 유지", fl.getFlags() == (Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK));
     Intent it2 = Intent.parseUri("intent:#Intent;action=android.intent.action.VIEW;SEL;component=a.b/.C;end", Intent.URI_INTENT_SCHEME);
     TaamPayNavPlugin.sanitize(it2);
-    ok("selector 정리", it2.getSelector() == null || (it2.getSelector().getComponent() == null && it2.getSelector().hasCategory(Intent.CATEGORY_BROWSABLE)));
+    ok("selector 없앰(크롬 setSelector(null) · crbug.com/1254422)", it2.getSelector() == null);
+    Intent it3 = Intent.parseUri("intent:alert(1)#Intent;scheme=javascript;action=android.intent.action.VIEW;SEL;action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;scheme=https;package=com.example.browser;end", Intent.URI_INTENT_SCHEME);
+    String selPkg = TaamPayNavPlugin.selectorPackage(it3);
+    TaamPayNavPlugin.sanitize(it3);
+    ok("selector 의 package 는 정리 전에 읽는다(스토어 대체 경로)", "com.example.browser".equals(selPkg) && it3.getSelector() == null && it3.getPackage() == null);
+    ok("javascript: 데이터 intent 는 띄우지 않는다", TaamPayNavPlugin.isBlockedIntent(it3));
+    ok("content: 데이터 intent 는 띄우지 않는다", TaamPayNavPlugin.isBlockedIntent(Intent.parseUri("intent://com.evil.provider/x#Intent;scheme=content;end", Intent.URI_INTENT_SCHEME)));
+    ok("file: 데이터 intent 는 띄우지 않는다", TaamPayNavPlugin.isBlockedIntent(Intent.parseUri("intent:///sdcard/x#Intent;scheme=file;end", Intent.URI_INTENT_SCHEME)));
+    ok("chrome: · about: 데이터 intent 는 띄우지 않는다", TaamPayNavPlugin.isBlockedIntent(Intent.parseUri("intent://settings#Intent;scheme=chrome;end", Intent.URI_INTENT_SCHEME))
+        && TaamPayNavPlugin.isBlockedIntent(Intent.parseUri("intent:blank#Intent;scheme=about;end", Intent.URI_INTENT_SCHEME)));
+    ok("카카오톡·ISP·https·데이터 없음 intent 는 띄운다", !TaamPayNavPlugin.isBlockedIntent(it) && !TaamPayNavPlugin.isBlockedIntent(Intent.parseUri("intent://TID=1#Intent;scheme=ispmobile;package=kvp.jjy.MispAndroid320;end", Intent.URI_INTENT_SCHEME))
+        && !TaamPayNavPlugin.isBlockedIntent(Intent.parseUri("intent://m.kakaopay.com/x#Intent;scheme=https;end", Intent.URI_INTENT_SCHEME))
+        && !TaamPayNavPlugin.isBlockedIntent(Intent.parseUri("intent:#Intent;action=android.intent.action.VIEW;package=com.kakao.talk;end", Intent.URI_INTENT_SCHEME)));
+    // 결제 페이지의 오류 화면 (2026-11-16 적대 리뷰 S2-AND-R2) — 결제 페이지 메인 프레임 오류만 errorPath 로 안 갈아 끼운다
+    ok("오류: 카카오 메인 프레임 → WebView 자기 오류 화면", TaamPayNavPlugin.keepsOwnErrorPage(Uri.parse(KAKAO), true, app));
+    ok("오류: 토스 콜백 메인 프레임 → 자기 오류 화면", TaamPayNavPlugin.keepsOwnErrorPage(Uri.parse("https://api.tosspayments.com/cb"), true, app));
+    ok("오류: 카드사 http(평문) 메인 프레임 → 자기 오류 화면", TaamPayNavPlugin.keepsOwnErrorPage(Uri.parse("http://mpi.card.example/x"), true, app));
+    ok("오류: 앱 화면(successUrl) → 종전대로 error.html", !TaamPayNavPlugin.keepsOwnErrorPage(Uri.parse("https://taam-app.vercel.app/?toss_pay=success"), true, app));
+    ok("오류: 대문자 앱 호스트 → 종전대로", !TaamPayNavPlugin.keepsOwnErrorPage(Uri.parse("https://TAAM-APP.VERCEL.APP/"), true, app));
+    ok("오류: localhost(error.html 자신) → 종전대로", !TaamPayNavPlugin.keepsOwnErrorPage(Uri.parse("https://localhost/error.html"), true, app));
+    ok("오류: 하위 프레임 → 종전대로(Capacitor 도 메인 프레임만 갈아 끼운다)", !TaamPayNavPlugin.keepsOwnErrorPage(Uri.parse(KAKAO), false, app));
+    ok("오류: null · data: → 종전대로", !TaamPayNavPlugin.keepsOwnErrorPage(null, true, app) && !TaamPayNavPlugin.keepsOwnErrorPage(Uri.parse("data:text/html,x"), true, app));
+    // 다시 만들어진 앱의 처음 인텐트 (2026-11-16 적대 리뷰 S2-BUILD-2)
+    Intent link = new Intent(Intent.ACTION_VIEW, Uri.parse("https://taam-app.vercel.app/?toss_pay=success&paymentKey=k&orderId=taamtkt_1&amount=100"));
+    ok("처음 인텐트: 새로 연 App Link → 그대로(처음 한 번은 받아야 한다)", !TaamPayNavPlugin.isStaleLaunch(false, link));
+    ok("처음 인텐트: 프로세스 복원(savedInstanceState) → 바꾼다", TaamPayNavPlugin.isStaleLaunch(true, link));
+    Intent hist = new Intent(link); hist.addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY);
+    ok("처음 인텐트: 최근 앱에서 다시 엶 → 바꾼다", TaamPayNavPlugin.isStaleLaunch(false, hist));
+    Intent push = new Intent(Intent.ACTION_MAIN); push.putExtra("google.message_id", "1"); push.addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY);
+    ok("처음 인텐트: 최근 앱의 푸시 탭 → 바꾼다", TaamPayNavPlugin.isStaleLaunch(false, push));
+    Intent launcher = new Intent(Intent.ACTION_MAIN); launcher.addCategory(Intent.CATEGORY_LAUNCHER);
+    ok("처음 인텐트: 런처 시작 → 바꿀 것 없음", !TaamPayNavPlugin.isStaleLaunch(true, launcher) && !TaamPayNavPlugin.isStaleLaunch(false, null));
     System.out.println((fails == 0 ? "✅ 전부 통과 " : "❌ 실패 " + fails + " / ") + n + "건");
     System.exit(fails == 0 ? 0 : 1);
   }

@@ -14,6 +14,11 @@
 #      스텁 Bridge 는 실제 순서를 옮겨 둔다 — 생성자 안 load() → Builder.create() 가 리스너 목록 교체 →
 #      onStart → handleOnStart. load() 에서 단 WebViewListener 가 버려지던 것(2026-11-16 리뷰)을 LifecycleTest 가 잡는다.
 #
+#   ④ iOS 네이티브 브리지 문지기(native/test/ios_gate_check.py) — 소스 모양 + 판정 규칙
+#      (2026-11-16 적대 리뷰 S2-IOS-1: 결제 중 앱 안에 뜬 다른 사이트가 Capacitor 플러그인을 부를 수 있었다)
+#   ⑤ 출시 다음 단계(native/test/release_check.py · PyYAML) — codemagic.yaml 두 워크플로 끝 스텝이 앱이 읽는
+#      빌드 번호로 app_version SQL 을 찍는지 실제로 bash 로 돌려 본다 (2026-11-16 적대 리뷰 S2-BUILD-3)
+#
 #   Xcode 타깃 등록(ios_paynav_xcodeproj.rb)·Swift 컴파일은 macOS 가 필요하다 —
 #   Codemagic 의 「결제 내비게이션 포함 확인 (IPA)」 스텝이 결과를 본다.
 #
@@ -80,6 +85,15 @@ s = open(sys.argv[1], encoding='utf-8').read()
 a, b = s.find('registerPlugin(TaamPayNavPlugin.class);'), s.find('super.onCreate(')
 sys.exit(0 if 0 <= a < b and s.count('registerPlugin(TaamPayNavPlugin.class);') == 1 and 'import android.os.Bundle;' in s else 1)
 PY
+python3 - "$MA" <<'PY2' && ok "android: resetStaleLaunchIntent 가 registerPlugin·super.onCreate 앞(다시 만들어진 앱이 옛 링크를 또 받지 않게)" || ng "android: resetStaleLaunchIntent 순서·개수"
+import sys
+s = open(sys.argv[1], encoding='utf-8').read()
+r, a, b = s.find('TaamPayNavPlugin.resetStaleLaunchIntent(this, savedInstanceState);'), s.find('registerPlugin(TaamPayNavPlugin.class);'), s.find('super.onCreate(')
+sys.exit(0 if 0 <= r < a < b and s.count('resetStaleLaunchIntent(') == 1 else 1)
+PY2
+H="$TMP/h"; mkandroid "$H"
+printf 'package com.playtaam.app;\n\nimport android.os.Bundle;\nimport com.getcapacitor.BridgeActivity;\n\npublic class MainActivity extends BridgeActivity {\n    @Override\n    protected void onCreate(Bundle savedInstanceState) {\n        registerPlugin(TaamPayNavPlugin.class);\n        super.onCreate(savedInstanceState);\n    }\n}\n' > "$H/android/app/src/main/java/com/playtaam/app/MainActivity.java"
+if (cd "$H" && TAAM_ROOT=. python3 "$ROOT/scripts/android_paynav.py" >/dev/null 2>&1); then ng "android: 옛 스크립트로 반쯤 고친 MainActivity 를 통과시킴"; else ok "android: 옛 스크립트로 반쯤 고친 MainActivity 는 실패(새로 만들어야)"; fi
 [ "$(grep -c 'android:scheme="playtaam"' "$A/android/app/src/main/AndroidManifest.xml")" = 1 ] && ok "android: playtaam:// 한 번" || ng "android: playtaam:// 개수"
 python3 -c "import xml.dom.minidom,sys; xml.dom.minidom.parse(sys.argv[1])" "$A/android/app/src/main/AndroidManifest.xml" && ok "android: 매니페스트 XML" || ng "android: 매니페스트 XML"
 head -1 "$A/android/app/src/main/java/com/playtaam/app/TaamPayNavPlugin.java" | grep -q '^package com.playtaam.app;' && ok "android: 플러그인 package" || ng "android: 플러그인 package"
@@ -109,6 +123,10 @@ cmp -s "$ROOT/native/ios/TaamPayNavPlugin.swift" "$I/ios/App/App/TaamPayNavPlugi
 grep -q '^@objc(TaamPayNavPlugin)' "$ROOT/native/ios/TaamPayNavPlugin.swift" && ok "ios: @objc 이름 고정(NSClassFromString)" || ng "ios: @objc 이름"
 D="$TMP/d"; mkios "$D"; printf '{"packageClassList":["SocialLoginPlugin"]}' > "$D/ios/App/App/capacitor.config.json"
 if (cd "$D" && TAAM_ROOT=. python3 "$ROOT/scripts/ios_paynav.py" >/dev/null 2>&1); then ng "ios: AppPlugin 누락을 통과시킴"; else ok "ios: AppPlugin 누락은 실패"; fi
+
+# ── ④ iOS 브리지 문지기 · ⑤ 출시 다음 단계 ──
+if python3 "$ROOT/native/test/ios_gate_check.py" "$ROOT/native/ios/TaamPayNavPlugin.swift" >"$TMP/ig.log" 2>&1; then ok "ios: 브리지 문지기 $(grep -c '^✅' "$TMP/ig.log")건"; else ng "ios: 브리지 문지기"; grep -v '^✅' "$TMP/ig.log"; fi
+if python3 "$ROOT/native/test/release_check.py" "$ROOT/codemagic.yaml" >"$TMP/rc.log" 2>&1; then ok "출시 다음 단계 $(grep -c '^✅' "$TMP/rc.log")건"; else ng "출시 다음 단계(codemagic.yaml)"; grep -v '^✅' "$TMP/rc.log"; fi
 
 # ── ③ 안드로이드 컴파일 + 판단 로직 (android-all 이 있을 때만) ──
 JAR=${ANDROID_ALL_JAR:-}

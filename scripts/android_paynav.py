@@ -12,6 +12,10 @@
 # 무엇을 하나 (android/ 는 저장소에 없다 — cap add 가 빌드마다 새로 만든다)
 #   ① native/android/TaamPayNavPlugin.java → MainActivity 옆에 복사 (package 를 맞춘다)
 #   ② MainActivity.onCreate 에서 super.onCreate 전에 registerPlugin(TaamPayNavPlugin.class)
+#      + 그보다 먼저 TaamPayNavPlugin.resetStaleLaunchIntent(this, savedInstanceState)
+#        — 다시 만들어진 앱(프로세스 복원 · 최근 앱)이 처음 연 링크를 appUrlOpen 으로 또 받지 않게
+#        (2026-11-16 적대 리뷰 S2-BUILD-2: 크롬 「TAAM 앱 열기」로 시작된 task 는 다시 만들어질 때마다
+#         옛 ?toss_pay=success&paymentKey=… 를 또 받아 결제 확인이 엉뚱하게 다시 돌았다)
 #   ③ MainActivity 에 앱 복귀 스킴 playtaam:// intent-filter
 #      (토스 card.appScheme — ISP/페이북 앱이 결제 뒤 이 스킴으로 앱을 다시 부른다)
 #   ④ 확인 — @capacitor/app 이 capacitor.plugins.json 에 등록됐는가 (appUrlOpen 복귀)
@@ -34,6 +38,7 @@ PLUGINS_JSON = os.path.join(ROOT, 'android/app/src/main/assets/capacitor.plugins
 
 RETURN_SCHEME = 'playtaam'
 REGISTER_LINE = 'registerPlugin(TaamPayNavPlugin.class);'
+RESET_LINE = 'TaamPayNavPlugin.resetStaleLaunchIntent(this, savedInstanceState);'
 
 
 def fail(msg):
@@ -70,9 +75,11 @@ def copy_plugin(main_path):
 
 def patch_main_activity(main_path):
     src = open(main_path, encoding='utf-8').read()
-    if REGISTER_LINE in src:
+    if REGISTER_LINE in src and RESET_LINE in src:
         print('ℹ️  MainActivity — 이미 등록됨')
         return
+    if REGISTER_LINE in src or RESET_LINE in src:
+        fail('MainActivity 에 결제 내비게이션이 반쯤만 들어가 있습니다(옛 스크립트?) — android/ 를 새로 만드세요:\n' + src)
     # cap add 가 만드는 그대로의 모양(빈 클래스)만 고친다. 누가 손댄 MainActivity 면
     # 어디에 넣어야 할지 모르니 멈춘다(엉뚱한 곳에 넣어 빌드를 깨는 것보다 낫다).
     m = re.search(r'public\s+class\s+MainActivity\s+extends\s+BridgeActivity\s*\{\s*\}', src)
@@ -85,6 +92,8 @@ def patch_main_activity(main_path):
         '    protected void onCreate(Bundle savedInstanceState) {\n'
         '        // 결제 내비게이션 — 토스·카카오페이·카드사 결제를 앱 안에서 끝낸다 (scripts/android_paynav.py)\n'
         '        // ⚠ super.onCreate 전에 등록해야 브리지가 만들어질 때 함께 올라간다\n'
+        '        // ⚠ 다시 만들어질 때(프로세스 복원 · 최근 앱) 처음 연 링크를 또 보내지 않게 — 브리지가 getIntent() 를 읽기 전에\n'
+        '        ' + RESET_LINE + '\n'
         '        ' + REGISTER_LINE + '\n'
         '        super.onCreate(savedInstanceState);\n'
         '    }\n'
@@ -141,8 +150,9 @@ def main():
     # 결과를 다시 읽어 판정 — 선언이 아니라 결과를 본다
     act = open(main_path, encoding='utf-8').read()
     i_reg = act.find(REGISTER_LINE)
+    i_rst = act.find(RESET_LINE)
     i_sup = act.find('super.onCreate(')
-    ok = (i_reg >= 0 and i_sup > i_reg
+    ok = (i_reg >= 0 and i_sup > i_reg and 0 <= i_rst < i_sup
           and os.path.exists(os.path.join(os.path.dirname(main_path), 'TaamPayNavPlugin.java'))
           and ('android:scheme="%s"' % RETURN_SCHEME) in open(MANIFEST, encoding='utf-8').read())
     if not ok:

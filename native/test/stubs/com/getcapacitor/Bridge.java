@@ -6,6 +6,8 @@ package com.getcapacitor;
 //   ③ onStart() 가 플러그인마다 handleOnStart() 를 부른다   (Bridge.java:1344)
 //   ④ launchIntent: 플러그인 shouldOverrideLoad 먼저, 아니면 앱 호스트·allowNavigation 만 앱 안,
 //      나머지는 ACTION_VIEW(크롬) — 여기서는 externalOpened 에 적는다 (Bridge.java:389-427)
+//   ⑤ WebViewClient 는 생성자 맨 앞에서 만들고(Bridge.java:209) 플러그인 load() 뒤 loadWebView() 가 WebView 에 단다
+//      (:281) — load() 에서 setWebViewClient 로 바꾼 것이 그대로 쓰인다. errorPath = error.html (capacitor.config.json)
 //   웹뷰는 생성자에서 null 이다 — 평범한 JVM 에는 WebView 공급자가 없어 CookieManager 를 부를 수 없다.
 //   테스트는 create() 뒤에 webView 를 꽂는다.
 import android.net.Uri;
@@ -21,8 +23,11 @@ public class Bridge {
   public List<Uri> externalOpened = new ArrayList<>();
   private List<WebViewListener> webViewListeners = new ArrayList<>(); //  Bridge.java:164
   private final Map<String, Plugin> plugins = new LinkedHashMap<>();
+  private BridgeWebViewClient webViewClient; //                                                Bridge.java:131
+  public String errorPath = "error.html"; //                                                  capacitor.config.json server.errorPath
   Bridge(AppCompatActivity activity, List<Class<? extends Plugin>> classes) {
     this.activity = activity;
+    this.webViewClient = new BridgeWebViewClient(this); //                                    Bridge.java:209 (플러그인보다 먼저)
     for (Class<? extends Plugin> c : classes) { //                        registerAllPlugins → new PluginHandle → load()
       try {
         Plugin p = c.getDeclaredConstructor().newInstance();
@@ -38,6 +43,16 @@ public class Bridge {
   public String getHost() { return host; }
   public String getServerUrl() { return serverUrl; }
   public String getAppUrl() { return appUrl; }
+  public String getErrorUrl() { //                                                            Bridge.java:553
+    if (errorPath == null || errorPath.trim().isEmpty()) return null;
+    return "https://" + getHost() + "/" + errorPath;
+  }
+  public void reset() {} //                                                                   Bridge.java:584 (저장된 호출 비우기)
+  public BridgeWebViewClient getWebViewClient() { return webViewClient; } //                  Bridge.java:1464
+  public void setWebViewClient(BridgeWebViewClient client) { //                               Bridge.java:1468
+    this.webViewClient = client;
+    if (webView != null) webView.setWebViewClient(client);
+  }
   List<WebViewListener> getWebViewListeners() { return webViewListeners; } //               Bridge.java:1473
   void setWebViewListeners(List<WebViewListener> l) { this.webViewListeners = l; } //        Bridge.java:1477
   public void addWebViewListener(WebViewListener l) { webViewListeners.add(l); } //          Bridge.java:1497
