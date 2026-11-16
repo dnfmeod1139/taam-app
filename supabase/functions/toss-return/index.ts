@@ -32,7 +32,7 @@
 //   toss-confirm 은 verify_jwt = true 그대로 — 이 함수가 보내는 서버 토큰의 서명은 게이트웨이가 본다.
 // 시크릿: SUPABASE_URL · SUPABASE_SERVICE_ROLE_KEY · TOSS_SECRET_KEY(+ _USD/_JPY — 외화 주문의 결제키 조회용 · 없으면 조회 생략)
 // ═════════════════════════════════════════════════
-const VER = 'tret-2026-11-16b';   // b = 처리 중 표시(RC-S1-01)
+const VER = 'tret-2026-11-16c';   // b = 처리 중 표시(RC-S1-01) · c = 예치금 환원 결과(card_refunded · deposit_refunded)
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') || '';
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
 const TOSS = 'https://api.tosspayments.com';
@@ -59,10 +59,12 @@ const PASS_CODES = new Set(['order_not_found', 'order_forbidden', 'order_not_pen
 //   🔧 2026-11-16 confirm_retry = 토스 승인 응답이 애매했다(겹친 호출 409 · 5xx · 네트워크) — toss-confirm 은 주문을 건드리지 않았다
 const RETRY_CODES = new Set(['order_update_failed', 'exception', 'order_lookup_failed', 'server_not_configured', 'unauthorized', 'confirm_retry']);
 // 🔧 2026-11-16 (적대 리뷰 S1-RV-02) 승인 뒤 확정을 못 해 카드를 취소했다(또는 취소까지 실패했다) — 주문의 사유 칸이 결과다
+//   🔧 2026-11-16 (S1-MONEY-01) 〈무엇〉_dep_failed · _dep_unknown = 쓴 예치금을 자동으로 돌려주지 못했다(또는 빠졌는지 모른다) — toss-confirm 의 CLOSED_RE 와 같다
 function closedReport(o: Record<string, unknown>): Record<string, unknown> | null {
-  const m = /^(seat_lost|deposit_short|amount_mismatch_toss|order_closed)_(refunded|refund_failed)$/.exec(String(o.fail_reason || ''));
+  const m = /^(seat_lost|deposit_short|amount_mismatch_toss|order_closed)(?:_dep_(failed|unknown))?_(refunded|refund_failed)$/.exec(String(o.fail_reason || ''));
   if (!m) return null;
-  return { ok: false, error: m[1], refunded: m[2] === 'refunded', purpose: 'ticket_topup', ver: VER };
+  const card = m[3] === 'refunded', dep = !m[2];
+  return { ok: false, error: m[1], refunded: card && dep, card_refunded: card, deposit_refunded: dep, purpose: 'ticket_topup', ver: VER };
 }
 
 function clientIp(req: Request): string {
@@ -198,6 +200,8 @@ async function handle(req: Request): Promise<Response> {
   const code = PASS_CODES.has(code0) ? code0 : 'confirm_failed';
   const out: Record<string, unknown> = { ok: false, error: code, purpose: 'ticket_topup', ver: VER };
   if (typeof d.refunded === 'boolean') out.refunded = d.refunded;
+  if (typeof d.card_refunded === 'boolean') out.card_refunded = d.card_refunded;         // 🆕 2026-11-16 (S1-MONEY-01) 카드 · 예치금을 따로
+  if (typeof d.deposit_refunded === 'boolean') out.deposit_refunded = d.deposit_refunded;
   // 🔧 2026-11-16 (RC-S1-01) processing — 카드는 승인됐고 처리 결과를 아직 모른다. stale = 3분 넘게 결과가 없다(슈퍼어드민에게 알렸다 · 다시 확인해도 소용없다)
   if (code === 'processing') { out.paid = true; if (d.stale === true) out.stale = true; }
   if (!out.stale && (RETRY_CODES.has(code) || d.retry === true)) out.retry = true;

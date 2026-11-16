@@ -46,6 +46,17 @@
 //   · 잡는 응답만 잃었으면(claimErr) 주문을 다시 읽어 이 호출의 표시면 그대로 잇는다(다음 호출이 영영 「처리 중」을 보지 않게).
 //   · 잡을 때 metadata 를 덮지 않고 합친다(hold_purchase_id 를 지키기 — 서버 홀드 지킴 20261116_card_hold_keep.sql 이 처리 중 주문의 홀드를 그 칸으로 찾는다).
 //
+// 🔧 2026-11-16 (적대 리뷰 1차 · 돈) 응답을 잃은 쓰기와 실패한 환원을 「안 됐다」·「됐다」로 단정하지 않는다
+//   · S1-MONEY-01 좌석 상실·예치금 부족에서 예치금 환원(RPC)이 실패하면 종전엔 삼키고 「전액 환불」이라 했다(회원 예치금이 조용히 사라짐) →
+//     원장을 다시 세어 확인하고, 안 돌아갔으면 사유 〈무엇〉_dep_failed_〈카드〉 · 슈퍼어드민 「예치금 환원 실패」 알림 · 응답 deposit_refunded:false(refunded 는 둘 다 됐을 때만 true).
+//   · S1-MONEY-02 예치금 차감 RPC 가 커밋된 뒤 응답만 잃으면(504 · 연결 끊김) 「0 원 뺐다」로 보고 카드를 취소해 예치금이 남의 손에 남았다 →
+//     LEDGER_INSUFFICIENT(분명한 거부) 밖의 실패는 이 주문의 원장(metadata.order_id)을 다시 센다 · 다 빠졌으면 그대로 확정을 잇고 · 못 세면 _dep_unknown + 알림.
+//   · S1-MONEY-03 홀드 → 구매 전환(UPDATE · 폴백 INSERT)이 커밋된 뒤 응답만 잃으면 같은 구매 id 로 다시 넣다 DUPLICATE 로 막혀 좌석 상실로 보고
+//     예치금·카드를 다 돌려줬다(공짜 좌석) → 쓰기 오류마다 이 주문으로 전환된 행이 있는지 본다 · 있으면 확정 · 못 읽으면 아무것도 되돌리지 않고
+//     처리 중 표시에 ':alerted' + 슈퍼어드민 「확정 결과 모름」 알림({error:'processing', stale:true}).
+//   · S1-MONEY-04 처리 중 표시가 남은 채 정상 취소된 구매를 「처리가 멈췄다」로 보고 「티켓이 없으면 승인취소」 알림을 보냈다 →
+//     「전환됐나」(hold 가 아닌 행이 이 주문번호를 가진다)로 본다(orderTicketConverted).
+//
 // 필요한 시크릿 (Supabase Dashboard → Edge Functions → Secrets)
 //   TOSS_SECRET_KEY     = live_sk_...   국내 MID(playtauif6)
 //   TOSS_SECRET_KEY_USD = live_sk_...   해외 MID(playtaamusd) — USD 승인 · KRW 정산
@@ -118,10 +129,14 @@ function pickToss(t: Record<string, any>) {
            orderId: t?.orderId ?? null, totalAmount: t?.totalAmount ?? null, method: t?.method ?? null };
 }
 // 승인은 됐는데 확정하지 못하고 카드를 취소했다(또는 취소까지 실패했다) — 그 결과를 회원 화면이 그대로 말하게
+//   🔧 2026-11-16 (S1-MONEY-01) 사유 가운데 _dep_failed · _dep_unknown = 쓴 예치금을 자동으로 돌려주지 못했다(또는 빠졌는지 모른다) —
+//     refunded 는 「전부 자동으로 돌아갔다」일 때만 true(옛 앱이 「전액 환불됩니다」라고 말하지 않게) · card_refunded · deposit_refunded 를 따로 준다
+const CLOSED_RE = /^(seat_lost|deposit_short|amount_mismatch_toss|order_closed)(?:_dep_(failed|unknown))?_(refunded|refund_failed)$/;
 function closedReport(o: Record<string, any> | null, orderId: string): Record<string, unknown> | null {
-  const m = /^(seat_lost|deposit_short|amount_mismatch_toss|order_closed)_(refunded|refund_failed)$/.exec(String(o?.fail_reason || ''));
+  const m = CLOSED_RE.exec(String(o?.fail_reason || ''));
   if (!m) return null;
-  return { ok: false, error: m[1], refunded: m[2] === 'refunded', orderId };
+  const card = m[3] === 'refunded', dep = !m[2];
+  return { ok: false, error: m[1], refunded: card && dep, card_refunded: card, deposit_refunded: dep, orderId };
 }
 
 // ── 🆕 2026-11-16 (RC-S1-01) 처리 중 표시 ──
@@ -134,14 +149,64 @@ function markAgeMs(o: Record<string, any>): number {
   const t = Date.parse(String(o?.updated_at || o?.approved_at || o?.created_at || ''));
   return Number.isFinite(t) ? Math.max(0, Date.now() - t) : Number.MAX_SAFE_INTEGER;
 }
-// 이 주문으로 확정된 살아 있는 티켓이 있나 — true · false · null(못 읽음)
-async function orderTicketLive(admin: ReturnType<typeof createClient>, userId: string, orderId: string): Promise<boolean | null> {
+// 이 주문으로 좌석 전환이 끝났나(확정된 적이 있나) — found true · false · null(못 읽음)
+//   🔧 2026-11-16 (S1-MONEY-04) 「지금 살아 있나」가 아니라 「전환됐었나」로 본다 — 확정 뒤 회원이 정상 취소한 티켓(cancelled)도 전환의 증거다.
+//     종전엔 처리 중 표시가 남은 채 취소된 구매를 「처리가 멈췄다」로 읽어 슈퍼어드민에게 「티켓이 없으면 승인취소」 알림을 보냈다(과환불 유도).
+//   order_id 는 홀드 → active 전환(UPDATE) · 폴백 INSERT 가 status 와 함께 한 문장으로 적는다. 회원은 이 칸을 못 쓴다
+//   (결제 사실 칸 가드 — INSERT 때 지움 · UPDATE 때 되돌림) → hold 가 아닌 행이 이 주문번호를 가지면 전환이 커밋된 것이다.
+async function orderTicketConverted(admin: ReturnType<typeof createClient>, userId: string, orderId: string): Promise<{ found: boolean | null; purchaseId: string }> {
   try {
     const { data, error } = await admin.from('tickets').select('purchase_id,status')
       .eq('user_id', userId).eq('extra_data->>order_id', orderId).limit(5);
-    if (error || !Array.isArray(data)) return null;
-    return data.some((t: Record<string, unknown>) => !/^(cancelled|canceled|expired|failed|refunded|hold)$/i.test(String(t?.status || '')));
-  } catch (_e) { return null; }
+    if (error || !Array.isArray(data)) return { found: null, purchaseId: '' };
+    const row = data.find((t: Record<string, unknown>) => String(t?.status || '').toLowerCase() !== 'hold');
+    return row ? { found: true, purchaseId: String(row.purchase_id || '') } : { found: false, purchaseId: '' };
+  } catch (_e) { return { found: null, purchaseId: '' }; }
+}
+// 🆕 2026-11-16 (S1-MONEY-02 · 01) 이 주문으로 실제로 빠진 예치금(주머니별) — 원장이 근거다. null = 못 읽음
+//   차감 줄(ticket_purchase · 음수)에서 이 주문의 환원 줄(ticket_refund · 양수)을 뺀다. 차감·환원 RPC 의 응답을 잃었을 때 다시 센다
+async function ledgerTakenForOrder(admin: ReturnType<typeof createClient>, userId: string, orderId: string): Promise<{ fromMem: number; fromGen: number } | null> {
+  for (let i = 0; i < 2; i++) {
+    try {
+      const { data, error } = await admin.from('deposit_transactions').select('deposit_type,change_type,amount')
+        .eq('user_id', userId).eq('metadata->>order_id', orderId).in('change_type', ['ticket_purchase', 'ticket_refund']).limit(50);
+      if (!error && Array.isArray(data)) {
+        let mem = 0, gen = 0;
+        for (const r of data as Record<string, unknown>[]) {
+          const a = Number(r.amount) || 0;
+          const pocket = String(r.deposit_type || '') === 'membership' ? 'm' : 'g';
+          let d = 0;
+          if (r.change_type === 'ticket_purchase' && a < 0) d = -a;
+          else if (r.change_type === 'ticket_refund' && a > 0) d = -a;
+          if (pocket === 'm') mem += d; else gen += d;
+        }
+        return { fromMem: Math.max(0, mem), fromGen: Math.max(0, gen) };
+      }
+    } catch (_e) { /* 아래에서 한 번 더 */ }
+    if (i === 0) await sleepMs(700);
+  }
+  return null;
+}
+// 🆕 2026-11-16 (S1-MONEY-01) 차감한 예치금을 돌려주고 결과를 본다 — 'ok' · 'failed'
+//   RPC 가 실패했으면 원장을 다시 세어(응답만 잃었을 수 있다) 이 주문으로 빠진 돈이 남았는지 본다. 남았거나 못 셌으면 'failed'
+async function refundDepositChecked(
+  admin: ReturnType<typeof createClient>, userId: string, parts: { fromMem: number; fromGen: number },
+  orderId: string, purchaseId: string, why?: string,
+): Promise<'ok' | 'failed'> {
+  if (Math.max(0, Math.round(parts.fromMem || 0)) + Math.max(0, Math.round(parts.fromGen || 0)) <= 0) return 'ok';
+  try {
+    await refundDeposit(admin, userId, parts, orderId, purchaseId, why);
+    return 'ok';
+  } catch (_e) {
+    const left = await ledgerTakenForOrder(admin, userId, orderId);
+    if (left && left.fromMem + left.fromGen <= 0) { console.warn('[deposit] 환원 응답은 잃었지만 원장에 들어갔다', orderId); return 'ok'; }
+    return 'failed';
+  }
+}
+// 승인 뒤 확정을 못 해 닫은 주문의 사유 — 〈무엇〉[_dep_failed|_dep_unknown]_〈refunded|refund_failed〉
+//   카드 쪽(refunded · refund_failed)이 언제나 끝이다 — 「/_refund_failed$/ = 카드 취소 실패」로 읽는 곳(앱 · 결제 내역)이 그대로 맞는다
+function closeReason(base: string, canceled: boolean, dep: 'ok' | 'failed' | 'unknown'): string {
+  return base + (dep === 'ok' ? '' : '_dep_' + dep) + (canceled ? '_refunded' : '_refund_failed');
 }
 const ORDER_COLS = 'order_id,user_id,purpose,amount,currency,status,payment_key,fail_reason,metadata,approved_at,updated_at,created_at';
 // paid 주문을 읽은 쪽의 답 — 처음 읽은 주문(멱등) · 잡기 0행 뒤 다시 읽은 주문(겹친 호출) 모두
@@ -159,8 +224,9 @@ async function paidOrderReply(
       return json({ ok: true, already: true, orderId, amount: expected, purpose: order.purpose });
     }
     // ① 끝났는데 표시만 남았다(표시를 지우는 마지막 문장이 실패) — 티켓이 근거
-    const live = await orderTicketLive(admin, userId, orderId);
-    if (live === true) {
+    //   🔧 2026-11-16 (S1-MONEY-04) 이 주문으로 전환된 행이면(그 뒤 회원이 취소했어도) 끝난 것이다
+    const cv = await orderTicketConverted(admin, userId, orderId);
+    if (cv.found === true) {
       await admin.from('payment_orders').update({ fail_reason: null })
         .eq('order_id', orderId).eq('status', 'paid').eq('fail_reason', fr);
       return json({ ok: true, already: true, orderId, amount: expected, purpose: order.purpose });
@@ -454,41 +520,66 @@ async function handle(req: Request): Promise<Response> {
         });
         deductedDeposit = ded.deducted;
         deductedParts = { fromMem: ded.fromMem, fromGen: ded.fromGen };
-        if (ded.deducted < depositUsed) {
+        if (ded.unknown || ded.deducted < depositUsed) {
           // 🔒 2026-09-13: 덜 냈으면 확정하지 않는다. 종전에는 부족분을 경고만 남기고
           //   정가(total)로 티켓을 붙여, 예치금이 결제 중에 줄어든 회원이 덜 내고 확정됐다.
           //   좌석 상실과 같은 처리 — 뺀 예치금 환원 · 카드 승인 취소 · 주문 canceled.
-          console.warn('[toss-confirm] 예치금 부족(결제 중 변동) — 확정 취소', ded.deducted, '/', depositUsed, orderId);
-          if (ded.deducted > 0) await refundDeposit(admin, user.id, ded, orderId, holdId, '예치금 부족 취소 · 예치금 환원').catch(() => {});
+          // 🔧 2026-11-16 (S1-MONEY-02) 차감 응답을 잃었으면 원장으로 다시 센 값이 ded 다(deductDeposit) — 원장도 못 읽었으면 ded.unknown:
+          //   빠졌는지 모른다. 카드는 취소하고 「예치금 차감 결과 모름」으로 슈퍼어드민에게 알린다(종전엔 0 으로 보고 「전액 환불」이라 했다)
+          // 🔧 2026-11-16 (S1-MONEY-01) 예치금 환원이 실패하면 삼키지 않는다 — 사유에 _dep_failed · 슈퍼어드민 알림 · deposit_refunded:false
+          console.warn('[toss-confirm] 예치금 부족(결제 중 변동) — 확정 취소', ded.deducted, '/', depositUsed, ded.unknown ? '(차감 결과 모름)' : '', orderId);
+          let dep: 'ok' | 'failed' | 'unknown' = 'ok';
+          if (ded.unknown) dep = 'unknown';
+          else if (ded.deducted > 0) dep = await refundDepositChecked(admin, user.id, ded, orderId, holdId, '예치금 부족 취소 · 예치금 환원');
           const canceled = await cancelTossPayment(secretKey, tk, '예치금 부족으로 구매 불가');
           await admin.from('payment_orders')
             .update({ status: canceled ? 'canceled' : 'paid',
-                      fail_reason: 'deposit_short' + (canceled ? '_refunded' : '_refund_failed') })
+                      fail_reason: closeReason('deposit_short', canceled, dep) })
             .eq('order_id', orderId);
-          // 🆕 2026-11-16 자동 취소까지 실패했다 — 돈은 빠졌고 티켓은 없다. 슈퍼어드민이 상점관리자에서 취소해야 한다
-          if (!canceled) await alertAdmins(admin, order, 'deposit_short', approved).catch(() => {});
-          return json({ ok: false, error: 'deposit_short', refunded: canceled, orderId,
+          // 🆕 2026-11-16 자동 취소(카드) · 예치금 환원 중 하나라도 안 됐다 — 슈퍼어드민이 손으로 처리해야 한다
+          if (!canceled || dep !== 'ok') await alertAdmins(admin, order, 'deposit_short', approved, { canceled, dep, depAmt: ded.deducted }).catch(() => {});
+          return json({ ok: false, error: 'deposit_short', refunded: canceled && dep === 'ok', card_refunded: canceled, deposit_refunded: dep === 'ok', orderId,
                         deducted: ded.deducted, needed: depositUsed });
         }
       }
 
       // ② 좌석 홀드를 실제 구매로 전환
-      const conv = await convertHoldToActive(admin, user.id, holdId, order, total, cardPaid, deductedDeposit);
+      let conv = await convertHoldToActive(admin, user.id, holdId, order, total, cardPaid, deductedDeposit);
+
+      if (!conv.ok) {
+        // 🔧 2026-11-16 (S1-MONEY-03) 환불·취소하기 전에 이 주문의 전환이 실제로 됐는지 본다 — 전환 문장이 커밋됐는데 응답만 잃었으면
+        //   종전엔 좌석 상실로 보고 예치금을 돌려주고 카드도 취소해 회원이 공짜 좌석을 가졌다. 못 읽으면(null) 아무것도 돌려주지 않는다(아래 「결과 모름」)
+        const cv = await orderTicketConverted(admin, user.id, orderId);
+        if (cv.found === true) {
+          console.warn('[toss-confirm] 전환 응답은 실패였지만 이 주문의 티켓이 있다 — 확정으로 잇는다', orderId, conv.reason);
+          conv = { ok: true, purchaseId: cv.purchaseId || holdId };
+        } else if (conv.ambiguous || cv.found === null) {
+          // 결과를 모른다 — 카드·예치금을 그대로 두고(되돌리면 공짜 좌석이 될 수 있다) 처리 중 표시에 ':alerted' 를 붙이고 슈퍼어드민에게 바로 알린다.
+          //   읽는 쪽(크롬 · 앱 · 다시 부름)은 「처리 결과 모름」(stale) — 티켓이 보이면 paidOrderReply ① 이 표시를 지우고 「이미」로 끝낸다
+          console.error('[toss-confirm] 좌석 전환 결과를 확인하지 못했다 — 카드·예치금 그대로 · 슈퍼어드민 알림', orderId, conv.reason);
+          if (mark) {
+            await admin.from('payment_orders').update({ fail_reason: (mark + ':alerted').slice(0, 300) })
+              .eq('order_id', orderId).eq('status', 'paid').eq('fail_reason', mark);
+          }
+          await alertAdmins(admin, order, 'convert_unknown', approved, { depAmt: deductedDeposit }).catch(() => {});
+          return json({ ok: false, error: 'processing', paid: true, stale: true, orderId,
+                        reason: '카드 결제는 승인됐는데 처리 결과를 확인하지 못했습니다 — 구매 내역을 확인해 주시고, 없으면 TAAM 에 문의해 주세요' });
+        }
+      }
 
       if (!conv.ok) {
         // 좌석이 사라졌다(홀드 만료 등). 돈을 그냥 삼킬 수 없으므로:
         //   차감한 예치금을 되돌리고 · 카드 결제를 취소하고 · 회원에게 알린다.
-        if (deductedDeposit > 0) {
-          await refundDeposit(admin, user.id, deductedParts, orderId, holdId).catch(() => {});
-        }
+        // 🔧 2026-11-16 (S1-MONEY-01) 예치금 환원 실패를 삼키지 않는다 — 사유 seat_lost_dep_failed_* · 슈퍼어드민 알림 · deposit_refunded:false
+        const dep = deductedDeposit > 0 ? await refundDepositChecked(admin, user.id, deductedParts, orderId, holdId) : 'ok';
         const canceled = await cancelTossPayment(secretKey, tk, '좌석 만료로 구매 불가');
         await admin.from('payment_orders')
           .update({ status: canceled ? 'canceled' : 'paid',
-                    fail_reason: 'seat_lost' + (canceled ? '_refunded' : '_refund_failed') })
+                    fail_reason: closeReason('seat_lost', canceled, dep) })
           .eq('order_id', orderId);
-        if (!canceled) await alertAdmins(admin, order, 'seat_lost', approved).catch(() => {});   // 🆕 2026-11-16 자동 취소 실패 — 상점관리자에서 취소해야 한다
-        console.error('[toss-confirm] 승인 후 좌석 상실', orderId, conv.reason, 'card_cancel=', canceled);
-        return json({ ok: false, error: 'seat_lost', refunded: canceled, orderId });
+        if (!canceled || dep !== 'ok') await alertAdmins(admin, order, 'seat_lost', approved, { canceled, dep, depAmt: deductedDeposit }).catch(() => {});   // 🆕 2026-11-16 자동 취소·환원 실패 — 손으로 처리해야 한다
+        console.error('[toss-confirm] 승인 후 좌석 상실', orderId, conv.reason, 'card_cancel=', canceled, 'deposit=', dep);
+        return json({ ok: false, error: 'seat_lost', refunded: canceled && dep === 'ok', card_refunded: canceled, deposit_refunded: dep === 'ok', orderId });
       }
 
       // 🔧 2026-11-16 (RC-S1-01) 결과가 났다(티켓 확정) — 처리 중 표시를 지운다. 그 사이 「오래됨」으로 ':alerted' 가 붙었어도 지운다.
@@ -567,7 +658,7 @@ async function deductDeposit(
   userId: string,
   want: number,
   meta: Record<string, unknown>,
-): Promise<{ deducted: number; fromMem: number; fromGen: number }> {
+): Promise<{ deducted: number; fromMem: number; fromGen: number; unknown?: boolean }> {
   const none = { deducted: 0, fromMem: 0, fromGen: 0 };
   for (let attempt = 0; attempt < 2; attempt++) {
     const { data: prof } = await admin.from('profiles')
@@ -603,12 +694,19 @@ async function deductDeposit(
       return { deducted: realMem + realGen, fromMem: realMem, fromGen: realGen };
     }
     const msg = String(error.message || '');
-    if (/LEDGER_INSUFFICIENT/.test(msg) && attempt === 0) {
-      console.warn('[deposit] 결제 중 잔액 변동 — 다시 읽어 재시도', userId);
-      continue;
+    if (/LEDGER_INSUFFICIENT/.test(msg)) {
+      // 서버가 거부했다(롤백) — 분명히 안 빠졌다. 한 번 다시 읽어 재시도
+      if (attempt === 0) { console.warn('[deposit] 결제 중 잔액 변동 — 다시 읽어 재시도', userId); continue; }
+      return none;
     }
-    console.error('[deposit] 차감 RPC 실패', msg.slice(0, 200));
-    return none;
+    // 🔧 2026-11-16 (S1-MONEY-02) 그 밖의 실패는 「안 빠졌다」가 아니다 — 차감이 커밋된 뒤 응답만 잃었을 수 있다(504 · 연결 끊김).
+    //   종전엔 0 으로 보고 카드를 취소해 「전액 환불」이라 했는데 원장의 차감 줄은 남아 회원이 예치금을 잃었다.
+    //   → 이 주문의 원장을 다시 센다(차감 줄은 metadata.order_id 를 갖는다). 못 세면 unknown — 호출자가 슈퍼어드민에게 알린다
+    console.error('[deposit] 차감 RPC 실패 — 원장을 다시 센다', msg.slice(0, 200));
+    const oid = String(meta.order_id || '');
+    const taken = oid ? await ledgerTakenForOrder(admin, userId, oid) : null;
+    if (!taken) return { ...none, unknown: true };
+    return { deducted: taken.fromMem + taken.fromGen, fromMem: taken.fromMem, fromGen: taken.fromGen };
   }
   return none;
 }
@@ -650,8 +748,18 @@ async function convertHoldToActive(
   total: number,
   cardPaid: number,
   depositUsed: number,
-): Promise<{ ok: true; purchaseId: string } | { ok: false; reason: string }> {
+): Promise<{ ok: true; purchaseId: string } | { ok: false; reason: string; ambiguous?: boolean }> {
   const meta = (order.metadata || {}) as Record<string, unknown>;
+  const oid = String(order.order_id || '');
+  // 🔧 2026-11-16 (S1-MONEY-03) 쓰기 문장이 오류를 돌려줬을 때 — 커밋됐는데 응답만 잃었을 수 있다(504 · 연결 끊김).
+  //   이 주문번호로 전환된 행이 있으면 성공이다. 못 읽으면 결과 모름(ambiguous — 호출자는 환불·취소하지 않는다)
+  const recheck = async (why: string): Promise<{ ok: true; purchaseId: string } | { ok: false; reason: string; ambiguous?: boolean } | null> => {
+    if (!oid) return null;
+    const cv = await orderTicketConverted(admin, userId, oid);
+    if (cv.found === true) { console.warn('[toss-confirm] 전환 응답은 잃었지만 커밋됐다', oid, why); return { ok: true, purchaseId: cv.purchaseId || holdId }; }
+    if (cv.found === null) return { ok: false, reason: why + ' (결과 확인 실패)', ambiguous: true };
+    return null;   // 정말 안 됐다
+  };
   const orderCur = String(order.currency || 'KRW').toUpperCase();
   const extra = {
     seatHold: false, cardPaid, depositUsed,
@@ -664,11 +772,16 @@ async function convertHoldToActive(
   };
 
   if (holdId) {
-    const { data: up } = await admin.from('tickets')
+    const { data: up, error: upErr } = await admin.from('tickets')
       .update({ status: 'active', price: total, extra_data: extra })
       .eq('purchase_id', holdId).eq('user_id', userId).eq('status', 'hold')
       .select('purchase_id');
-    if (up && up.length) return { ok: true, purchaseId: holdId };
+    if (!upErr && up && up.length) return { ok: true, purchaseId: holdId };
+    if (upErr) {
+      // 🔧 2026-11-16 (S1-MONEY-03) 응답을 잃었을 수 있다 — 바로 INSERT 하면 방금 active 가 된 내 행에 DUPLICATE_PURCHASE 로 막혀 좌석 상실(공짜 좌석)이 됐다
+      const rc = await recheck('hold_update: ' + String(upErr.message || '').slice(0, 120));
+      if (rc) return rc;
+    }
     // 홀드가 이미 만료/취소됨 → 아래에서 새로 INSERT 시도
   }
 
@@ -688,6 +801,9 @@ async function convertHoldToActive(
     created_at: new Date().toISOString(),
   });
   if (insErr) {
+    // 🔧 2026-11-16 (S1-MONEY-03) INSERT 가 커밋된 뒤 응답만 잃었을 수도 있다
+    const rc = await recheck('insert: ' + String(insErr.message || insErr).slice(0, 120));
+    if (rc) return rc;
     return { ok: false, reason: String(insErr.message || insErr).slice(0, 200) };
   }
   return { ok: true, purchaseId: pid };
@@ -719,28 +835,52 @@ async function cancelTossPayment(secretKey: string, paymentKey: string, reason: 
 // ── 🆕 2026-11-16 자동 취소 실패 → 슈퍼어드민(벨 + 푸시) ──
 //   카드는 승인됐는데 티켓을 붙이지 못했고 자동 취소도 안 됐다 — 상점관리자에서 승인취소해야 한다.
 //   알림 type 은 앱의 「좌석 전환 실패」와 같은 seat_hold_convert_failed(누르면 그 회원 원장 — payload.actor_id).
+//   🔧 2026-11-16 (S1-MONEY-01 · 02 · 03) opts — canceled(카드 자동 취소 됐나) · dep(쓴 예치금: ok · failed 돌려주지 못함 · unknown 빠졌는지 모름) · depAmt
+//     code 'convert_unknown' = 카드 승인·예치금 차감 뒤 좌석 전환 결과를 확인하지 못했다(아무것도 되돌리지 않았다)
 async function alertAdmins(
   admin: ReturnType<typeof createClient>,
   order: Record<string, any>,
   code: string,
   amount: number,
+  opts: { canceled?: boolean; dep?: 'ok' | 'failed' | 'unknown'; depAmt?: number } = {},
 ) {
   const meta = (order?.metadata || {}) as Record<string, unknown>;
   const rest = String(meta.restaurant_name || '티켓');
   const amt = (String(order?.currency || 'KRW').toUpperCase() === 'KRW' ? '₩' : String(order?.currency) + ' ') + Number(amount || order?.amount || 0).toLocaleString('en-US');
   const why = code === 'seat_lost' ? '좌석 매진' : code === 'deposit_short' ? '예치금 변동' : code === 'order_closed' ? '주문이 닫힘' : '승인 금액 불일치';
   const stale = code === 'processing_stale';   // 🆕 2026-11-16 (RC-S1-01) 잡은 뒤 처리가 3분 넘게 끝나지 않았다(함수가 도중에 멈춤)
-  const title = stale ? '⚠ 티켓 카드 결제 확정 결과 모름 — 확인 필요' : '⚠ 티켓 카드 결제 자동 취소 실패 — 상점관리자 확인 필요';
-  const body = stale
-    ? rest + ' · 주문 ' + String(order?.order_id || '') + ' · ' + amt
-      + ' — 카드는 승인됐는데 예치금 차감·좌석 확정 처리가 중간에 멈췄습니다(3분 넘게 결과 없음). 회원 원장(예치금)과 구매 내역을 확인하고, 티켓이 없으면 토스 상점관리자에서 승인취소해 주세요.'
-    : rest + ' · 주문 ' + String(order?.order_id || '') + ' · ' + amt + ' · ' + why
-      + ' — 카드는 승인됐는데 티켓이 붙지 않았고 자동 취소도 실패했습니다. 토스 상점관리자에서 승인취소해 주세요.';
+  const cvUnknown = code === 'convert_unknown';
+  const cardFailed = opts.canceled === false || (opts.canceled === undefined && !stale && !cvUnknown);
+  const dep = opts.dep || 'ok';
+  const depTxt = '₩' + Math.max(0, Number(opts.depAmt || meta.deposit_used || 0)).toLocaleString('en-US');
+  const head = rest + ' · 주문 ' + String(order?.order_id || '') + ' · ' + amt;
+  let title: string, body: string, kind: string;
+  if (stale || cvUnknown) {
+    kind = stale ? 'processing_stale' : 'convert_unknown';
+    title = '⚠ 티켓 카드 결제 확정 결과 모름 — 확인 필요';
+    body = head + (stale
+      ? ' — 카드는 승인됐는데 예치금 차감·좌석 확정 처리가 중간에 멈췄습니다(3분 넘게 결과 없음).'
+      : ' — 카드는 승인됐고 예치금(' + depTxt + ')도 빠졌는데 좌석 확정 결과를 확인하지 못했습니다(아무것도 되돌리지 않았습니다).')
+      + ' 회원 원장(예치금)과 구매 내역을 확인하고, 티켓이 없으면 토스 상점관리자에서 승인취소 · 빠진 예치금은 「예치금 부여」로 돌려주세요.';
+  } else if (!cardFailed) {
+    kind = dep === 'unknown' ? 'deposit_unknown' : 'deposit_refund_failed';
+    title = dep === 'unknown' ? '⚠ 예치금 차감 결과 모름 — 원장 확인 필요' : '⚠ 예치금 환원 실패 — 원장에서 수동 부여 필요';
+    body = head + ' · ' + why + ' — 카드 승인은 자동 취소했습니다. '
+      + (dep === 'unknown'
+        ? '예치금 차감 응답을 잃어 실제로 빠졌는지 모릅니다 — 회원 원장에서 이 주문의 차감 줄을 확인하고, 빠졌으면 「예치금 부여」로 돌려주세요.'
+        : '차감한 예치금 ' + depTxt + ' 를 자동으로 돌려주지 못했습니다 — 회원 원장(예치금)에서 확인하고 「예치금 부여」로 돌려주세요.');
+  } else {
+    kind = 'cancel_failed';
+    title = '⚠ 티켓 카드 결제 자동 취소 실패 — 상점관리자 확인 필요';
+    body = head + ' · ' + why + ' — 카드는 승인됐는데 티켓이 붙지 않았고 자동 취소도 실패했습니다. 토스 상점관리자에서 승인취소해 주세요.'
+      + (dep === 'failed' ? ' 차감한 예치금 ' + depTxt + ' 도 돌려주지 못했습니다 — 「예치금 부여」로 돌려주세요.'
+        : dep === 'unknown' ? ' 예치금이 빠졌는지도 모릅니다 — 회원 원장에서 이 주문의 차감 줄을 확인해 주세요.' : '');
+  }
   try {
     const { data: sups } = await admin.from('profiles').select('id').in('role', ['superadmin', 'super_admin']);
     const rows = (sups || []).map((p: { id: string }) => ({
       user_id: p.id, type: 'seat_hold_convert_failed', title, body, url: '/',
-      payload: { order_id: order?.order_id, actor_id: order?.user_id, via: 'toss-confirm', kind: stale ? 'processing_stale' : 'cancel_failed', code },
+      payload: { order_id: order?.order_id, actor_id: order?.user_id, via: 'toss-confirm', kind, code, dep },
     }));
     if (rows.length) await admin.from('notifications').insert(rows);
   } catch (_e) { /* 벨은 부가 — 푸시는 계속 */ }
@@ -752,7 +892,7 @@ async function alertAdmins(
       await fetch(base + '/functions/v1/send-push', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-        body: JSON.stringify({ to: 'role:' + role, payload: { title, body, url: '/', category: 'seat_hold_convert_failed', tag: (stale ? 'taam-cstale-' : 'taam-cfail-') + String(order?.order_id || '') } }),
+        body: JSON.stringify({ to: 'role:' + role, payload: { title, body, url: '/', category: 'seat_hold_convert_failed', tag: ((stale || cvUnknown) ? 'taam-cstale-' : 'taam-cfail-') + String(order?.order_id || '') } }),
       });
     } catch (_e) { /* 다음 */ }
   }
