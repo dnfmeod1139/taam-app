@@ -21,8 +21,9 @@
 //   · 토스에 결제키를 먼저 물어(최선 노력) **다른 주문의 결제키**·**다른 금액**이면 넘기지 않는다 — 남의 진짜 결제키로 주문을 「실패」로 굳히는 길.
 //     조회가 안 되면(승인 전 404 · 네트워크) 그대로 넘긴다 — 확인되지 않은 조회 모양(승인 전 결제가 IN_PROGRESS 로 보이는지)에 결제를 걸지 않는다.
 //   · 응답에는 회원 정보가 없다 — ok · already · 오류 코드 · purpose · refunded · retry 만.
-//   ⚠ 남은 것: 주문번호를 아는 사람이 엉터리 결제키로 부르면 toss-confirm 이 그 주문을 failed 로 굳힌다(승인은 안 됐으니 돈은 안 나간다 ·
-//     회원은 다시 결제). 주문번호는 시각(ms)+난수 5자리이고 회원 브라우저 주소에만 있다 — 속도 제한으로 맞히기는 불가능에 가깝다.
+//   · 🔧 2026-11-16 (적대 리뷰 S1-RV-01) 엉터리 결제키로 불러도 toss-confirm 은 주문을 건드리지 않는다 — 서버 대리 경로의 거절은
+//     결제키가 정말 이 주문의 결제일 때만 failed 로 적고, 겹친 승인(409)·애매한 응답은 언제나 {retry:true}(주문 그대로).
+//     승인 멱등 키에 결제키가 들어가 엉터리 결제키의 응답이 진짜 승인에 되돌아오지도 않는다.
 //
 // 배포: config.toml [functions.toss-return] verify_jwt = false (로그인 없는 화면이 부른다 — 앱의 anon 키 sb_publishable_ 는 JWT 가 아니다).
 //   toss-confirm 은 verify_jwt = true 그대로 — 이 함수가 보내는 서버 토큰의 서명은 게이트웨이가 본다.
@@ -50,9 +51,16 @@ const KIND: Record<string, string> = { tkt: 'ticket', pkg: 'package', inv: 'invi
 // toss-confirm 의 오류 코드 중 그대로 돌려줄 것 — 그 밖은 'confirm_failed'
 const PASS_CODES = new Set(['order_not_found', 'order_forbidden', 'order_not_pending', 'amount_mismatch', 'amount_mismatch_toss',
   'confirm_failed', 'deposit_short', 'seat_lost', 'order_update_failed', 'exception', 'order_lookup_failed', 'server_not_configured',
-  'unauthorized', 'missing_params', 'deposit_charge_disabled', 'credit_failed']);
+  'unauthorized', 'missing_params', 'deposit_charge_disabled', 'credit_failed', 'confirm_retry', 'order_closed']);
 // 다시 불러도 되는(멱등) 실패 — 승인이 됐을 수도 있고 안 됐을 수도 있다. 화면이 「다시 확인」을 준다
-const RETRY_CODES = new Set(['order_update_failed', 'exception', 'order_lookup_failed', 'server_not_configured', 'unauthorized']);
+//   🔧 2026-11-16 confirm_retry = 토스 승인 응답이 애매했다(겹친 호출 409 · 5xx · 네트워크) — toss-confirm 은 주문을 건드리지 않았다
+const RETRY_CODES = new Set(['order_update_failed', 'exception', 'order_lookup_failed', 'server_not_configured', 'unauthorized', 'confirm_retry']);
+// 🔧 2026-11-16 (적대 리뷰 S1-RV-02) 승인 뒤 확정을 못 해 카드를 취소했다(또는 취소까지 실패했다) — 주문의 사유 칸이 결과다
+function closedReport(o: Record<string, unknown>): Record<string, unknown> | null {
+  const m = /^(seat_lost|deposit_short|amount_mismatch_toss|order_closed)_(refunded|refund_failed)$/.exec(String(o.fail_reason || ''));
+  if (!m) return null;
+  return { ok: false, error: m[1], refunded: m[2] === 'refunded', purpose: 'ticket_topup', ver: VER };
+}
 
 function clientIp(req: Request): string {
   const xf = (req.headers.get('x-forwarded-for') || '').split(',')[0].trim();
@@ -112,7 +120,7 @@ async function handle(req: Request): Promise<Response> {
   let order: Record<string, unknown> | null = null;
   try {
     const r = await fetch(`${SUPABASE_URL}/rest/v1/payment_orders?order_id=eq.${encodeURIComponent(orderId)}`
-      + '&select=order_id,user_id,purpose,amount,currency,status,payment_key,created_at', { headers: SB_H(), signal: AbortSignal.timeout(8000) });
+      + '&select=order_id,user_id,purpose,amount,currency,status,payment_key,fail_reason,created_at', { headers: SB_H(), signal: AbortSignal.timeout(8000) });
     if (!r.ok) return json({ ok: false, error: 'order_lookup_failed', retry: true, ver: VER });
     const rows = await r.json().catch(() => null);
     if (!Array.isArray(rows)) return json({ ok: false, error: 'order_lookup_failed', retry: true, ver: VER });
@@ -126,9 +134,18 @@ async function handle(req: Request): Promise<Response> {
     // 이미 승인됐다(앱이 먼저 했거나 이 화면을 다시 열었다) — 같은 결제키일 때만 「완료」
     const pk0 = String(order.payment_key || '');
     if (pk0 && pk0 !== paymentKey) return json({ ok: false, error: 'order_not_pending', ver: VER });
+    // 🔧 2026-11-16 (S1-RV-02) 승인은 됐는데 티켓을 못 붙이고 자동 취소까지 실패한 주문(paid · seat_lost_refund_failed 등)은 「완료」가 아니다
+    const cr = closedReport(order);
+    if (cr) return json(cr);
     return json({ ok: true, already: true, purpose: 'ticket_topup', ver: VER });
   }
-  if (st !== 'pending') return json({ ok: false, error: 'order_not_pending', status: st === 'canceled' || st === 'failed' ? st : 'closed', ver: VER });
+  if (st !== 'pending') {
+    // 승인 뒤 좌석·예치금 문제로 카드를 취소한 주문을 다시 열었다 — 「결제 실패」가 아니라 그 결과를 말한다(같은 결제키일 때만)
+    const pk0 = String(order.payment_key || '');
+    const cr = (!pk0 || pk0 === paymentKey) ? closedReport(order) : null;
+    if (cr) return json(cr);
+    return json({ ok: false, error: 'order_not_pending', status: st === 'canceled' || st === 'failed' ? st : 'closed', ver: VER });
+  }
   if (amount !== Number(order.amount)) return json({ ok: false, error: 'amount_mismatch', ver: VER });   // 주문을 failed 로 굳히지 않는다 — 로그인 없는 호출이 남의 주문을 닫지 못하게
   const created = Date.parse(String(order.created_at || ''));
   if (!Number.isFinite(created) || Date.now() - created > MAX_AGE_MIN * 60000) return json({ ok: false, error: 'expired', ver: VER });
@@ -170,7 +187,7 @@ async function handle(req: Request): Promise<Response> {
   const code = PASS_CODES.has(code0) ? code0 : 'confirm_failed';
   const out: Record<string, unknown> = { ok: false, error: code, purpose: 'ticket_topup', ver: VER };
   if (typeof d.refunded === 'boolean') out.refunded = d.refunded;
-  if (RETRY_CODES.has(code)) out.retry = true;
+  if (RETRY_CODES.has(code) || d.retry === true) out.retry = true;
   console.warn('[toss-return] 승인 실패', orderId, code0);
   return json(out);
 }

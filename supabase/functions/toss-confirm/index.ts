@@ -25,6 +25,14 @@
 //   · 대리 승인은 티켓 부족분(ticket_topup) 주문만. 상태·금액·멱등·예치금·좌석 검사는 회원 경로와 똑같이 탄다.
 //   · 회원 JWT 경로는 그대로다 — 회원 토큰은 role 이 authenticated 라 asOwner 를 실어도 서버 경로가 되지 않는다.
 //
+// 🔧 2026-11-16 (적대 리뷰 S1-RV-01 · S1-RV-02) 겹친 승인 요청이 카드만 긁고 티켓은 안 붙이던 것
+//   · 승인 응답이 DONE 이 아니면 결제를 먼저 조회한다 — 이 주문의 DONE 결제면 그대로 잇는다.
+//   · 애매한 응답(409 IDEMPOTENT_REQUEST_PROCESSING · 5xx · 네트워크 · ALREADY_PROCESSED_PAYMENT 등)은 주문을 건드리지 않고 {retry:true}.
+//   · 분명한 거절만 failed — 서버 대리 경로(로그인 없는 호출)는 결제키가 정말 이 주문의 결제일 때만.
+//   · 확정은 pending 또는 failed 에서 paid 로(토스가 DONE 이라고 했다) · 0행이면 주문을 다시 읽는다 — 닫혔으면 카드 승인을 취소하고 알린다.
+//   · 승인 멱등 키에 결제키를 넣는다(엉터리 결제키로 먼저 부른 응답이 진짜 승인에 되돌아오지 않게).
+//   · 자동 취소가 실패한 주문(paid · *_refund_failed)은 「완료」가 아니라 그 결과를 돌려준다 · 슈퍼어드민 알림.
+//
 // 필요한 시크릿 (Supabase Dashboard → Edge Functions → Secrets)
 //   TOSS_SECRET_KEY     = live_sk_...   국내 MID(playtauif6)
 //   TOSS_SECRET_KEY_USD = live_sk_...   해외 MID(playtaamusd) — USD 승인 · KRW 정산
@@ -45,8 +53,6 @@ const cors = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
-const TOSS_CONFIRM_URL = 'https://api.tosspayments.com/v1/payments/confirm';
-
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -66,6 +72,43 @@ function isServiceToken(t: string, svc: string): boolean {
     const claims = JSON.parse(atob(pad));
     return !!claims && claims.role === 'service_role';
   } catch (_e) { return false; }
+}
+
+// ── 🆕 2026-11-16 토스 호출 · 애매한 응답 판정 (toss-invite-pay 와 같은 규칙) ──
+type TossRes = { ok: boolean; status: number; body: Record<string, any> };
+async function tossFetch(secret: string, path: string, method: string, body?: unknown, idem?: string): Promise<TossRes> {
+  const h: Record<string, string> = { 'Authorization': 'Basic ' + btoa(`${secret}:`), 'Content-Type': 'application/json' };
+  if (idem) h['Idempotency-Key'] = idem;
+  try {
+    const r = await fetch('https://api.tosspayments.com' + path, { method, headers: h, body: body ? JSON.stringify(body) : undefined });
+    const j = await r.json().catch(() => ({}));
+    return { ok: r.ok, status: r.status, body: (j && typeof j === 'object') ? j as Record<string, any> : {} };
+  } catch (_e) {
+    return { ok: false, status: 0, body: { code: 'NETWORK_ERROR' } };   // 네트워크 — 애매(승인됐을 수 있다)
+  }
+}
+function tossConfirmCall(secret: string, paymentKey: string, orderId: string, amount: number): Promise<TossRes> {
+  const idem = (`taam-confirm-${orderId}-${paymentKey}`).slice(0, 300);
+  return tossFetch(secret, '/v1/payments/confirm', 'POST', { paymentKey, orderId, amount }, idem);
+}
+function tossGetPayment(secret: string, paymentKey: string): Promise<TossRes> {
+  return tossFetch(secret, `/v1/payments/${encodeURIComponent(paymentKey)}`, 'GET');
+}
+// 승인 실패가 「다시 해 볼 일」인가(승인이 실제로 됐을 수 있다) — 분명한 거절(카드 거절·한도·없는 결제 등 4xx)만 실패로 굳힌다
+const TOSS_RETRY = /^(ALREADY_PROCESSED_PAYMENT|PROVIDER_ERROR|FAILED_INTERNAL_SYSTEM_PROCESSING|FAILED_PAYMENT_INTERNAL_SYSTEM_PROCESSING|UNKNOWN_PAYMENT_ERROR|NETWORK_ERROR|IDEMPOTENT_REQUEST_PROCESSING)$/;
+function tossAmbiguous(t: TossRes): boolean {
+  return t.status === 0 || t.status >= 500 || t.status === 409 || TOSS_RETRY.test(String(t.body?.code || '')) || (t.ok && t.body?.status !== 'DONE');
+}
+// 주문에 남길 토스 응답 — 고른 칸만
+function pickToss(t: Record<string, any>) {
+  return { status: t?.status ?? null, code: t?.code ?? null, message: typeof t?.message === 'string' ? t.message.slice(0, 200) : null,
+           orderId: t?.orderId ?? null, totalAmount: t?.totalAmount ?? null, method: t?.method ?? null };
+}
+// 승인은 됐는데 확정하지 못하고 카드를 취소했다(또는 취소까지 실패했다) — 그 결과를 회원 화면이 그대로 말하게
+function closedReport(o: Record<string, any> | null, orderId: string): Record<string, unknown> | null {
+  const m = /^(seat_lost|deposit_short|amount_mismatch_toss|order_closed)_(refunded|refund_failed)$/.exec(String(o?.fail_reason || ''));
+  if (!m) return null;
+  return { ok: false, error: m[1], refunded: m[2] === 'refunded', orderId };
 }
 
 async function handle(req: Request): Promise<Response> {
@@ -150,6 +193,9 @@ async function handle(req: Request): Promise<Response> {
     //   결제창 복귀 URL 은 새로고침·뒤로가기로 여러 번 열릴 수 있다.
     //   여기서 막지 않으면 예치금이 두 번 적립된다.
     if (order.status === 'paid') {
+      // 🔧 2026-11-16 승인은 됐는데 확정을 못 해 자동 취소까지 실패한 주문(paid · seat_lost_refund_failed 등)을 「완료」로 말하지 않는다
+      const cr = closedReport(order, orderId);
+      if (cr) return json(cr);
       return json({
         ok: true,
         already: true,
@@ -159,6 +205,9 @@ async function handle(req: Request): Promise<Response> {
       });
     }
     if (order.status !== 'pending') {
+      // 다른 호출이 승인 뒤 좌석·예치금 문제로 카드를 취소했다(canceled · seat_lost_refunded 등) — 그 결과를 그대로 알려 준다
+      const cr = closedReport(order, orderId);
+      if (cr) return json(cr);
       return json({ ok: false, error: 'order_not_pending', status: order.status });
     }
 
@@ -185,63 +234,110 @@ async function handle(req: Request): Promise<Response> {
 
     // ── 토스 승인 ──
     //   Idempotency-Key 로 토스 쪽 중복 승인도 막는다.
-    const basic = btoa(`${secretKey}:`);
-    const tossRes = await fetch(TOSS_CONFIRM_URL, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Basic ${basic}`,
-        'Content-Type': 'application/json',
-        'Idempotency-Key': `taam-confirm-${orderId}`,
-      },
-      body: JSON.stringify({ paymentKey, orderId, amount: expected }),
-    });
+    //   🔧 2026-11-16 키에 결제키를 넣는다 — 같은 결제(주문 + 결제키)의 겹친 호출은 종전대로 한 번만 승인되고,
+    //     주문번호만 아는 사람이 엉터리 결제키로 먼저 부른 응답(404)이 회원의 진짜 승인에 그대로 되돌아오지 않는다.
+    //     키를 바꾼 뒤에도 옛 키로 이미 승인된 결제는 ALREADY_PROCESSED_PAYMENT → 아래 조회로 DONE 을 잇는다.
+    let toss = await tossConfirmCall(secretKey, paymentKey, orderId, expected);
 
-    const toss = await tossRes.json().catch(() => ({}));
-
-    if (!tossRes.ok || toss.status !== 'DONE') {
-      const reason = toss?.message || toss?.code || `http_${tossRes.status}`;
-      console.warn('[toss-confirm] 승인 실패', orderId, reason, toss);
-      await admin.from('payment_orders')
-        .update({ status: 'failed', fail_reason: String(reason).slice(0, 300), metadata: { toss } })
-        .eq('order_id', orderId).eq('status', 'pending');
-      return json({ ok: false, error: 'confirm_failed', reason: String(reason) });
+    if (!toss.ok || toss.body.status !== 'DONE') {
+      // 🔧 2026-11-16 (적대 리뷰 S1-RV-01) 승인 응답이 DONE 이 아니라고 바로 주문을 failed 로 굳히지 않는다.
+      //   같은 결제의 승인 요청이 겹치면(크롬 「다시 확인」 · 앱과 크롬 · 40초 제한 뒤 재호출) 뒤 요청은 토스에서
+      //   409 IDEMPOTENT_REQUEST_PROCESSING 을 받는다 — 종전엔 그걸로 pending 주문을 failed 로 만들고, 곧 DONE 을 받은
+      //   앞 요청은 확정(.eq pending)이 0행이라 「이미 처리됨」으로 끝났다: 카드는 승인됐는데 예치금·좌석·자동 취소·알림이 하나도 없었다.
+      //   → 결제를 먼저 조회한다. 이 주문의 DONE 결제면 그대로 잇고, 애매한 응답(409·5xx·네트워크·처리 중)이면 아무것도 쓰지 않고 retry.
+      const lk = await tossGetPayment(secretKey, paymentKey);
+      const lkMine = lk.ok && String(lk.body?.orderId || '') === orderId;   // 이 결제키가 정말 이 주문의 결제다
+      if (lkMine && lk.body?.status === 'DONE') {
+        console.warn('[toss-confirm] 승인 응답은 DONE 이 아니었지만 조회하니 승인됨 — 잇는다', orderId, toss.status, toss.body?.code);
+        toss = { ok: true, status: 200, body: lk.body };
+      } else if (tossAmbiguous(toss)) {
+        const code = String(toss.body?.code || ('http_' + toss.status)).slice(0, 80);
+        console.warn('[toss-confirm] 승인 결과가 애매하다 — 주문을 건드리지 않고 다시 확인', orderId, code);
+        return json({ ok: false, error: 'confirm_retry', retry: true, reason: code });
+      } else {
+        const reason = String(toss.body?.message || toss.body?.code || `http_${toss.status}`);
+        console.warn('[toss-confirm] 승인 실패', orderId, reason);
+        // 회원 경로: 종전대로 failed. 서버 대리 경로(로그인 없는 호출): 결제키가 정말 이 주문의 결제일 때만 —
+        //   주문번호만 아는 사람이 엉터리 결제키로 회원 주문을 닫지 못하게
+        if (!asServer || lkMine) {
+          await admin.from('payment_orders')
+            .update({ status: 'failed', fail_reason: reason.slice(0, 300),
+                      metadata: { ...((order.metadata || {}) as Record<string, unknown>), toss: pickToss(toss.body) } })
+            .eq('order_id', orderId).eq('status', 'pending');
+        }
+        return json({ ok: false, error: 'confirm_failed', reason: reason.slice(0, 200) });
+      }
     }
+    const tossBody = toss.body;
+    // 토스가 알려 준 주문·결제키로만 움직인다 — 다른 주문의 결제가 돌아왔으면 아무것도 잡지도 취소하지도 않는다
+    if (tossBody.orderId && String(tossBody.orderId) !== orderId) {
+      console.error('[toss-confirm] 토스 응답의 주문번호가 다르다 — 손대지 않음', orderId, tossBody.orderId);
+      return json({ ok: false, error: 'confirm_retry', retry: true, reason: 'payment_mismatch' });
+    }
+    const tk = String(tossBody.paymentKey || paymentKey);
 
     // 토스가 실제로 승인한 금액을 한 번 더 대조한다 (방어적)
-    const approved = Number(toss.totalAmount ?? toss.balanceAmount ?? 0);
+    const approved = Number(tossBody.totalAmount ?? tossBody.balanceAmount ?? 0);
     if (approved !== expected) {
+      // 🔧 2026-11-16 승인된(DONE) 다른 금액 — 종전엔 failed 로만 적고 카드 승인을 그대로 뒀다. 승인을 취소한다
       console.error('[toss-confirm] 승인 금액 불일치', orderId, approved, expected);
+      const canceled = await cancelTossPayment(secretKey, tk, '승인 금액 불일치');
       await admin.from('payment_orders')
-        .update({ status: 'failed', fail_reason: `amount_mismatch_toss:${approved}`, metadata: { toss } })
-        .eq('order_id', orderId).eq('status', 'pending');
-      return json({ ok: false, error: 'amount_mismatch_toss' });
+        .update({ status: canceled ? 'canceled' : 'paid', payment_key: tk,
+                  fail_reason: 'amount_mismatch_toss' + (canceled ? '_refunded' : '_refund_failed'), metadata: { toss: tossBody } })
+        .eq('order_id', orderId).in('status', ['pending', 'failed']);
+      if (!canceled) await alertAdmins(admin, order, 'amount_mismatch_toss', approved).catch(() => {});
+      return json({ ok: false, error: 'amount_mismatch_toss', refunded: canceled });
     }
 
     // ── 주문을 paid 로 확정 ──
-    //   .eq('status','pending') 조건을 걸어, 동시에 두 요청이 들어와도
-    //   한쪽만 성공하게 한다 (적립 이중 실행 방지).
+    //   상태 조건을 걸어, 동시에 두 요청이 들어와도 한쪽만 성공하게 한다 (적립 이중 실행 방지).
+    //   🔧 2026-11-16 pending 또는 failed — 이 결제는 토스가 승인(DONE)했다. 그 사이 다른 호출이 이 주문을 failed 로 적었으면
+    //     (옛 판의 겹친 호출 · 엉터리 결제키) 그건 틀린 기록이다. 그대로 두면 돈은 빠졌는데 티켓·예치금·자동 취소가 없다.
     const { data: claimed, error: claimErr } = await admin
       .from('payment_orders')
       .update({
         status: 'paid',
-        payment_key: paymentKey,
-        method: toss.method || null,
-        receipt_url: toss.receipt?.url || null,
-        approved_at: toss.approvedAt || new Date().toISOString(),
-        metadata: { toss },
+        payment_key: tk,
+        method: tossBody.method || null,
+        receipt_url: tossBody.receipt?.url || null,
+        approved_at: tossBody.approvedAt || new Date().toISOString(),
+        fail_reason: null,
+        metadata: { toss: tossBody },
       })
       .eq('order_id', orderId)
-      .eq('status', 'pending')
+      .in('status', ['pending', 'failed'])
       .select('order_id')
       .maybeSingle();
 
     if (claimErr) {
       console.error('[toss-confirm] 주문 확정 실패', orderId, claimErr);
-      return json({ ok: false, error: 'order_update_failed', paid: true });
+      // 다시 부르면 같은 결제키·같은 멱등 키 → 토스가 저장한 DONE 응답 → 확정을 잇는다
+      return json({ ok: false, error: 'order_update_failed', paid: true, retry: true });
     }
     if (!claimed) {
-      // 다른 요청이 먼저 확정했다 — 이미 적립됐으므로 성공으로 응답한다
-      return json({ ok: true, already: true, orderId, amount: expected, purpose: order.purpose });
+      // 🔧 2026-11-16 주문을 다시 읽는다 — 종전엔 무조건 「이미 처리됨」이었다(카드 승인을 쥔 채로)
+      const { data: cur } = await admin.from('payment_orders')
+        .select('status, payment_key, fail_reason').eq('order_id', orderId).maybeSingle();
+      // 못 읽었거나 아직 pending·failed(확정 문장이 왜인지 안 먹었다) — 카드를 취소하지 않는다. 다시 부르면 같은 결제로 확정을 잇는다
+      if (!cur || cur.status === 'pending' || cur.status === 'failed') return json({ ok: false, error: 'order_update_failed', paid: true, retry: true });
+      if (cur.status === 'paid') {
+        // 다른 요청이 먼저 확정했다 — 그쪽이 예치금·좌석을 처리한다(자동 취소까지 실패한 주문이면 그 결과를 말한다)
+        const cr = closedReport(cur, orderId);
+        if (cr) return json(cr);
+        return json({ ok: true, already: true, orderId, amount: expected, purpose: order.purpose });
+      }
+      // 다른 요청이 승인 뒤 좌석·예치금 문제로 이미 카드를 취소했다(같은 결제 · 같은 취소 키)
+      const cr = closedReport(cur, orderId);
+      if (cr) return json(cr);
+      // 주문이 닫혔는데 이 결제는 승인됐다 — 승인을 취소하고 알린다
+      console.error('[toss-confirm] 승인됐는데 주문이 닫혀 있다 — 카드 승인 취소', orderId, cur.status, cur.fail_reason);
+      const canceled = await cancelTossPayment(secretKey, tk, '주문이 닫혀 구매 불가');
+      await admin.from('payment_orders')
+        .update({ fail_reason: 'order_closed' + (canceled ? '_refunded' : '_refund_failed') })
+        .eq('order_id', orderId).eq('status', String(cur.status));
+      if (!canceled) await alertAdmins(admin, order, 'order_closed', approved).catch(() => {});
+      return json({ ok: false, error: 'order_closed', refunded: canceled, orderId });
     }
 
     // ── 티켓 부족분 카드 결제 → 티켓 직접 구매 ──
@@ -275,11 +371,13 @@ async function handle(req: Request): Promise<Response> {
           //   좌석 상실과 같은 처리 — 뺀 예치금 환원 · 카드 승인 취소 · 주문 canceled.
           console.warn('[toss-confirm] 예치금 부족(결제 중 변동) — 확정 취소', ded.deducted, '/', depositUsed, orderId);
           if (ded.deducted > 0) await refundDeposit(admin, user.id, ded, orderId, holdId, '예치금 부족 취소 · 예치금 환원').catch(() => {});
-          const canceled = await cancelTossPayment(secretKey, paymentKey, '예치금 부족으로 구매 불가');
+          const canceled = await cancelTossPayment(secretKey, tk, '예치금 부족으로 구매 불가');
           await admin.from('payment_orders')
             .update({ status: canceled ? 'canceled' : 'paid',
                       fail_reason: 'deposit_short' + (canceled ? '_refunded' : '_refund_failed') })
             .eq('order_id', orderId);
+          // 🆕 2026-11-16 자동 취소까지 실패했다 — 돈은 빠졌고 티켓은 없다. 슈퍼어드민이 상점관리자에서 취소해야 한다
+          if (!canceled) await alertAdmins(admin, order, 'deposit_short', approved).catch(() => {});
           return json({ ok: false, error: 'deposit_short', refunded: canceled, orderId,
                         deducted: ded.deducted, needed: depositUsed });
         }
@@ -294,11 +392,12 @@ async function handle(req: Request): Promise<Response> {
         if (deductedDeposit > 0) {
           await refundDeposit(admin, user.id, deductedParts, orderId, holdId).catch(() => {});
         }
-        const canceled = await cancelTossPayment(secretKey, paymentKey, '좌석 만료로 구매 불가');
+        const canceled = await cancelTossPayment(secretKey, tk, '좌석 만료로 구매 불가');
         await admin.from('payment_orders')
           .update({ status: canceled ? 'canceled' : 'paid',
                     fail_reason: 'seat_lost' + (canceled ? '_refunded' : '_refund_failed') })
           .eq('order_id', orderId);
+        if (!canceled) await alertAdmins(admin, order, 'seat_lost', approved).catch(() => {});   // 🆕 2026-11-16 자동 취소 실패 — 상점관리자에서 취소해야 한다
         console.error('[toss-confirm] 승인 후 좌석 상실', orderId, conv.reason, 'card_cancel=', canceled);
         return json({ ok: false, error: 'seat_lost', refunded: canceled, orderId });
       }
@@ -507,10 +606,51 @@ async function cancelTossPayment(secretKey: string, paymentKey: string, reason: 
       },
       body: JSON.stringify({ cancelReason: reason }),
     });
-    return res.ok;
+    if (res.ok) return true;
+    // 🔧 2026-11-16 이미 취소된 결제(상점관리자 · 다른 호출)는 취소된 것이다
+    const b = await res.json().catch(() => ({}));
+    return String((b as Record<string, unknown>)?.code || '') === 'ALREADY_CANCELED_PAYMENT';
   } catch (e) {
     console.error('[toss-confirm] 결제 취소 실패', e);
     return false;
+  }
+}
+
+// ── 🆕 2026-11-16 자동 취소 실패 → 슈퍼어드민(벨 + 푸시) ──
+//   카드는 승인됐는데 티켓을 붙이지 못했고 자동 취소도 안 됐다 — 상점관리자에서 승인취소해야 한다.
+//   알림 type 은 앱의 「좌석 전환 실패」와 같은 seat_hold_convert_failed(누르면 그 회원 원장 — payload.actor_id).
+async function alertAdmins(
+  admin: ReturnType<typeof createClient>,
+  order: Record<string, any>,
+  code: string,
+  amount: number,
+) {
+  const meta = (order?.metadata || {}) as Record<string, unknown>;
+  const rest = String(meta.restaurant_name || '티켓');
+  const amt = (String(order?.currency || 'KRW').toUpperCase() === 'KRW' ? '₩' : String(order?.currency) + ' ') + Number(amount || order?.amount || 0).toLocaleString('en-US');
+  const why = code === 'seat_lost' ? '좌석 매진' : code === 'deposit_short' ? '예치금 변동' : code === 'order_closed' ? '주문이 닫힘' : '승인 금액 불일치';
+  const title = '⚠ 티켓 카드 결제 자동 취소 실패 — 상점관리자 확인 필요';
+  const body = rest + ' · 주문 ' + String(order?.order_id || '') + ' · ' + amt + ' · ' + why
+    + ' — 카드는 승인됐는데 티켓이 붙지 않았고 자동 취소도 실패했습니다. 토스 상점관리자에서 승인취소해 주세요.';
+  try {
+    const { data: sups } = await admin.from('profiles').select('id').in('role', ['superadmin', 'super_admin']);
+    const rows = (sups || []).map((p: { id: string }) => ({
+      user_id: p.id, type: 'seat_hold_convert_failed', title, body, url: '/',
+      payload: { order_id: order?.order_id, actor_id: order?.user_id, via: 'toss-confirm', kind: 'cancel_failed', code },
+    }));
+    if (rows.length) await admin.from('notifications').insert(rows);
+  } catch (_e) { /* 벨은 부가 — 푸시는 계속 */ }
+  const base = Deno.env.get('SUPABASE_URL');
+  const key = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+  if (!base || !key) return;
+  for (const role of ['superadmin', 'super_admin']) {
+    try {
+      await fetch(base + '/functions/v1/send-push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+        body: JSON.stringify({ to: 'role:' + role, payload: { title, body, url: '/', category: 'seat_hold_convert_failed', tag: 'taam-cfail-' + String(order?.order_id || '') } }),
+      });
+    } catch (_e) { /* 다음 */ }
   }
 }
 
