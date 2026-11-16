@@ -33,6 +33,19 @@
 //   · 승인 멱등 키에 결제키를 넣는다(엉터리 결제키로 먼저 부른 응답이 진짜 승인에 되돌아오지 않게).
 //   · 자동 취소가 실패한 주문(paid · *_refund_failed)은 「완료」가 아니라 그 결과를 돌려준다 · 슈퍼어드민 알림.
 //
+// 🔧 2026-11-16 (재검증 RC-S1-01) 잡은 뒤 · 결과 전의 「paid」를 남이 「완료」로 읽던 것
+//   주문을 paid 로 잡는 순간부터 예치금 차감 · 좌석 전환(또는 좌석 상실 → 카드 취소)이 끝날 때까지 1~3초 동안, 그 주문을 읽은 쪽
+//   (크롬 새로고침 → toss-return · 앱 결제 대기 시트 · 같은 결제를 다시 부른 호출)이 「결제가 완료되었습니다」라고 했다 — 끝은 seat_lost(티켓 없음)일 수 있다.
+//   → 잡을 때 표시를 단다: fail_reason = 'unknown:converting:<nonce>'(티켓 부족분 주문만 · 카드 후속 판 CARD_FAIL_V2 와 같은 이름)
+//     성공 길은 맨 끝(좌석 전환 뒤)에 이 표시를 지우고, 실패 길(seat_lost · deposit_short)은 그 결과로 덮어쓴다.
+//   · paid 를 읽는 곳(아래 paidOrderReply — 처음 읽은 주문 · 잡기 0행 뒤 다시 읽은 주문)은 표시가 있으면:
+//     ① 이 주문의 살아 있는 티켓이 있으면 → 끝난 것(표시만 남았다) · 표시를 지우고 「이미」
+//     ② 표시가 3분이 안 됐으면 → 최대 약 10초 다시 읽으며 기다린다(보통 1~3초면 끝난다) · 그래도 남으면 {error:'processing', retry:true}
+//     ③ 3분이 넘었으면(함수가 도중에 죽었다) → 「완료」라 하지 않는다 · 슈퍼어드민에게 한 번만 알린다(표시 끝에 ':alerted' — 조건부로 붙여 겹친 호출도 한 번)
+//        {error:'processing', stale:true} — 앱·크롬은 좌석을 풀지 않고 「구매 내역 확인 · 없으면 TAAM 문의」
+//   · 잡는 응답만 잃었으면(claimErr) 주문을 다시 읽어 이 호출의 표시면 그대로 잇는다(다음 호출이 영영 「처리 중」을 보지 않게).
+//   · 잡을 때 metadata 를 덮지 않고 합친다(hold_purchase_id 를 지키기 — 서버 홀드 지킴 20261116_card_hold_keep.sql 이 처리 중 주문의 홀드를 그 칸으로 찾는다).
+//
 // 필요한 시크릿 (Supabase Dashboard → Edge Functions → Secrets)
 //   TOSS_SECRET_KEY     = live_sk_...   국내 MID(playtauif6)
 //   TOSS_SECRET_KEY_USD = live_sk_...   해외 MID(playtaamusd) — USD 승인 · KRW 정산
@@ -109,6 +122,76 @@ function closedReport(o: Record<string, any> | null, orderId: string): Record<st
   const m = /^(seat_lost|deposit_short|amount_mismatch_toss|order_closed)_(refunded|refund_failed)$/.exec(String(o?.fail_reason || ''));
   if (!m) return null;
   return { ok: false, error: m[1], refunded: m[2] === 'refunded', orderId };
+}
+
+// ── 🆕 2026-11-16 (RC-S1-01) 처리 중 표시 ──
+const MARK_PREFIX = 'unknown:';          // 카드 후속 판(CARD_FAIL_V2)과 같은 접두어 — 앱·결제 내역이 「결과 확인 중」으로 읽는다
+const MARK_STALE_MS = 3 * 60000;         // 이보다 오래된 표시 = 함수가 도중에 죽었다(정상은 1~3초)
+const MARK_WAIT_TRIES = 10;              // 젊은 표시를 기다리는 횟수(1초 간격 · 약 10초)
+const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+function markAgeMs(o: Record<string, any>): number {
+  // 잡은 시각 = updated_at(trg_touch_payment_orders) — 없으면 승인 시각 → 주문 시각. 읽을 수 없으면 「오래됨」으로 본다(완료라 하지 않는 쪽)
+  const t = Date.parse(String(o?.updated_at || o?.approved_at || o?.created_at || ''));
+  return Number.isFinite(t) ? Math.max(0, Date.now() - t) : Number.MAX_SAFE_INTEGER;
+}
+// 이 주문으로 확정된 살아 있는 티켓이 있나 — true · false · null(못 읽음)
+async function orderTicketLive(admin: ReturnType<typeof createClient>, userId: string, orderId: string): Promise<boolean | null> {
+  try {
+    const { data, error } = await admin.from('tickets').select('purchase_id,status')
+      .eq('user_id', userId).eq('extra_data->>order_id', orderId).limit(5);
+    if (error || !Array.isArray(data)) return null;
+    return data.some((t: Record<string, unknown>) => !/^(cancelled|canceled|expired|failed|refunded|hold)$/i.test(String(t?.status || '')));
+  } catch (_e) { return null; }
+}
+const ORDER_COLS = 'order_id,user_id,purpose,amount,currency,status,payment_key,fail_reason,metadata,approved_at,updated_at,created_at';
+// paid 주문을 읽은 쪽의 답 — 처음 읽은 주문(멱등) · 잡기 0행 뒤 다시 읽은 주문(겹친 호출) 모두
+async function paidOrderReply(
+  admin: ReturnType<typeof createClient>, order: Record<string, any>, row0: Record<string, any>,
+  orderId: string, userId: string, expected: number,
+): Promise<Response> {
+  let row = row0;
+  for (let i = 0; ; i++) {
+    const cr = closedReport(row, orderId);
+    if (cr) return json(cr);
+    if (row.status !== 'paid') return json({ ok: false, error: 'order_not_pending', status: row.status });
+    const fr = String(row.fail_reason || '');
+    if (!fr.startsWith(MARK_PREFIX)) {
+      return json({ ok: true, already: true, orderId, amount: expected, purpose: order.purpose });
+    }
+    // ① 끝났는데 표시만 남았다(표시를 지우는 마지막 문장이 실패) — 티켓이 근거
+    const live = await orderTicketLive(admin, userId, orderId);
+    if (live === true) {
+      await admin.from('payment_orders').update({ fail_reason: null })
+        .eq('order_id', orderId).eq('status', 'paid').eq('fail_reason', fr);
+      return json({ ok: true, already: true, orderId, amount: expected, purpose: order.purpose });
+    }
+    const alerted = /:alerted$/.test(fr);
+    const age = markAgeMs(row);
+    // ② 젊은 표시 — 처리하는 호출이 곧 끝낸다. 다시 읽으며 기다린다
+    if (!alerted && age < MARK_STALE_MS && i < MARK_WAIT_TRIES) {
+      await sleepMs(1000);
+      const { data: nx, error: nxErr } = await admin.from('payment_orders').select(ORDER_COLS).eq('order_id', orderId).maybeSingle();
+      if (nxErr || !nx) {
+        return json({ ok: false, error: 'processing', paid: true, retry: true, orderId, reason: '결제를 확인하고 있습니다 — 잠시 후 구매 내역을 확인해 주세요' });
+      }
+      row = nx as Record<string, any>;
+      continue;
+    }
+    // ③ 오래된 표시 — 함수가 도중에 죽었다(또는 아주 느리다). 완료라 하지 않는다 · 슈퍼어드민에게 한 번만
+    if (alerted || age >= MARK_STALE_MS) {
+      if (!alerted) {
+        const { data: fl } = await admin.from('payment_orders').update({ fail_reason: (fr + ':alerted').slice(0, 300) })
+          .eq('order_id', orderId).eq('status', 'paid').eq('fail_reason', fr).select('order_id');
+        if (Array.isArray(fl) && fl.length) {
+          console.error('[toss-confirm] 처리 중 표시가 오래됐다 — 함수가 도중에 멈춘 듯 · 슈퍼어드민 알림', orderId, fr);
+          await alertAdmins(admin, { ...order, ...row }, 'processing_stale', Number(order.amount)).catch(() => {});
+        }
+      }
+      return json({ ok: false, error: 'processing', paid: true, stale: true, orderId,
+                    reason: '카드 결제는 승인됐는데 처리 결과를 확인하지 못했습니다 — 구매 내역을 확인해 주시고, 없으면 TAAM 에 문의해 주세요' });
+    }
+    return json({ ok: false, error: 'processing', paid: true, retry: true, orderId, reason: '결제를 확인하고 있습니다 — 잠시 후 구매 내역을 확인해 주세요' });
+  }
 }
 
 async function handle(req: Request): Promise<Response> {
@@ -194,15 +277,8 @@ async function handle(req: Request): Promise<Response> {
     //   여기서 막지 않으면 예치금이 두 번 적립된다.
     if (order.status === 'paid') {
       // 🔧 2026-11-16 승인은 됐는데 확정을 못 해 자동 취소까지 실패한 주문(paid · seat_lost_refund_failed 등)을 「완료」로 말하지 않는다
-      const cr = closedReport(order, orderId);
-      if (cr) return json(cr);
-      return json({
-        ok: true,
-        already: true,
-        orderId,
-        amount: Number(order.amount),
-        purpose: order.purpose,
-      });
+      // 🔧 2026-11-16 (RC-S1-01) 처리 중 표시(unknown:*)가 있으면 「완료」가 아니다 — 기다리거나(젊음) 알린다(오래됨)
+      return await paidOrderReply(admin, order, order, orderId, user.id, Number(order.amount));
     }
     if (order.status !== 'pending') {
       // 다른 호출이 승인 뒤 좌석·예치금 문제로 카드를 취소했다(canceled · seat_lost_refunded 등) — 그 결과를 그대로 알려 준다
@@ -294,6 +370,11 @@ async function handle(req: Request): Promise<Response> {
     //   상태 조건을 걸어, 동시에 두 요청이 들어와도 한쪽만 성공하게 한다 (적립 이중 실행 방지).
     //   🔧 2026-11-16 pending 또는 failed — 이 결제는 토스가 승인(DONE)했다. 그 사이 다른 호출이 이 주문을 failed 로 적었으면
     //     (옛 판의 겹친 호출 · 엉터리 결제키) 그건 틀린 기록이다. 그대로 두면 돈은 빠졌는데 티켓·예치금·자동 취소가 없다.
+    //   🔧 2026-11-16 (RC-S1-01) 티켓 부족분은 처리 중 표시(unknown:converting:<nonce>)를 단다 — 결과가 날 때까지 아무도 「완료」로 읽지 않게.
+    //     metadata 는 덮지 않고 합친다(hold_purchase_id 등 주문 때 값을 지킨다 — 서버 홀드 지킴이 처리 중 주문의 홀드를 이 칸으로 찾는다)
+    const isTk = order.purpose === 'ticket_topup';
+    const nonce = (globalThis.crypto && typeof crypto.randomUUID === 'function') ? crypto.randomUUID().slice(0, 12) : String(Date.now());
+    const mark = isTk ? MARK_PREFIX + 'converting:' + nonce : null;
     const { data: claimed, error: claimErr } = await admin
       .from('payment_orders')
       .update({
@@ -302,30 +383,38 @@ async function handle(req: Request): Promise<Response> {
         method: tossBody.method || null,
         receipt_url: tossBody.receipt?.url || null,
         approved_at: tossBody.approvedAt || new Date().toISOString(),
-        fail_reason: null,
-        metadata: { toss: tossBody },
+        fail_reason: mark,
+        metadata: { ...((order.metadata && typeof order.metadata === 'object') ? order.metadata as Record<string, unknown> : {}), toss: tossBody, claim_nonce: nonce },
       })
       .eq('order_id', orderId)
       .in('status', ['pending', 'failed'])
       .select('order_id')
       .maybeSingle();
 
+    let claimedOk = !!claimed && !claimErr;
     if (claimErr) {
       console.error('[toss-confirm] 주문 확정 실패', orderId, claimErr);
+      // 🔧 2026-11-16 (RC-S1-01) 응답만 잃었을 수 있다 — 주문에 이 호출의 표시가 적혀 있으면 이 호출이 잡은 것이다(그대로 잇는다)
+      if (mark) {
+        const { data: me } = await admin.from('payment_orders').select('status, fail_reason').eq('order_id', orderId).maybeSingle();
+        if (me && me.status === 'paid' && String(me.fail_reason || '') === mark) {
+          console.warn('[toss-confirm] 잡기 응답을 잃었지만 이 호출이 잡았다 — 잇는다', orderId);
+          claimedOk = true;
+        }
+      }
       // 다시 부르면 같은 결제키·같은 멱등 키 → 토스가 저장한 DONE 응답 → 확정을 잇는다
-      return json({ ok: false, error: 'order_update_failed', paid: true, retry: true });
+      if (!claimedOk) return json({ ok: false, error: 'order_update_failed', paid: true, retry: true });
     }
-    if (!claimed) {
+    if (!claimedOk) {
       // 🔧 2026-11-16 주문을 다시 읽는다 — 종전엔 무조건 「이미 처리됨」이었다(카드 승인을 쥔 채로)
       const { data: cur } = await admin.from('payment_orders')
-        .select('status, payment_key, fail_reason').eq('order_id', orderId).maybeSingle();
+        .select(ORDER_COLS).eq('order_id', orderId).maybeSingle();
       // 못 읽었거나 아직 pending·failed(확정 문장이 왜인지 안 먹었다) — 카드를 취소하지 않는다. 다시 부르면 같은 결제로 확정을 잇는다
       if (!cur || cur.status === 'pending' || cur.status === 'failed') return json({ ok: false, error: 'order_update_failed', paid: true, retry: true });
       if (cur.status === 'paid') {
         // 다른 요청이 먼저 확정했다 — 그쪽이 예치금·좌석을 처리한다(자동 취소까지 실패한 주문이면 그 결과를 말한다)
-        const cr = closedReport(cur, orderId);
-        if (cr) return json(cr);
-        return json({ ok: true, already: true, orderId, amount: expected, purpose: order.purpose });
+        //   🔧 2026-11-16 (RC-S1-01) 그쪽이 아직 처리 중이면(표시) 끝날 때까지 기다린다 — 「완료」라고 먼저 말하지 않는다
+        return await paidOrderReply(admin, order, cur as Record<string, any>, orderId, user.id, expected);
       }
       // 다른 요청이 승인 뒤 좌석·예치금 문제로 이미 카드를 취소했다(같은 결제 · 같은 취소 키)
       const cr = closedReport(cur, orderId);
@@ -400,6 +489,17 @@ async function handle(req: Request): Promise<Response> {
         if (!canceled) await alertAdmins(admin, order, 'seat_lost', approved).catch(() => {});   // 🆕 2026-11-16 자동 취소 실패 — 상점관리자에서 취소해야 한다
         console.error('[toss-confirm] 승인 후 좌석 상실', orderId, conv.reason, 'card_cancel=', canceled);
         return json({ ok: false, error: 'seat_lost', refunded: canceled, orderId });
+      }
+
+      // 🔧 2026-11-16 (RC-S1-01) 결과가 났다(티켓 확정) — 처리 중 표시를 지운다. 그 사이 「오래됨」으로 ':alerted' 가 붙었어도 지운다.
+      //   못 지우면 한 번 더 · 그래도 남으면 읽는 쪽이 이 주문의 티켓을 보고 지운다(paidOrderReply ① · 앱도 티켓을 근거로 완료라 한다)
+      if (mark) {
+        for (let a = 0; a < 2; a++) {
+          const { error: clrErr } = await admin.from('payment_orders').update({ fail_reason: null })
+            .eq('order_id', orderId).eq('status', 'paid').in('fail_reason', [mark, mark + ':alerted']);
+          if (!clrErr) break;
+          console.warn('[toss-confirm] 처리 중 표시 지우기 실패', orderId, String(clrErr.message || '').slice(0, 120));
+        }
       }
 
       // 🆕 구매 성공 → 슈퍼어드민 푸시.
@@ -629,14 +729,18 @@ async function alertAdmins(
   const rest = String(meta.restaurant_name || '티켓');
   const amt = (String(order?.currency || 'KRW').toUpperCase() === 'KRW' ? '₩' : String(order?.currency) + ' ') + Number(amount || order?.amount || 0).toLocaleString('en-US');
   const why = code === 'seat_lost' ? '좌석 매진' : code === 'deposit_short' ? '예치금 변동' : code === 'order_closed' ? '주문이 닫힘' : '승인 금액 불일치';
-  const title = '⚠ 티켓 카드 결제 자동 취소 실패 — 상점관리자 확인 필요';
-  const body = rest + ' · 주문 ' + String(order?.order_id || '') + ' · ' + amt + ' · ' + why
-    + ' — 카드는 승인됐는데 티켓이 붙지 않았고 자동 취소도 실패했습니다. 토스 상점관리자에서 승인취소해 주세요.';
+  const stale = code === 'processing_stale';   // 🆕 2026-11-16 (RC-S1-01) 잡은 뒤 처리가 3분 넘게 끝나지 않았다(함수가 도중에 멈춤)
+  const title = stale ? '⚠ 티켓 카드 결제 확정 결과 모름 — 확인 필요' : '⚠ 티켓 카드 결제 자동 취소 실패 — 상점관리자 확인 필요';
+  const body = stale
+    ? rest + ' · 주문 ' + String(order?.order_id || '') + ' · ' + amt
+      + ' — 카드는 승인됐는데 예치금 차감·좌석 확정 처리가 중간에 멈췄습니다(3분 넘게 결과 없음). 회원 원장(예치금)과 구매 내역을 확인하고, 티켓이 없으면 토스 상점관리자에서 승인취소해 주세요.'
+    : rest + ' · 주문 ' + String(order?.order_id || '') + ' · ' + amt + ' · ' + why
+      + ' — 카드는 승인됐는데 티켓이 붙지 않았고 자동 취소도 실패했습니다. 토스 상점관리자에서 승인취소해 주세요.';
   try {
     const { data: sups } = await admin.from('profiles').select('id').in('role', ['superadmin', 'super_admin']);
     const rows = (sups || []).map((p: { id: string }) => ({
       user_id: p.id, type: 'seat_hold_convert_failed', title, body, url: '/',
-      payload: { order_id: order?.order_id, actor_id: order?.user_id, via: 'toss-confirm', kind: 'cancel_failed', code },
+      payload: { order_id: order?.order_id, actor_id: order?.user_id, via: 'toss-confirm', kind: stale ? 'processing_stale' : 'cancel_failed', code },
     }));
     if (rows.length) await admin.from('notifications').insert(rows);
   } catch (_e) { /* 벨은 부가 — 푸시는 계속 */ }
@@ -648,7 +752,7 @@ async function alertAdmins(
       await fetch(base + '/functions/v1/send-push', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-        body: JSON.stringify({ to: 'role:' + role, payload: { title, body, url: '/', category: 'seat_hold_convert_failed', tag: 'taam-cfail-' + String(order?.order_id || '') } }),
+        body: JSON.stringify({ to: 'role:' + role, payload: { title, body, url: '/', category: 'seat_hold_convert_failed', tag: (stale ? 'taam-cstale-' : 'taam-cfail-') + String(order?.order_id || '') } }),
       });
     } catch (_e) { /* 다음 */ }
   }

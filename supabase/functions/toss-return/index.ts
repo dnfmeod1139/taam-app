@@ -21,6 +21,9 @@
 //   · 토스에 결제키를 먼저 물어(최선 노력) **다른 주문의 결제키**·**다른 금액**이면 넘기지 않는다 — 남의 진짜 결제키로 주문을 「실패」로 굳히는 길.
 //     조회가 안 되면(승인 전 404 · 네트워크) 그대로 넘긴다 — 확인되지 않은 조회 모양(승인 전 결제가 IN_PROGRESS 로 보이는지)에 결제를 걸지 않는다.
 //   · 응답에는 회원 정보가 없다 — ok · already · 오류 코드 · purpose · refunded · retry 만.
+//   · 🔧 2026-11-16 (재검증 RC-S1-01) paid 인데 처리 중 표시(unknown:*)가 있는 주문은 「완료」라 하지 않고 toss-confirm 에 넘긴다 —
+//     승인한 호출이 아직 예치금·좌석을 처리하는 중(1~3초)이면 기다려 그 결과를, 3분 넘게 결과가 없으면 {error:'processing', stale:true}
+//     (슈퍼어드민에게 한 번 알림 · 화면은 「구매 내역 확인 · 없으면 TAAM 문의」). 미결제가 아니므로 금액 외의 미결제 검사(60분 · 토스 조회)는 건너뛴다.
 //   · 🔧 2026-11-16 (적대 리뷰 S1-RV-01) 엉터리 결제키로 불러도 toss-confirm 은 주문을 건드리지 않는다 — 서버 대리 경로의 거절은
 //     결제키가 정말 이 주문의 결제일 때만 failed 로 적고, 겹친 승인(409)·애매한 응답은 언제나 {retry:true}(주문 그대로).
 //     승인 멱등 키에 결제키가 들어가 엉터리 결제키의 응답이 진짜 승인에 되돌아오지도 않는다.
@@ -29,7 +32,7 @@
 //   toss-confirm 은 verify_jwt = true 그대로 — 이 함수가 보내는 서버 토큰의 서명은 게이트웨이가 본다.
 // 시크릿: SUPABASE_URL · SUPABASE_SERVICE_ROLE_KEY · TOSS_SECRET_KEY(+ _USD/_JPY — 외화 주문의 결제키 조회용 · 없으면 조회 생략)
 // ═════════════════════════════════════════════════
-const VER = 'tret-2026-11-16';
+const VER = 'tret-2026-11-16b';   // b = 처리 중 표시(RC-S1-01)
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') || '';
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
 const TOSS = 'https://api.tosspayments.com';
@@ -51,7 +54,7 @@ const KIND: Record<string, string> = { tkt: 'ticket', pkg: 'package', inv: 'invi
 // toss-confirm 의 오류 코드 중 그대로 돌려줄 것 — 그 밖은 'confirm_failed'
 const PASS_CODES = new Set(['order_not_found', 'order_forbidden', 'order_not_pending', 'amount_mismatch', 'amount_mismatch_toss',
   'confirm_failed', 'deposit_short', 'seat_lost', 'order_update_failed', 'exception', 'order_lookup_failed', 'server_not_configured',
-  'unauthorized', 'missing_params', 'deposit_charge_disabled', 'credit_failed', 'confirm_retry', 'order_closed']);
+  'unauthorized', 'missing_params', 'deposit_charge_disabled', 'credit_failed', 'confirm_retry', 'order_closed', 'processing']);
 // 다시 불러도 되는(멱등) 실패 — 승인이 됐을 수도 있고 안 됐을 수도 있다. 화면이 「다시 확인」을 준다
 //   🔧 2026-11-16 confirm_retry = 토스 승인 응답이 애매했다(겹친 호출 409 · 5xx · 네트워크) — toss-confirm 은 주문을 건드리지 않았다
 const RETRY_CODES = new Set(['order_update_failed', 'exception', 'order_lookup_failed', 'server_not_configured', 'unauthorized', 'confirm_retry']);
@@ -130,6 +133,9 @@ async function handle(req: Request): Promise<Response> {
   if (String(order.purpose || '') !== 'ticket_topup') return json({ ok: false, error: 'use_app', kind: 'other', ver: VER });
 
   const st = String(order.status || '');
+  // 🔧 2026-11-16 (재검증 RC-S1-01) paid 인데 처리 중 표시(unknown:*)가 있다 — 승인한 호출이 아직 예치금·좌석을 처리하는 중이거나(1~3초) 도중에 멈췄다.
+  //   「완료」라 하지 않고 toss-confirm 에 넘긴다 — 그쪽이 티켓을 보고 · 기다리고(약 10초) · 오래됐으면 슈퍼어드민에게 한 번 알린다(processing · stale)
+  let paidMarked = false;
   if (st === 'paid') {
     // 이미 승인됐다(앱이 먼저 했거나 이 화면을 다시 열었다) — 같은 결제키일 때만 「완료」
     const pk0 = String(order.payment_key || '');
@@ -137,30 +143,35 @@ async function handle(req: Request): Promise<Response> {
     // 🔧 2026-11-16 (S1-RV-02) 승인은 됐는데 티켓을 못 붙이고 자동 취소까지 실패한 주문(paid · seat_lost_refund_failed 등)은 「완료」가 아니다
     const cr = closedReport(order);
     if (cr) return json(cr);
-    return json({ ok: true, already: true, purpose: 'ticket_topup', ver: VER });
+    if (!String(order.fail_reason || '').startsWith('unknown:')) return json({ ok: true, already: true, purpose: 'ticket_topup', ver: VER });
+    if (amount !== Number(order.amount)) return json({ ok: false, error: 'amount_mismatch', ver: VER });
+    paidMarked = true;
   }
-  if (st !== 'pending') {
+  if (!paidMarked && st !== 'pending') {
     // 승인 뒤 좌석·예치금 문제로 카드를 취소한 주문을 다시 열었다 — 「결제 실패」가 아니라 그 결과를 말한다(같은 결제키일 때만)
     const pk0 = String(order.payment_key || '');
     const cr = (!pk0 || pk0 === paymentKey) ? closedReport(order) : null;
     if (cr) return json(cr);
     return json({ ok: false, error: 'order_not_pending', status: st === 'canceled' || st === 'failed' ? st : 'closed', ver: VER });
   }
-  if (amount !== Number(order.amount)) return json({ ok: false, error: 'amount_mismatch', ver: VER });   // 주문을 failed 로 굳히지 않는다 — 로그인 없는 호출이 남의 주문을 닫지 못하게
-  const created = Date.parse(String(order.created_at || ''));
-  if (!Number.isFinite(created) || Date.now() - created > MAX_AGE_MIN * 60000) return json({ ok: false, error: 'expired', ver: VER });
+  // 미결제(pending) 주문만 — 처리 중 표시가 있는 paid 주문은 결제키가 주문에 적힌 것과 같다는 것을 위에서 봤다(토스에 다시 묻지 않는다)
+  if (!paidMarked) {
+    if (amount !== Number(order.amount)) return json({ ok: false, error: 'amount_mismatch', ver: VER });   // 주문을 failed 로 굳히지 않는다 — 로그인 없는 호출이 남의 주문을 닫지 못하게
+    const created = Date.parse(String(order.created_at || ''));
+    if (!Number.isFinite(created) || Date.now() - created > MAX_AGE_MIN * 60000) return json({ ok: false, error: 'expired', ver: VER });
 
-  // ── 토스에 결제키를 먼저 물어본다(최선 노력) — 분명히 다른 결제면 넘기지 않는다 ──
-  const cur = String(order.currency || 'KRW').toUpperCase();
-  const secret = cur === 'KRW' ? (Deno.env.get('TOSS_SECRET_KEY') || '') : (Deno.env.get('TOSS_SECRET_KEY_' + cur) || '');
-  const peek = await tossPeek(secret, paymentKey);
-  if (peek && peek.orderId && peek.orderId !== orderId) {
-    console.warn('[toss-return] 결제키가 다른 주문의 것 — 넘기지 않음', orderId);
-    return json({ ok: false, error: 'payment_mismatch', ver: VER });
-  }
-  if (peek && peek.orderId === orderId && Number.isFinite(peek.amount) && peek.amount !== Number(order.amount)) {
-    console.warn('[toss-return] 결제키 금액이 주문과 다름 — 넘기지 않음', orderId);
-    return json({ ok: false, error: 'amount_mismatch', ver: VER });
+    // ── 토스에 결제키를 먼저 물어본다(최선 노력) — 분명히 다른 결제면 넘기지 않는다 ──
+    const cur = String(order.currency || 'KRW').toUpperCase();
+    const secret = cur === 'KRW' ? (Deno.env.get('TOSS_SECRET_KEY') || '') : (Deno.env.get('TOSS_SECRET_KEY_' + cur) || '');
+    const peek = await tossPeek(secret, paymentKey);
+    if (peek && peek.orderId && peek.orderId !== orderId) {
+      console.warn('[toss-return] 결제키가 다른 주문의 것 — 넘기지 않음', orderId);
+      return json({ ok: false, error: 'payment_mismatch', ver: VER });
+    }
+    if (peek && peek.orderId === orderId && Number.isFinite(peek.amount) && peek.amount !== Number(order.amount)) {
+      console.warn('[toss-return] 결제키 금액이 주문과 다름 — 넘기지 않음', orderId);
+      return json({ ok: false, error: 'amount_mismatch', ver: VER });
+    }
   }
 
   // ── toss-confirm 을 서버 토큰으로 — 주문의 주인으로 처리된다(asOwner) ──
@@ -187,7 +198,9 @@ async function handle(req: Request): Promise<Response> {
   const code = PASS_CODES.has(code0) ? code0 : 'confirm_failed';
   const out: Record<string, unknown> = { ok: false, error: code, purpose: 'ticket_topup', ver: VER };
   if (typeof d.refunded === 'boolean') out.refunded = d.refunded;
-  if (RETRY_CODES.has(code) || d.retry === true) out.retry = true;
+  // 🔧 2026-11-16 (RC-S1-01) processing — 카드는 승인됐고 처리 결과를 아직 모른다. stale = 3분 넘게 결과가 없다(슈퍼어드민에게 알렸다 · 다시 확인해도 소용없다)
+  if (code === 'processing') { out.paid = true; if (d.stale === true) out.stale = true; }
+  if (!out.stale && (RETRY_CODES.has(code) || d.retry === true)) out.retry = true;
   console.warn('[toss-return] 승인 실패', orderId, code0);
   return json(out);
 }
