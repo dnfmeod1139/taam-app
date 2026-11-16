@@ -17,7 +17,13 @@
 //     토스에 다시 물어 확정된다. 남의 결제를 만들 수 없다.
 //   · 티켓 부족분 주문(purpose ticket_topup · taamtkt_)만 · pending 만 · 금액이 주문 금액과 같을 때만 · 주문 60분 안만.
 //   · 패키지(taampkg_) · 초대(taaminv_)는 확정 함수가 회원 세션을 요구한다 → {error:'use_app'} (앱에서 마무리).
-//   · 속도 제한(taam_rate_hit) — IP 10분 30번 · 주문 10분 8번. 제한기가 없거나 오류면 통과(다른 함수와 같다).
+//   · 속도 제한(taam_rate_hit) — IP 10분 30번 · 주문+결제키 10분 30번. 제한기가 없거나 오류면 통과(다른 함수와 같다).
+//     🔧 2026-11-16 (적대 리뷰 2차 S1R2-SEC-01) IP 는 게이트웨이가 덮어쓰는 cf-connecting-ip → x-real-ip 로 센다. x-forwarded-for 의 첫 칸은
+//       부르는 쪽이 마음대로 적는다(Cloudflare·게이트웨이는 진짜 주소를 뒤에 덧붙인다) — 첫 칸을 키로 쓰면 IP 제한이 통째로 비켜 갔다.
+//     🔧 2026-11-16 (적대 리뷰 2차 S1R2-SEC-02) 주문 제한은 주문 + 결제키로 센다(30번) — 주문번호만 아는 사람이 엉터리 결제키로 8번을 채워
+//       주인의 진짜 결제를 10분 동안 막을 수 있었고, 토스가 잠깐 애매하게 답하는 동안 회원 자신의 「다시 확인」 몇 번이 그 8번을 다 써
+//       토스가 돌아온 뒤에도 승인 기한(약 10분)을 넘겨 결제가 버려졌다. 진짜 지킴은 결제키(토스가 이 주문·금액으로만 발급)다.
+//       막힐 때는 남은 초(retry_after)를 함께 준다 — 화면이 「n초 뒤 다시 확인」으로 말한다.
 //   · 토스에 결제키를 먼저 물어(최선 노력) **다른 주문의 결제키**·**다른 금액**이면 넘기지 않는다 — 남의 진짜 결제키로 주문을 「실패」로 굳히는 길.
 //     조회가 안 되면(승인 전 404 · 네트워크) 그대로 넘긴다 — 확인되지 않은 조회 모양(승인 전 결제가 IN_PROGRESS 로 보이는지)에 결제를 걸지 않는다.
 //   · 응답에는 회원 정보가 없다 — ok · already · 오류 코드 · purpose · refunded · retry 만.
@@ -32,7 +38,7 @@
 //   toss-confirm 은 verify_jwt = true 그대로 — 이 함수가 보내는 서버 토큰의 서명은 게이트웨이가 본다.
 // 시크릿: SUPABASE_URL · SUPABASE_SERVICE_ROLE_KEY · TOSS_SECRET_KEY(+ _USD/_JPY — 외화 주문의 결제키 조회용 · 없으면 조회 생략)
 // ═════════════════════════════════════════════════
-const VER = 'tret-2026-11-16c';   // b = 처리 중 표시(RC-S1-01) · c = 예치금 환원 결과(card_refunded · deposit_refunded)
+const VER = 'tret-2026-11-16d';   // b = 처리 중 표시(RC-S1-01) · c = 예치금 환원 결과(card_refunded · deposit_refunded) · d = 진짜 IP · 주문+결제키 제한 · retry_after
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') || '';
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
 const TOSS = 'https://api.tosspayments.com';
@@ -67,10 +73,27 @@ function closedReport(o: Record<string, unknown>): Record<string, unknown> | nul
   return { ok: false, error: m[1], refunded: card && dep, card_refunded: card, deposit_refunded: dep, purpose: 'ticket_topup', ver: VER };
 }
 
+// 🔧 2026-11-16 (S1R2-SEC-01) 진짜 주소 — Cloudflare 가 덮어쓰는 cf-connecting-ip → 게이트웨이가 덮어쓰는 x-real-ip → (둘 다 없을 때만) x-forwarded-for 의 **마지막** 칸.
+//   x-forwarded-for 의 첫 칸은 부르는 쪽이 보낸 값이다(게이트웨이는 진짜 주소를 뒤에 덧붙인다) — 키로 쓰면 바꿔 가며 IP 제한을 비켜 간다
 function clientIp(req: Request): string {
-  const xf = (req.headers.get('x-forwarded-for') || '').split(',')[0].trim();
-  const ip = xf || (req.headers.get('cf-connecting-ip') || '').trim() || (req.headers.get('x-real-ip') || '').trim() || 'unknown';
-  return ip.replace(/[^0-9A-Fa-f:.]/g, '').slice(0, 64) || 'unknown';
+  const one = (v: string | null) => (v || '').split(',')[0].trim();
+  let ip = one(req.headers.get('cf-connecting-ip')) || one(req.headers.get('x-real-ip'));
+  if (!ip) {
+    const xf = (req.headers.get('x-forwarded-for') || '').split(',').map((x) => x.trim()).filter(Boolean);
+    ip = xf.length ? xf[xf.length - 1] : '';
+  }
+  return (ip || 'unknown').replace(/[^0-9A-Fa-f:.]/g, '').slice(0, 64) || 'unknown';
+}
+// 🆕 2026-11-16 (S1R2-SEC-02) 막혔을 때 그 키의 창이 끝나기까지 남은 초 — 못 읽으면 0(화면은 「잠시 후」)
+async function rateRetryAfter(key: string, winMs: number): Promise<number> {
+  try {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/taam_rate_limits?key=eq.${encodeURIComponent(key)}&select=window_start`, { headers: SB_H(), signal: AbortSignal.timeout(4000) });
+    if (!r.ok) return 0;
+    const rows = await r.json().catch(() => null);
+    const ws = Date.parse(String((Array.isArray(rows) && rows[0] && rows[0].window_start) || ''));
+    if (!Number.isFinite(ws)) return 0;
+    return Math.max(1, Math.min(Math.ceil(winMs / 1000), Math.ceil((ws + winMs - Date.now()) / 1000)));
+  } catch (_e) { return 0; }
 }
 async function rateOk(key: string, limit: number, win: string): Promise<boolean> {
   try {
@@ -116,10 +139,16 @@ async function handle(req: Request): Promise<Response> {
   const amount = Number(amtRaw);
   if (!(amount > 0)) return json({ ok: false, error: 'bad_params', ver: VER });
 
-  // ── 속도 제한 — IP · 주문 ──
-  const ipOk = await rateOk('toss_return_ip:' + clientIp(req), 30, '10 minutes');
-  const ordOk = ipOk ? await rateOk('toss_return_order:' + orderId, 8, '10 minutes') : true;
-  if (!ipOk || !ordOk) return json({ ok: false, error: 'rate_limited', retry: true, ver: VER }, 429);
+  // ── 속도 제한 — IP · 주문+결제키 ──
+  //   🔧 2026-11-16 (S1R2-SEC-01 · 02) IP 는 진짜 주소로 · 주문 키는 결제키까지(엉터리 결제키가 진짜 결제의 몫을 쓰지 못하게) · 30번
+  const ipKey = 'toss_return_ip:' + clientIp(req);
+  const ordKey = 'toss_return_order:' + orderId + ':' + paymentKey;
+  const ipOk = await rateOk(ipKey, 30, '10 minutes');
+  const ordOk = ipOk ? await rateOk(ordKey, 30, '10 minutes') : true;
+  if (!ipOk || !ordOk) {
+    const ra = await rateRetryAfter(ipOk ? ordKey : ipKey, 10 * 60000);
+    return json({ ok: false, error: 'rate_limited', retry: true, ...(ra > 0 ? { retry_after: ra } : {}), ver: VER }, 429);
+  }
 
   // ── 주문 — 서버가 다시 본다 ──
   let order: Record<string, unknown> | null = null;
