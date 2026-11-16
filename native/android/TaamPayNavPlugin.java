@@ -41,6 +41,13 @@ package com.playtaam.app;
 //   그대로 있고, 그 페이지가 토스 → successUrl(앱 주소)로 이어 간다. 승인은 로그인된
 //   앱 세션에서 index.html 의 _tossHandleReturn 이 한다.
 //
+// ⚠ WebViewListener 는 load() 가 아니라 handleOnStart() 에서 단다 (2026-11-16 적대 리뷰).
+//   load() 는 Bridge 생성자 안(registerAllPlugins → PluginHandle → load)에서 돌고, 바로 뒤
+//   Bridge.Builder.create() 가 bridge.setWebViewListeners(빌더의 빈 목록) 으로 목록을 통째로
+//   갈아 끼운다(8.3.3 · 8.6.2 같음) — load() 에서 단 리스너는 버려져 한 번도 불리지 않았다
+//   (뒤로 버튼이 안 켜지고, 토스로 보낸 표시가 앱 화면으로 돌아와도 안 지워졌다).
+//   Capacitor 의 SystemBars 플러그인도 같은 이유로 handleOnStart 에서 단다.
+//
 // 등록: MainActivity.onCreate 에서 super.onCreate 전에 registerPlugin(TaamPayNavPlugin.class).
 //   android/ 는 빌드마다 cap add 로 새로 생기므로 scripts/android_paynav.py 가 매번
 //   이 파일을 복사하고 MainActivity 를 고친다 (codemagic.yaml).
@@ -116,9 +123,13 @@ public class TaamPayNavPlugin extends Plugin {
 
     private final Set<String> appHosts = new HashSet<String>();
     private OnBackPressedCallback backCallback;
+    // handleOnStart 에서 한 번만 단다 — onStart 는 앱으로 돌아올 때마다 다시 불린다
+    private WebViewListener pageListener;
     // WebView.getUrl() 은 「커밋된」 주소다 — 앱 화면에서 토스로 가는 이동이 리다이렉트만으로 카카오에
-    // 닿으면 그동안 getUrl() 은 여전히 앱 화면이다. 그래서 토스로 보낸 시각을 기억해 둔다
-    // (앱 화면이 다시 커밋되면 지운다 · 30초가 지나도 지운다).
+    // 닿으면 그동안 getUrl() 은 여전히 앱 화면이다. 그래서 토스로 보낸 시각을 기억해 둔다.
+    // 지우는 곳 셋: 앱 화면이 다시 커밋될 때(리스너) · 앱 주소로 가는 이동을 볼 때(successUrl ·
+    // failUrl — 리스너와 무관하게) · 앱을 떠난 지 30초. 결제 페이지 안의 토스 이동(카카오 → 토스)은
+    // 시각을 새로 찍지 않는다 — 찍으면 돌아온 앱 화면에서 30초 동안 외부 링크가 앱 안에 갇혔다.
     private volatile long payStartAt = 0;
 
     @Override
@@ -135,14 +146,17 @@ public class TaamPayNavPlugin extends Plugin {
         // 서드파티 쿠키 — 카드사·간편결제 인증 iframe (토스 웹뷰 가이드)
         try {
             WebView wv = bridge.getWebView();
-            CookieManager cm = CookieManager.getInstance();
-            cm.setAcceptCookie(true);
-            if (wv != null) cm.setAcceptThirdPartyCookies(wv, true);
+            if (wv != null) {
+                CookieManager cm = CookieManager.getInstance();
+                cm.setAcceptCookie(true);
+                cm.setAcceptThirdPartyCookies(wv, true);
+            }
         } catch (Exception e) {
             Logger.warn(TAG, "서드파티 쿠키 설정 실패: " + e.getMessage());
         }
 
-        // 뒤로 버튼 — 결제 페이지에서만 켠다(앱 화면에서는 꺼져 있어 시스템 기본 동작 그대로)
+        // 뒤로 버튼 — 결제 페이지에서만 켠다(앱 화면에서는 꺼져 있어 시스템 기본 동작 그대로).
+        // 켜고 끄는 것은 handleOnStart 에서 다는 WebViewListener 가 한다.
         try {
             backCallback = new OnBackPressedCallback(false) {
                 @Override
@@ -151,8 +165,24 @@ public class TaamPayNavPlugin extends Plugin {
                 }
             };
             getActivity().getOnBackPressedDispatcher().addCallback(getActivity(), backCallback);
-            bridge.addWebViewListener(
-                new WebViewListener() {
+        } catch (Exception e) {
+            backCallback = null;
+            Logger.warn(TAG, "뒤로 버튼 연결 실패: " + e.getMessage());
+        }
+
+        Logger.debug(TAG, "로드됨 — 앱 호스트 " + appHosts);
+    }
+
+    /**
+     * 페이지 이벤트 리스너는 여기서 단다 — load() 에서 달면 Bridge.Builder.create() 가 목록을
+     * 갈아 끼워 버려진다(위 머리말). onStart 는 다른 앱(카카오톡 등)에서 돌아올 때마다 불리므로 한 번만.
+     */
+    @Override
+    protected void handleOnStart() {
+        super.handleOnStart();
+        if (pageListener == null) {
+            try {
+                WebViewListener l = new WebViewListener() {
                     @Override
                     public void onPageStarted(WebView webView) {
                         syncBack(webView);
@@ -169,13 +199,18 @@ public class TaamPayNavPlugin extends Plugin {
                         if (webView != null) clearPayStartIfApp(webView.getUrl());
                         syncBack(webView);
                     }
-                }
-            );
-        } catch (Exception e) {
-            Logger.warn(TAG, "뒤로 버튼 연결 실패: " + e.getMessage());
+                };
+                bridge.addWebViewListener(l);
+                pageListener = l;
+            } catch (Exception e) {
+                Logger.warn(TAG, "페이지 리스너 연결 실패 — 다음 시작 때 다시: " + e.getMessage());
+            }
         }
-
-        Logger.debug(TAG, "로드됨 — 앱 호스트 " + appHosts);
+        try {
+            syncBack(bridge.getWebView()); // 이미 떠 있는 페이지 기준으로 뒤로 버튼을 맞춘다
+        } catch (Exception e) {
+            // 무시 — 다음 페이지 이벤트가 맞춘다
+        }
     }
 
     // ═══ 이동 가로채기 ═══
@@ -184,12 +219,14 @@ public class TaamPayNavPlugin extends Plugin {
     public Boolean shouldOverrideLoad(Uri url) {
         try {
             long started = payStartAt;
-            boolean pending = started > 0 && (SystemClock.uptimeMillis() - started) < PAY_START_WINDOW_MS;
-            int d = decide(url, currentUrl(), appHosts, pending);
+            boolean pending = started > 0 && (now() - started) < PAY_START_WINDOW_MS;
+            String cur = currentUrl();
+            int d = decide(url, cur, appHosts, pending);
+            if (isAppUrl(url, appHosts)) payStartAt = 0; // successUrl · failUrl — 결제 흐름이 앱으로 돌아온다
             switch (d) {
                 case IN_WEBVIEW: {
-                    String h = lower(url.getHost());
-                    if (h != null && hostIn(h, PAY_START_HOSTS)) payStartAt = SystemClock.uptimeMillis();
+                    // 앱 화면(또는 모름)에서 토스로 떠날 때만 시각을 찍는다 — 결제 페이지 안의 이동은 이미 「결제 중」이다
+                    if (marksPayStart(url, cur, appHosts)) payStartAt = now();
                     return Boolean.FALSE;
                 }
                 case LAUNCH_INTENT:
@@ -236,6 +273,24 @@ public class TaamPayNavPlugin extends Plugin {
         if (scheme.equals("intent")) return LAUNCH_INTENT;
         if (inPayment || SCHEME_PACKAGES.containsKey(scheme)) return LAUNCH_SCHEME;
         return DEFAULT; // 앱 화면의 tel: · mailto: 등 — Capacitor 기본(ACTION_VIEW)
+    }
+
+    /** 앱 주소(http(s) · 앱 호스트)로 가는 이동인가 — successUrl · failUrl · 앱 화면 사이 이동. */
+    static boolean isAppUrl(Uri url, Set<String> appHosts) {
+        if (url == null) return false;
+        String s = lower(url.getScheme());
+        if (!"http".equals(s) && !"https".equals(s)) return false;
+        String h = lower(url.getHost());
+        return h != null && appHosts.contains(h);
+    }
+
+    /** 「토스로 보냈다」 시각을 찍을 이동인가 — 토스 호스트로, 지금 화면이 결제 페이지가 아닐 때(앱 화면·모름). */
+    static boolean marksPayStart(Uri url, String currentUrl, Set<String> appHosts) {
+        if (url == null) return false;
+        String s = lower(url.getScheme());
+        if (!"http".equals(s) && !"https".equals(s)) return false;
+        String h = lower(url.getHost());
+        return h != null && hostIn(h, PAY_START_HOSTS) && !isPaymentPage(currentUrl, appHosts);
     }
 
     /** 앱 화면이 다시 커밋됐다 — 결제 흐름이 끝났다(successUrl · failUrl · 뒤로가기). */
@@ -397,6 +452,11 @@ public class TaamPayNavPlugin extends Plugin {
         );
     }
 
+    /** 시계 — 결제 출발 30초 창. 테스트(native/test/LifecycleTest.java)가 바꿔 끼운다. */
+    long now() {
+        return SystemClock.uptimeMillis();
+    }
+
     /** WebView 는 UI 스레드에서만 읽는다 — 다른 스레드면 「모름」(= 결제 중 아님)으로 본다. */
     private String currentUrl() {
         if (Looper.myLooper() != Looper.getMainLooper()) return null;
@@ -422,6 +482,7 @@ public class TaamPayNavPlugin extends Plugin {
             return;
         }
         // 결제 페이지가 아니거나 더 돌아갈 곳이 없다 — 종전 그대로 시스템에 넘긴다
+        if (backCallback == null) return;
         backCallback.setEnabled(false);
         try {
             getActivity().getOnBackPressedDispatcher().onBackPressed();

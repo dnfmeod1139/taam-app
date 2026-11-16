@@ -54,6 +54,18 @@ public class DecideTest {
     eq("사슬 중 successUrl(앱) → 기본(앱 안)", D, TaamPayNavPlugin.decide(Uri.parse("https://taam-app.vercel.app/?toss_pay=success"), APP, app, true));
     eq("사슬 중 play 스토어 → 기본(스토어 앱)", D, TaamPayNavPlugin.decide(Uri.parse("https://play.google.com/store/apps/details?id=x"), APP, app, true));
     eq("토스로 보낸 적 없음 → 앱 화면의 카카오 링크는 종전대로", D, TaamPayNavPlugin.decide(Uri.parse(KAKAO), APP, app, false));
+    // 「토스로 보냄」 시각 — 찍기·지우기 (2026-11-16 적대 리뷰: 결제 페이지 안의 토스 이동이 시각을 늘려 돌아온 앱 화면의 외부 링크가 갇혔다)
+    ok("찍기: 앱 화면→토스", TaamPayNavPlugin.marksPayStart(Uri.parse(TOSS), APP, app));
+    ok("찍기: 현재 모름→토스", TaamPayNavPlugin.marksPayStart(Uri.parse(TOSS), null, app));
+    ok("찍기 안 함: 카카오→토스(이미 결제 중)", !TaamPayNavPlugin.marksPayStart(Uri.parse("https://api.tosspayments.com/cb"), KAKAO, app));
+    ok("찍기 안 함: 토스→토스", !TaamPayNavPlugin.marksPayStart(Uri.parse(TOSS), TOSS, app));
+    ok("찍기 안 함: 앱 화면→카카오(토스 아님)", !TaamPayNavPlugin.marksPayStart(Uri.parse(KAKAO), APP, app));
+    ok("찍기 안 함: 가짜 토스 접미", !TaamPayNavPlugin.marksPayStart(Uri.parse("https://eviltosspayments.com/x"), APP, app));
+    ok("찍기 안 함: intent://", !TaamPayNavPlugin.marksPayStart(Uri.parse("intent://pay.tosspayments.com#Intent;end"), APP, app));
+    ok("지우기: successUrl", TaamPayNavPlugin.isAppUrl(Uri.parse("https://taam-app.vercel.app/?toss_pay=success&orderId=taamtkt_1"), app));
+    ok("지우기: 대문자 앱 호스트 failUrl", TaamPayNavPlugin.isAppUrl(Uri.parse("HTTPS://TAAM-APP.VERCEL.APP/?toss_pay=fail"), app));
+    ok("안 지움: 카카오·토스·앱 스킴·null", !TaamPayNavPlugin.isAppUrl(Uri.parse(KAKAO), app) && !TaamPayNavPlugin.isAppUrl(Uri.parse(TOSS), app)
+        && !TaamPayNavPlugin.isAppUrl(Uri.parse("playtaam://taam-app.vercel.app/x"), app) && !TaamPayNavPlugin.isAppUrl(null, app));
     // 앱 호스트 읽기
     Set<String> h = new HashSet<>(); TaamPayNavPlugin.addHostOf(h, "https://taam-app.vercel.app"); TaamPayNavPlugin.addHostOf(h, null); TaamPayNavPlugin.addHostOf(h, "");
     ok("addHostOf", h.equals(new HashSet<>(Arrays.asList("taam-app.vercel.app"))));

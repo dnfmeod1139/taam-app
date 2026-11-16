@@ -6,6 +6,7 @@ public class Plugin {
   protected Bridge bridge;
   public void setBridge(Bridge b) { bridge = b; }
   public void load() {}
+  protected void handleOnStart() {} //                    Plugin.java:979 — Bridge.onStart 가 부른다
   public android.content.Context getContext() { return bridge.getContext(); }
   public AppCompatActivity getActivity() { return bridge.getActivity(); }
   public Bridge getBridge() { return bridge; }

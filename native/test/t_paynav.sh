@@ -6,10 +6,13 @@
 #      붙이고(두 번 돌려도 같음), 손댄 MainActivity·@capacitor/app 누락은 실패로 끝나는지
 #   ② scripts/ios_paynav.py — 구글 로그인 스킴(CFBundleURLTypes:0)을 지키며 playtaam:// 를
 #      덧붙이는지, packageClassList · LSApplicationQueriesSchemes, AppPlugin 누락 실패
-#   ③ (선택) 안드로이드 컴파일 + 판단 로직 45건 — 실제 안드로이드 프레임워크 클래스가 필요하다:
+#   ③ (선택) 안드로이드 컴파일 + 판단 로직(DecideTest) + 생명주기(LifecycleTest) — 실제 안드로이드
+#      프레임워크 클래스가 필요하다:
 #        ANDROID_ALL_JAR=…/android-all-16-robolectric-13921718-2.jar bash native/test/t_paynav.sh
 #      (Maven Central org.robolectric:android-all — 200MB 라 저장소에 두지 않는다)
 #      Capacitor·androidx 는 native/test/stubs 의 스텁(8.6.2 와 같은 시그니처)으로 컴파일한다.
+#      스텁 Bridge 는 실제 순서를 옮겨 둔다 — 생성자 안 load() → Builder.create() 가 리스너 목록 교체 →
+#      onStart → handleOnStart. load() 에서 단 WebViewListener 가 버려지던 것(2026-11-16 리뷰)을 LifecycleTest 가 잡는다.
 #
 #   Xcode 타깃 등록(ios_paynav_xcodeproj.rb)·Swift 컴파일은 macOS 가 필요하다 —
 #   Codemagic 의 「결제 내비게이션 포함 확인 (IPA)」 스텝이 결과를 본다.
@@ -112,9 +115,10 @@ JAR=${ANDROID_ALL_JAR:-}
 if [ -n "$JAR" ] && [ -f "$JAR" ] && command -v javac >/dev/null; then
   OUT="$TMP/out"; mkdir -p "$OUT"
   if javac -nowarn -encoding UTF-8 -cp "$JAR" -d "$OUT" $(find "$ROOT/native/test/stubs" -name '*.java') \
-       "$A"/android/app/src/main/java/com/playtaam/app/*.java "$ROOT/native/test/DecideTest.java" >"$TMP/javac.log" 2>&1; then
+       "$A"/android/app/src/main/java/com/playtaam/app/*.java "$ROOT/native/test/DecideTest.java" "$ROOT/native/test/LifecycleTest.java" >"$TMP/javac.log" 2>&1; then
     ok "android: MainActivity + TaamPayNavPlugin 컴파일"
-    if java -Dstdout.encoding=UTF-8 -cp "$JAR:$OUT" com.playtaam.app.DecideTest >"$TMP/dt.log" 2>&1; then ok "android: $(tail -1 "$TMP/dt.log")"; else ng "android: 판단 로직"; grep -v '^✅' "$TMP/dt.log"; fi
+    if java -Dstdout.encoding=UTF-8 -cp "$JAR:$OUT" com.playtaam.app.DecideTest >"$TMP/dt.log" 2>&1; then ok "android: 판단 $(tail -1 "$TMP/dt.log")"; else ng "android: 판단 로직"; grep -v '^✅' "$TMP/dt.log"; fi
+    if java -Dstdout.encoding=UTF-8 -cp "$JAR:$OUT" com.playtaam.app.LifecycleTest >"$TMP/lt.log" 2>&1; then ok "android: 생명주기 $(tail -1 "$TMP/lt.log")"; else ng "android: 생명주기(리스너·뒤로·결제 출발 표시)"; grep -v '^✅' "$TMP/lt.log"; fi
   else
     ng "android: 컴파일"; grep -v '^Picked up' "$TMP/javac.log" | head -30
   fi
