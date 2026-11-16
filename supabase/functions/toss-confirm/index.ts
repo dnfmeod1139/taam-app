@@ -15,6 +15,16 @@
 //   · 멱등성         — 이미 paid 인 주문은 다시 적립하지 않는다 (새로고침·뒤로가기 대비)
 //   · 부분 실패 방지 — 승인 성공 후 적립에 실패하면 그 사실을 주문에 남긴다
 //
+// 🆕 2026-11-16 서버 대리 승인 (toss-return)
+//   안드로이드에서 카카오페이 등이 크롬으로 빠지면 결제 완료 화면(successUrl)이 로그인 없는 크롬에서 열린다.
+//   그 화면은 toss-return(로그인 없이 부를 수 있는 함수)을 부르고, toss-return 이 주문을 다시 본 뒤 이 함수를
+//   서버 토큰(service_role)으로 부른다 — body.asOwner === true 일 때만 **주문의 주인으로** 처리한다.
+//   · 서버 토큰 판정: 환경변수 SUPABASE_SERVICE_ROLE_KEY 와 같거나, 토큰의 role 클레임이 service_role.
+//     클레임은 디코드만 한다 — 서명은 게이트웨이(config.toml [functions.toss-confirm] verify_jwt = true)가 이미 봤다.
+//     ⚠ 이 함수의 verify_jwt 를 끄면 {"role":"service_role"} 을 적은 가짜 토큰이 통과한다 — 절대 OFF 금지.
+//   · 대리 승인은 티켓 부족분(ticket_topup) 주문만. 상태·금액·멱등·예치금·좌석 검사는 회원 경로와 똑같이 탄다.
+//   · 회원 JWT 경로는 그대로다 — 회원 토큰은 role 이 authenticated 라 asOwner 를 실어도 서버 경로가 되지 않는다.
+//
 // 필요한 시크릿 (Supabase Dashboard → Edge Functions → Secrets)
 //   TOSS_SECRET_KEY     = live_sk_...   국내 MID(playtauif6)
 //   TOSS_SECRET_KEY_USD = live_sk_...   해외 MID(playtaamusd) — USD 승인 · KRW 정산
@@ -42,6 +52,20 @@ function json(body: unknown, status = 200) {
     status,
     headers: { ...cors, 'Content-Type': 'application/json' },
   });
+}
+
+// 🆕 2026-11-16 서버(service_role) 토큰인가 — 환경변수 키와 같거나 role 클레임이 service_role.
+//   클레임은 디코드만 한다(서명은 게이트웨이 verify_jwt=true 가 본다 — notify-restock · send-push 와 같은 방식)
+function isServiceToken(t: string, svc: string): boolean {
+  const tok = String(t || '').trim();
+  if (!tok) return false;
+  if (svc && tok === svc) return true;
+  try {
+    const seg = tok.split('.')[1] || '';
+    const pad = seg.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - seg.length % 4) % 4);
+    const claims = JSON.parse(atob(pad));
+    return !!claims && claims.role === 'service_role';
+  } catch (_e) { return false; }
 }
 
 async function handle(req: Request): Promise<Response> {
@@ -77,12 +101,21 @@ async function handle(req: Request): Promise<Response> {
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
     );
 
+    // 🆕 2026-11-16 서버 대리 승인(toss-return) — 서버 토큰 + asOwner 일 때만. 주인은 주문을 읽은 뒤 정한다
+    const asServer = body.asOwner === true
+      && isServiceToken(authHeader.replace('Bearer ', ''), Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '');
+    let user: { id: string };
+    if (asServer) {
+      user = { id: '' };
+    } else {
     const { data: userData, error: userErr } = await admin.auth.getUser(
       authHeader.replace('Bearer ', ''),
     );
-    const user = userData?.user;
-    if (userErr || !user) {
+    const member = userData?.user;
+    if (userErr || !member) {
       return json({ ok: false, error: 'unauthorized' }, 401);
+    }
+    user = member;
     }
 
     // ── 주문 조회 ──
@@ -98,6 +131,15 @@ async function handle(req: Request): Promise<Response> {
     }
     if (!order) {
       return json({ ok: false, error: 'order_not_found' });
+    }
+    if (asServer) {
+      // 서버 대리 승인은 티켓 부족분 주문만 — 그 밖의 용도는 회원이 앱에서 승인한다
+      if (order.purpose !== 'ticket_topup' || !order.user_id) {
+        console.warn('[toss-confirm] 서버 대리 승인 거절 — 용도', orderId, order.purpose);
+        return json({ ok: false, error: 'order_forbidden' }, 403);
+      }
+      user = { id: String(order.user_id) };
+      console.log('[toss-confirm] 서버 대리 승인(toss-return) — 주문의 주인으로', orderId);
     }
     if (order.user_id !== user.id) {
       console.warn('[toss-confirm] 주문 소유자 불일치', orderId, order.user_id, user.id);

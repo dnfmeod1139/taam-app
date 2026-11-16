@@ -1,0 +1,191 @@
+// ═════════════════════════════════════════════════
+// toss-return — 앱 밖(크롬)으로 빠진 티켓 카드 결제의 승인 대리 · 2026-11-16
+// ═════════════════════════════════════════════════
+// 무슨 일이 있었나(2026-11-16 · 안드로이드)
+//   예치금이 모자라 부족분을 카드로 내다 결제창에서 카카오페이를 고르면, 카카오페이 페이지(kakao 주소)는 앱의 허용 주소
+//   (capacitor.config.json allowNavigation = tosspayments 뿐)가 아니라 Capacitor 가 **크롬으로 넘긴다.** 카카오톡에서 승인하고
+//   크롬으로 돌아가면 토스가 successUrl(taam-app.vercel.app/?toss_pay=success&paymentKey…)을 **크롬 안에서** 연다 — 크롬은 로그인이
+//   안 돼 있어 toss-confirm(회원 JWT 필수)을 못 부르고 「로그인이 필요합니다」가 반복됐다. 크롬에서 로그인하면 단일 기기 규칙으로 앱이 튕긴다.
+//   승인(confirm)을 안 하면 토스는 약 10분 뒤 그 결제를 버린다(돈은 안 나간다) — 좌석 홀드는 그대로 풀린다.
+//
+// 무엇을 하나
+//   로그인 없는 결제 완료 화면(크롬)이 이 함수를 부르면, 주문을 서버가 다시 보고 toss-confirm 을 **서버 토큰으로** 부른다
+//   (asOwner — toss-confirm 이 주문의 주인으로 처리한다). 금액·멱등·예치금 차감·좌석 전환·카드 자동 취소는 전부 toss-confirm 이 종전대로 한다.
+//
+// 로그인이 없는데 왜 안전한가(kashikiri-confirm 과 같은 틀)
+//   · 승인은 결제를 **인증한 사람이 이미 한 일**의 마무리다 — 토스는 paymentKey 를 그 orderId · 그 금액으로만 발급하고, 승인은 우리 시크릿 키로
+//     토스에 다시 물어 확정된다. 남의 결제를 만들 수 없다.
+//   · 티켓 부족분 주문(purpose ticket_topup · taamtkt_)만 · pending 만 · 금액이 주문 금액과 같을 때만 · 주문 60분 안만.
+//   · 패키지(taampkg_) · 초대(taaminv_)는 확정 함수가 회원 세션을 요구한다 → {error:'use_app'} (앱에서 마무리).
+//   · 속도 제한(taam_rate_hit) — IP 10분 30번 · 주문 10분 8번. 제한기가 없거나 오류면 통과(다른 함수와 같다).
+//   · 토스에 결제키를 먼저 물어(최선 노력) **다른 주문의 결제키**·**다른 금액**이면 넘기지 않는다 — 남의 진짜 결제키로 주문을 「실패」로 굳히는 길.
+//     조회가 안 되면(승인 전 404 · 네트워크) 그대로 넘긴다 — 확인되지 않은 조회 모양(승인 전 결제가 IN_PROGRESS 로 보이는지)에 결제를 걸지 않는다.
+//   · 응답에는 회원 정보가 없다 — ok · already · 오류 코드 · purpose · refunded · retry 만.
+//   ⚠ 남은 것: 주문번호를 아는 사람이 엉터리 결제키로 부르면 toss-confirm 이 그 주문을 failed 로 굳힌다(승인은 안 됐으니 돈은 안 나간다 ·
+//     회원은 다시 결제). 주문번호는 시각(ms)+난수 5자리이고 회원 브라우저 주소에만 있다 — 속도 제한으로 맞히기는 불가능에 가깝다.
+//
+// 배포: config.toml [functions.toss-return] verify_jwt = false (로그인 없는 화면이 부른다 — 앱의 anon 키 sb_publishable_ 는 JWT 가 아니다).
+//   toss-confirm 은 verify_jwt = true 그대로 — 이 함수가 보내는 서버 토큰의 서명은 게이트웨이가 본다.
+// 시크릿: SUPABASE_URL · SUPABASE_SERVICE_ROLE_KEY · TOSS_SECRET_KEY(+ _USD/_JPY — 외화 주문의 결제키 조회용 · 없으면 조회 생략)
+// ═════════════════════════════════════════════════
+const VER = 'tret-2026-11-16';
+const SUPABASE_URL = Deno.env.get('SUPABASE_URL') || '';
+const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+const TOSS = 'https://api.tosspayments.com';
+const MAX_AGE_MIN = 60;
+
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+function json(b: unknown, s = 200) { return new Response(JSON.stringify(b), { status: s, headers: { ...CORS, 'Content-Type': 'application/json' } }); }
+const SB_H = () => ({ apikey: SERVICE_KEY, Authorization: `Bearer ${SERVICE_KEY}`, 'Content-Type': 'application/json' });
+
+// 형식 — 주문번호는 toss-order(taamtkt_<ms>_<난수>) · toss-package-pay(taampkg_) · toss-invite-pay(taaminv_) 가 만든다
+const RE_ORDER = /^taam([a-z]{3})_[0-9]{10,16}_[0-9A-Za-z]{1,12}$/;
+const RE_PKEY = /^[A-Za-z0-9_-]{10,200}$/;
+const KIND: Record<string, string> = { tkt: 'ticket', pkg: 'package', inv: 'invite', dep: 'deposit' };
+
+// toss-confirm 의 오류 코드 중 그대로 돌려줄 것 — 그 밖은 'confirm_failed'
+const PASS_CODES = new Set(['order_not_found', 'order_forbidden', 'order_not_pending', 'amount_mismatch', 'amount_mismatch_toss',
+  'confirm_failed', 'deposit_short', 'seat_lost', 'order_update_failed', 'exception', 'order_lookup_failed', 'server_not_configured',
+  'unauthorized', 'missing_params', 'deposit_charge_disabled', 'credit_failed']);
+// 다시 불러도 되는(멱등) 실패 — 승인이 됐을 수도 있고 안 됐을 수도 있다. 화면이 「다시 확인」을 준다
+const RETRY_CODES = new Set(['order_update_failed', 'exception', 'order_lookup_failed', 'server_not_configured', 'unauthorized']);
+
+function clientIp(req: Request): string {
+  const xf = (req.headers.get('x-forwarded-for') || '').split(',')[0].trim();
+  const ip = xf || (req.headers.get('cf-connecting-ip') || '').trim() || (req.headers.get('x-real-ip') || '').trim() || 'unknown';
+  return ip.replace(/[^0-9A-Fa-f:.]/g, '').slice(0, 64) || 'unknown';
+}
+async function rateOk(key: string, limit: number, win: string): Promise<boolean> {
+  try {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/taam_rate_hit`, {
+      method: 'POST', headers: SB_H(), body: JSON.stringify({ p_key: key, p_limit: limit, p_window: win }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) return true;                    // 제한기 없음·오류 → 통과(다른 함수와 같다)
+    const b = await r.json().catch(() => null);
+    return b !== false;
+  } catch (_e) { return true; }
+}
+// 승인 전 결제가 어떻게 조회되는지 실결제로 확인한 적이 없다 → 「분명히 다른 결제」일 때만 막고, 나머지는 넘긴다
+async function tossPeek(secret: string, paymentKey: string): Promise<{ orderId: string; amount: number } | null> {
+  if (!secret) return null;
+  try {
+    const r = await fetch(`${TOSS}/v1/payments/${encodeURIComponent(paymentKey)}`, {
+      headers: { Authorization: 'Basic ' + btoa(secret + ':') }, signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) return null;
+    const b = await r.json().catch(() => null);
+    if (!b || typeof b !== 'object') return null;
+    return { orderId: String(b.orderId || ''), amount: Number(b.totalAmount ?? NaN) };
+  } catch (_e) { return null; }
+}
+
+async function handle(req: Request): Promise<Response> {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
+  if (req.method !== 'POST') return json({ ok: false, error: 'method_not_allowed' }, 405);
+  if (!SUPABASE_URL || !SERVICE_KEY) return json({ ok: false, error: 'server_not_configured', retry: true, ver: VER });
+
+  const body = await req.json().catch(() => ({})) as Record<string, unknown>;
+  const orderId = String(body.orderId ?? '').trim();
+  const paymentKey = String(body.paymentKey ?? '').trim();
+  const amtRaw = String(body.amount ?? '').trim();
+
+  const m = RE_ORDER.exec(orderId);
+  if (!m) return json({ ok: false, error: 'bad_params', ver: VER });
+  const kind = KIND[m[1]] || 'other';
+  // 패키지·초대는 확정 함수가 회원 세션을 요구한다 — 앱에서 마무리한다
+  if (kind !== 'ticket') return json({ ok: false, error: 'use_app', kind, ver: VER });
+  if (!RE_PKEY.test(paymentKey) || !/^[0-9]{1,12}$/.test(amtRaw)) return json({ ok: false, error: 'bad_params', ver: VER });
+  const amount = Number(amtRaw);
+  if (!(amount > 0)) return json({ ok: false, error: 'bad_params', ver: VER });
+
+  // ── 속도 제한 — IP · 주문 ──
+  const ipOk = await rateOk('toss_return_ip:' + clientIp(req), 30, '10 minutes');
+  const ordOk = ipOk ? await rateOk('toss_return_order:' + orderId, 8, '10 minutes') : true;
+  if (!ipOk || !ordOk) return json({ ok: false, error: 'rate_limited', retry: true, ver: VER }, 429);
+
+  // ── 주문 — 서버가 다시 본다 ──
+  let order: Record<string, unknown> | null = null;
+  try {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/payment_orders?order_id=eq.${encodeURIComponent(orderId)}`
+      + '&select=order_id,user_id,purpose,amount,currency,status,payment_key,created_at', { headers: SB_H(), signal: AbortSignal.timeout(8000) });
+    if (!r.ok) return json({ ok: false, error: 'order_lookup_failed', retry: true, ver: VER });
+    const rows = await r.json().catch(() => null);
+    if (!Array.isArray(rows)) return json({ ok: false, error: 'order_lookup_failed', retry: true, ver: VER });
+    order = rows[0] || null;
+  } catch (_e) { return json({ ok: false, error: 'order_lookup_failed', retry: true, ver: VER }); }
+  if (!order) return json({ ok: false, error: 'order_not_found', ver: VER });
+  if (String(order.purpose || '') !== 'ticket_topup') return json({ ok: false, error: 'use_app', kind: 'other', ver: VER });
+
+  const st = String(order.status || '');
+  if (st === 'paid') {
+    // 이미 승인됐다(앱이 먼저 했거나 이 화면을 다시 열었다) — 같은 결제키일 때만 「완료」
+    const pk0 = String(order.payment_key || '');
+    if (pk0 && pk0 !== paymentKey) return json({ ok: false, error: 'order_not_pending', ver: VER });
+    return json({ ok: true, already: true, purpose: 'ticket_topup', ver: VER });
+  }
+  if (st !== 'pending') return json({ ok: false, error: 'order_not_pending', status: st === 'canceled' || st === 'failed' ? st : 'closed', ver: VER });
+  if (amount !== Number(order.amount)) return json({ ok: false, error: 'amount_mismatch', ver: VER });   // 주문을 failed 로 굳히지 않는다 — 로그인 없는 호출이 남의 주문을 닫지 못하게
+  const created = Date.parse(String(order.created_at || ''));
+  if (!Number.isFinite(created) || Date.now() - created > MAX_AGE_MIN * 60000) return json({ ok: false, error: 'expired', ver: VER });
+
+  // ── 토스에 결제키를 먼저 물어본다(최선 노력) — 분명히 다른 결제면 넘기지 않는다 ──
+  const cur = String(order.currency || 'KRW').toUpperCase();
+  const secret = cur === 'KRW' ? (Deno.env.get('TOSS_SECRET_KEY') || '') : (Deno.env.get('TOSS_SECRET_KEY_' + cur) || '');
+  const peek = await tossPeek(secret, paymentKey);
+  if (peek && peek.orderId && peek.orderId !== orderId) {
+    console.warn('[toss-return] 결제키가 다른 주문의 것 — 넘기지 않음', orderId);
+    return json({ ok: false, error: 'payment_mismatch', ver: VER });
+  }
+  if (peek && peek.orderId === orderId && Number.isFinite(peek.amount) && peek.amount !== Number(order.amount)) {
+    console.warn('[toss-return] 결제키 금액이 주문과 다름 — 넘기지 않음', orderId);
+    return json({ ok: false, error: 'amount_mismatch', ver: VER });
+  }
+
+  // ── toss-confirm 을 서버 토큰으로 — 주문의 주인으로 처리된다(asOwner) ──
+  let d: Record<string, unknown> | null = null;
+  try {
+    const r = await fetch(`${SUPABASE_URL}/functions/v1/toss-confirm`, {
+      method: 'POST',
+      headers: { ...SB_H(), 'x-taam-via': 'toss-return' },
+      body: JSON.stringify({ paymentKey, orderId, amount: Number(order.amount), asOwner: true }),
+      signal: AbortSignal.timeout(40000),
+    });
+    d = await r.json().catch(() => null);
+    if (!d || typeof d !== 'object') {
+      console.warn('[toss-return] toss-confirm 응답 없음', orderId, r.status);
+      return json({ ok: false, error: 'confirm_unreachable', retry: true, ver: VER });
+    }
+  } catch (e) {
+    console.warn('[toss-return] toss-confirm 호출 실패', orderId, String((e as Error)?.message || e).slice(0, 120));
+    return json({ ok: false, error: 'confirm_unreachable', retry: true, ver: VER });
+  }
+
+  if (d.ok === true) return json({ ok: true, already: d.already === true, purpose: 'ticket_topup', ver: VER });
+  const code0 = String(d.error || '');
+  const code = PASS_CODES.has(code0) ? code0 : 'confirm_failed';
+  const out: Record<string, unknown> = { ok: false, error: code, purpose: 'ticket_topup', ver: VER };
+  if (typeof d.refunded === 'boolean') out.refunded = d.refunded;
+  if (RETRY_CODES.has(code)) out.retry = true;
+  console.warn('[toss-return] 승인 실패', orderId, code0);
+  return json(out);
+}
+
+// 우리 오리진만 — 결제 완료 화면은 taam-app.vercel.app(또는 playtaam.com)에서 뜬다
+const TAAM_ORIGINS = ['https://taam-app.vercel.app', 'https://playtaam.com', 'https://www.playtaam.com'];
+function taamOrigin(req: Request): string {
+  const o = req.headers.get('Origin') || '';
+  if (TAAM_ORIGINS.includes(o) || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(o)) return o;
+  return TAAM_ORIGINS[0];
+}
+Deno.serve(async (req: Request) => {
+  let res: Response;
+  try { res = await handle(req); }
+  catch (e) { console.error('[toss-return] 예외', String((e as Error)?.message || e).slice(0, 200)); res = json({ ok: false, error: 'exception', retry: true, ver: VER }); }
+  try { res.headers.set('Access-Control-Allow-Origin', taamOrigin(req)); res.headers.append('Vary', 'Origin'); } catch (_e) { /* 잠긴 응답 */ }
+  return res;
+});

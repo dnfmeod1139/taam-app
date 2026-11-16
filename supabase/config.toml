@@ -65,3 +65,14 @@ verify_jwt = true
 # 2026-11-13 — 초대 결제의 「예치금 + 카드」: 카드 몫 주문·승인·확정. 회원 JWT 로 부르고 함수가 auth/v1/user 로 다시 확인한다.
 #   정리(sweep)는 서버 토큰(role 클레임 service_role)만 — 서명은 게이트웨이가 본다. **절대 OFF 금지** · ON.
 verify_jwt = true
+
+[functions.toss-confirm]
+# 2026-11-16 — 명시적으로 ON. 회원 JWT 경로 + toss-return 의 서버 대리 승인(asOwner)을 받는다 — 서버 토큰은 role 클레임을 디코드만 하므로
+#   서명은 게이트웨이가 봐야 한다. **절대 OFF 금지**(끄면 {"role":"service_role"} 를 적은 가짜 토큰으로 남의 주문을 승인시킬 수 있다).
+verify_jwt = true
+
+[functions.toss-return]
+# 2026-11-16 — 앱 밖(크롬)으로 빠진 티켓 카드 결제의 결제 완료 화면이 **로그인 없이** 부른다(카카오페이 → 크롬 → successUrl).
+#   OFF 로 두고 스스로 지킨다: 티켓 부족분(taamtkt_) pending 주문만 · 금액 대조 · 60분 · taam_rate_hit(IP · 주문) · 결제키 조회 대조.
+#   승인 자체는 toss-confirm(ON)을 서버 토큰으로 부른다.
+verify_jwt = false
