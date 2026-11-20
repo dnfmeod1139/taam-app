@@ -27,7 +27,7 @@ const { chromium } = require('playwright-core');
     r.hasModes  = t.includes('전체 회원') && t.includes('조건으로 고르기');
     r.hasTiers  = t.includes('M') && t.includes('T');
     r.hasVisit  = t.includes('첫 방문') && t.includes('재방문') && t.includes('단골');
-    r.minTierNote = t.includes('둘 다');
+    r.minTierNote = t.includes('잠금');   // 2026-11-20 등급은 숨김이 아니라 🔒 잠금이라고 적는다(종전 「둘 다 만족해야 보입니다」)
     r.onCount   = document.querySelectorAll('#audBody .pk.on').length;   // M + 재방문 = 2
     // 모드를 전체로 바꾸면 조건이 접힌다
     audSetMode('all');
