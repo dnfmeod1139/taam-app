@@ -29769,7 +29769,7 @@ async function _tkHoldKeepEnd(holdId, createdMs){
 }
 window._tkHoldKeepEnd = _tkHoldKeepEnd;
 // 🆕 2026-11-16(적대 리뷰 2차 S1R2-HK-01) 기억한 홀드를 다시 쓰기 전에 — 그 행이 아직 hold 인지 · 서버가 언제까지 지키는지 다시 세어 _tkSeatHoldMeta 를 고친다.
-//   'ok'(1분 넘게 남음) · 'short'(1분 안) · 'gone'(이미 풀렸거나 구매됨) · 'unknown'(못 읽음 — 아무것도 바꾸지 않는다)
+//   'ok'(1분 넘게 남음) · 'short'(1분 안 — 아직 남았다) · 'expired'(서버 규칙으로는 이미 끝 — 정리가 곧 푼다) · 'gone'(이미 풀렸거나 구매됨) · 'unknown'(못 읽음 — 아무것도 바꾸지 않는다)
 async function _tkHoldRefreshKeep(pid){
   try {
     if (!pid || !window.sb) return 'unknown';
@@ -29781,7 +29781,8 @@ async function _tkHoldRefreshKeep(pid){
     var end = await _tkHoldKeepEnd(String(pid), at);
     if (window._tkSeatHoldId !== pid) return 'unknown';
     window._tkSeatHoldMeta = { id: String(pid), at: at, end: end };
-    return (end - Date.now() >= 60000) ? 'ok' : 'short';
+    var _left = end - Date.now();
+    return (_left >= 60000) ? 'ok' : (_left > 0) ? 'short' : 'expired';
   } catch(_e){ return 'unknown'; }
 }
 window._tkHoldRefreshKeep = _tkHoldRefreshKeep;
@@ -30080,14 +30081,16 @@ async function openTdPayPopup() {
   // 🆕 2026-11-16(적대 리뷰 2차 S1R2-HK-01) 이미 잡은 홀드를 다시 쓴다(팝업 재진입 · PC 결제창을 닫고 다시 결제 · 결제 대기에서 다시 결제) —
   //   서버가 그 홀드를 **지금** 언제까지 지키는지 다시 센다. 홀드를 잡을 때 적어 둔 끝(잡은 시각 + 5분)은 그 뒤 카드 주문이 홀드를 묶어
   //   서버가 더 지키게 돼도(주문 12분 · 홀드 20분 상한) 그대로였다 — 그래서 PC 에서 결제창을 닫고 5분 뒤 다시 누르면 카운트다운이 0:00 으로 열려
-  //   서버가 지키는 좌석을 앱이 스스로 반납했다(매진 회차면 전 회원 취소표 푸시). 이미 풀렸으면 새로 잡고, 1분도 안 남았으면 반납하고 새로 잡는다
+  //   서버가 지키는 좌석을 앱이 스스로 반납했다(매진 회차면 전 회원 취소표 푸시). 이미 풀렸으면 새로 잡고, 서버 규칙으로 이미 끝난 홀드(정리가 곧 푼다)는 반납하고 새로 잡는다.
+  //   🔧 2026-11-20(S1R2-HK-01 다듬기) 아직 남은 홀드(1분 안이라도)는 **반납하지 않는다** — 살아 있는 좌석을 풀었다 다시 잡으면 매진 회차에서는 그 순간 전 회원에게
+  //     취소표 푸시가 나가고 그 틈에 남이 살 수 있다. 그대로 쓰고 카운트다운이 실제 남은 시간을 센다(0 이 되면 종전대로 만료 안내 · 반납)
   if (window._tkSeatHoldId) {
     var _rkId = window._tkSeatHoldId;
     var _rk = await _tkHoldRefreshKeep(_rkId);
     if (window._tkSeatHoldId !== _rkId) return;   // 읽는 사이 다른 길이 홀드를 바꿨다 — 다시 누르게 한다
     if (_rk === 'gone') { window._tkSeatHoldId = null; window._tkSeatHoldPax = 0; window._tkSeatHoldMeta = null; console.warn('[seatHold] 기억한 홀드가 이미 풀렸다 — 새로 잡는다:', _rkId); }
-    else if (_rk === 'short') {
-      console.warn('[seatHold] 기억한 홀드가 곧 풀린다 — 반납 후 새로 잡는다:', _rkId);
+    else if (_rk === 'expired') {
+      console.warn('[seatHold] 기억한 홀드가 서버 규칙으로 이미 끝났다 — 반납 후 새로 잡는다:', _rkId);
       if (typeof _tkStopHoldCountdown === 'function') _tkStopHoldCountdown();
       try { await _tkReleaseSeatHold(); } catch(_srk){}
     }
@@ -51540,7 +51543,7 @@ async function riSubmit(){
 //   그런데 지금은 어느 빌드가 떠 있는지 앱 안에서 알 방법이 없어, 매번
 //   시크릿창을 열어보고도 확신하지 못했다. 화면에 한 줄 박아둔다.
 //   ⚠ 웹은 빌드 단계가 없어(정적 배포) 자동 주입이 안 된다 — 바꿀 때 같이 올린다.
-var TAAM_WEB_BUILD = '2026.11.16-i';
+var TAAM_WEB_BUILD = '2026.11.20-a';
 
 async function openSentInvitesScreen(){
   if(_currentRole !== 'superadmin'){

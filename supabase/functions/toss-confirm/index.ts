@@ -67,6 +67,8 @@
 //     쓰기를 보낸 때부터 TX_SETTLE_MS(12초 — 8초 제한 + 여유) 동안 1초마다 다시 읽는다. 그래도 안 보이면 「안 됐다」가 아니라 **모름**:
 //     차감 → _dep_unknown(카드 취소 · 슈퍼어드민 「차감 결과 모름」) · 전환 → convert_unknown(아무것도 되돌리지 않고 알림) ·
 //     환원 → _dep_unknown(「환원 결과 모름 — 원장의 환원 줄을 먼저 확인」 · deposit_refund_unknown).
+//     단 홀드 전환(UPDATE)은 정해질 때까지 안 보이면 **같은 조건부 UPDATE 를 한 번** 다시 보낸다(status = 'hold' 일 때만 바뀌는 문장이라 겹쳐도 한 번만 반영된다) —
+//     실행되지도 않은 문장(502·503) 때문에 카드·예치금만 빠진 주문을 사람이 풀지 않게. 다시 보낸 것도 오류면 그때 convert_unknown. 폴백 INSERT 는 다시 보내지 않는다(겹치면 두 줄).
 //   · S1R2-MONEY-04 잡기(paid) 응답을 잃은 뒤 다시 읽기도 같은 방식(한 번 실패하면 손을 떼 아무도 처리하지 않던 것).
 //   · S1R2-MONEY-05 좌석 상실 · 예치금 부족으로 주문을 닫는 쓰기를 확인하고(.select) 다시 한다. 끝내 못 쓰면 실제 결과(카드 취소 · 예치금 환원)를
 //     담아 슈퍼어드민에게 알린다(close_unrecorded — 「이미 돌려준 것은 다시 돌려주지 마세요」). 나중에 그 주문을 읽은 쪽(paidOrderReply)은
@@ -187,14 +189,21 @@ function markAgeMs(o: Record<string, any>): number {
 //     종전엔 처리 중 표시가 남은 채 취소된 구매를 「처리가 멈췄다」로 읽어 슈퍼어드민에게 「티켓이 없으면 승인취소」 알림을 보냈다(과환불 유도).
 //   order_id 는 홀드 → active 전환(UPDATE) · 폴백 INSERT 가 status 와 함께 한 문장으로 적는다. 회원은 이 칸을 못 쓴다
 //   (결제 사실 칸 가드 — INSERT 때 지움 · UPDATE 때 되돌림) → hold 가 아닌 행이 이 주문번호를 가지면 전환이 커밋된 것이다.
+//   🔧 2026-11-20 (적대 리뷰 2차 S1R2-MONEY-04 와 같은 결) 읽기가 한 번 실패했다고 「모름」으로 끝내지 않는다 — 한 번 더 읽는다(원장 다시 세기 ledgerTakenForOrder 와 같다).
+//     DB 가 분명히 거절한 전환(좌석 매진 등)인데 이 읽기 한 번이 실패하면 자동 환불 대신 「결과 모름」(사람이 풀어야 한다)이 됐다
 async function orderTicketConverted(admin: ReturnType<typeof createClient>, userId: string, orderId: string): Promise<{ found: boolean | null; purchaseId: string }> {
-  try {
-    const { data, error } = await admin.from('tickets').select('purchase_id,status')
-      .eq('user_id', userId).eq('extra_data->>order_id', orderId).limit(5);
-    if (error || !Array.isArray(data)) return { found: null, purchaseId: '' };
-    const row = data.find((t: Record<string, unknown>) => String(t?.status || '').toLowerCase() !== 'hold');
-    return row ? { found: true, purchaseId: String(row.purchase_id || '') } : { found: false, purchaseId: '' };
-  } catch (_e) { return { found: null, purchaseId: '' }; }
+  for (let i = 0; i < 2; i++) {
+    try {
+      const { data, error } = await admin.from('tickets').select('purchase_id,status')
+        .eq('user_id', userId).eq('extra_data->>order_id', orderId).limit(5);
+      if (!error && Array.isArray(data)) {
+        const row = data.find((t: Record<string, unknown>) => String(t?.status || '').toLowerCase() !== 'hold');
+        return row ? { found: true, purchaseId: String(row.purchase_id || '') } : { found: false, purchaseId: '' };
+      }
+    } catch (_e) { /* 아래에서 한 번 더 */ }
+    if (i === 0) await sleepMs(600);
+  }
+  return { found: null, purchaseId: '' };
 }
 // 🆕 2026-11-16 (S1-MONEY-02 · 01) 이 주문으로 실제로 빠진 예치금(주머니별) — 원장이 근거다. null = 못 읽음
 //   차감 줄(ticket_purchase · 음수)에서 이 주문의 환원 줄(ticket_refund · 양수)을 뺀다. 차감·환원 RPC 의 응답을 잃었을 때 다시 센다
@@ -877,7 +886,8 @@ async function convertHoldToActive(
   //   살아 있는 홀드에 DUPLICATE 로 막혀(가드는 그 UPDATE 를 기다리지 않는다) 좌석 상실로 다 돌려준 뒤 티켓이 살았다(공짜 좌석).
   //   DB 가 거절한 오류(SQLSTATE · 롤백)만 「정말 안 됐다」(null — 폴백 INSERT · 좌석 상실로 간다). 코드 없는 실패(5xx · 네트워크)는
   //   정해질 때까지(TX_SETTLE_MS) 다시 보고, 그래도 안 보이면 ambiguous(결과 모름 — 폴백 INSERT 도 · 환불·취소도 하지 않는다)
-  const recheck = async (why: string, err: unknown, sentAt: number): Promise<{ ok: true; purchaseId: string } | { ok: false; reason: string; ambiguous?: boolean } | null> => {
+  //   settledAbsent = 응답을 잃은 쓰기가 정해질 때(TX_SETTLE_MS)까지 기다렸고, 읽기는 됐는데 전환된 행이 없다(그 문장은 롤백됐거나 실행되지 않았다)
+  const recheck = async (why: string, err: unknown, sentAt: number): Promise<{ ok: true; purchaseId: string } | { ok: false; reason: string; ambiguous?: boolean; settledAbsent?: boolean } | null> => {
     if (!oid) return dbRolledBack(err) ? null : { ok: false, reason: why + ' (결과 확인 불가)', ambiguous: true };
     const coded = dbRolledBack(err);
     const cv = coded
@@ -885,7 +895,7 @@ async function convertHoldToActive(
       : await readUntilSettled(sentAt, () => orderTicketConverted(admin, userId, oid), (v) => v.found === true);
     if (cv.found === true) { console.warn('[toss-confirm] 전환 응답은 잃었지만 커밋됐다', oid, why); return { ok: true, purchaseId: cv.purchaseId || holdId }; }
     if (cv.found === null) return { ok: false, reason: why + ' (결과 확인 실패)', ambiguous: true };
-    if (!coded) { console.error('[toss-confirm] 전환 결과 모름(응답을 잃음 · 정해질 때까지 안 보임)', oid, why); return { ok: false, reason: why + ' (응답 잃음 · 결과 모름)', ambiguous: true }; }
+    if (!coded) { console.error('[toss-confirm] 전환 결과 모름(응답을 잃음 · 정해질 때까지 안 보임)', oid, why); return { ok: false, reason: why + ' (응답 잃음 · 결과 모름)', ambiguous: true, settledAbsent: true }; }
     return null;   // 정말 안 됐다(DB 가 거절 — 롤백)
   };
   const orderCur = String(order.currency || 'KRW').toUpperCase();
@@ -901,15 +911,36 @@ async function convertHoldToActive(
 
   if (holdId) {
     const upAt = Date.now();
-    const { data: up, error: upErr } = await admin.from('tickets')
+    const holdToActive = () => admin.from('tickets')
       .update({ status: 'active', price: total, extra_data: extra })
       .eq('purchase_id', holdId).eq('user_id', userId).eq('status', 'hold')
       .select('purchase_id');
+    const { data: up, error: upErr } = await holdToActive();
     if (!upErr && up && up.length) return { ok: true, purchaseId: holdId };
     if (upErr) {
       // 🔧 2026-11-16 (S1-MONEY-03) 응답을 잃었을 수 있다 — 바로 INSERT 하면 방금 active 가 된 내 행에 DUPLICATE_PURCHASE 로 막혀 좌석 상실(공짜 좌석)이 됐다
       const rc = await recheck('hold_update: ' + String(upErr.message || '').slice(0, 120), upErr, upAt);
-      if (rc) return rc;
+      if (rc && !rc.ok && rc.settledAbsent) {
+        // 🔧 2026-11-20 (적대 리뷰 2차 S1R2-MONEY-02 다듬기) 정해질 때까지 기다렸는데도 전환된 행이 없다 — 그 문장은 롤백됐거나 실행되지 않았다(502·503 · 연결 끊김).
+        //   여기서 바로 「결과 모름」으로 끝내면 카드·예치금은 빠졌는데 티켓이 없는 주문을 사람이 손으로 풀어야 한다(2차 수정 전에는 좌석 상실로 자동 환불됐다).
+        //   같은 조건부 UPDATE(status = 'hold' 일 때만)를 **한 번** 다시 보낸다 — 어느 순서로 겹쳐도 안전하다:
+        //     · 앞 문장이 아직 시작 전이면 이 문장이 바꾸고 앞 문장은 0행 · 앞 문장이 도는 중이면 이 문장은 그 행의 잠금을 기다렸다가 0행(앞이 커밋) 또는 1행(앞이 롤백)
+        //   다시 보낸 문장이 오류면(코드가 있든 없든 — 잠금 대기 시간 초과는 앞 문장이 아직 도는 중일 수 있다) 결과 모름. 0행이면 전환된 행을 다시 보고, 없으면 홀드가 풀린 것이다(아래 폴백 INSERT)
+        let up2: unknown = null, up2Err: unknown = null;
+        try { const r2 = await holdToActive(); up2 = r2.data; up2Err = r2.error; } catch (e) { up2Err = e; }
+        if (!up2Err && Array.isArray(up2) && up2.length) {
+          console.warn('[toss-confirm] 홀드 전환을 다시 보내 확정했다(앞 문장은 반영되지 않았다)', oid);
+          return { ok: true, purchaseId: holdId };
+        }
+        if (up2Err) {
+          console.error('[toss-confirm] 홀드 전환 재시도도 실패 — 결과 모름', oid, String((up2Err as Error)?.message || up2Err).slice(0, 120));
+          return { ok: false, reason: 'hold_update(retry): ' + String((up2Err as Error)?.message || up2Err).slice(0, 120), ambiguous: true };
+        }
+        const cv2 = await orderTicketConverted(admin, userId, oid);
+        if (cv2.found === true) { console.warn('[toss-confirm] 재시도는 0행 — 앞 문장이 커밋돼 있었다', oid); return { ok: true, purchaseId: cv2.purchaseId || holdId }; }
+        if (cv2.found === null) return { ok: false, reason: 'hold_update(retry): 결과 확인 실패', ambiguous: true };
+        // 홀드가 더는 hold 가 아니고 이 주문의 티켓도 없다 = 그 사이 홀드가 풀렸다 → 아래에서 새로 INSERT 시도
+      } else if (rc) return rc;
     }
     // 홀드가 이미 만료/취소됨 → 아래에서 새로 INSERT 시도
   }
