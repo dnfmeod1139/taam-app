@@ -26,6 +26,7 @@ revoke execute on function public.taam_is_banned(uuid), public.taam_can_manage_t
                            public.taam_repurchase_release_targets(text) from public, anon;
 revoke execute on function public.taam_rest_admin_ok_for(uuid, text) from public, anon, authenticated;
 revoke execute on function public.taam_guard_ticket_hidden_round(), public.taam_guard_ticket_rest_pin() from public, anon, authenticated;
+revoke execute on function public._taam_seat_visited_return(jsonb, text, text) from public, anon, authenticated;   -- 라이브 ACL: postgres · service_role 만
 
 -- 라이브 tickets 트리거 중 이 과제가 기대는 것 — 이름(= 실행 순서) 그대로
 create trigger trg_taam_guard_ticket_hidden_round before insert or update of status, ticket_product_id on public.tickets

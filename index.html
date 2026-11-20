@@ -43671,11 +43671,11 @@ function _audLabel(t){
     return mt ? (mt + ' 등급 이상' ) : '전체 회원';
   }
   var bits = [];
-  var tiers = (a.tiers || []).filter(Boolean);
+  var tiers = (Array.isArray(a.tiers) ? a.tiers : []).filter(Boolean);   // 🔧 2026-11-20 배열이 아닌 값(손으로 넣은 자료)에도 예외 없이 — 서버 규칙도 그렇게 읽는다
   if(tiers.length) bits.push(tiers.join('·') + ' 등급');
   else if(mt) bits.push(mt + ' 등급 이상');
   var VZ = { first:'첫 방문', repeat:'재방문', regular:'단골' };
-  var vs = (a.visit || []).filter(Boolean).map(function(v){ return VZ[v] || v; });
+  var vs = (Array.isArray(a.visit) ? a.visit : []).filter(Boolean).map(function(v){ return VZ[v] || v; });
   if(vs.length) bits.push(vs.join('·'));
   return bits.length ? bits.join(' · ') : '전체 회원';
 }
@@ -43774,7 +43774,8 @@ function _audRender(){
       +  '<div style="font-size:11px;color:#a69f94;margin-top:6px;line-height:1.7;">'
       +    '기준은 회원 탭 → 접근 제어에서 매장마다 정합니다.</div>'
       // 🆕 2026-11-20 조건이 실제로 동작한다(숨김 + 구매 차단) — 방문 이력 조건은 기록이 적어 대부분을 숨길 수 있다
-      +  (d.visit.length ? '<div class="th-warn">방문 이력은 <b>\'방문 완료\'로 기록된 회원 예약만</b> 셉니다 — 기록이 거의 없어 재방문·단골만 고르면 '
+      //   셈(서버 _taam_visit_count_raw): 방문 완료(취소 아님) + 슈퍼어드민의 「방문 후 반환」(조기 반환 · 좌석 열기 · 방문 전 반환은 안 셈) — 2026-11-20 운영 결정
+      +  (d.visit.length ? '<div class="th-warn">방문 이력은 <b>\'방문 완료\'로 기록된 회원 예약과 \'방문 후 반환\' 처리된 예약만</b> 셉니다(조기 반환·좌석 열기는 안 셈) — 기록이 거의 없어 재방문·단골만 고르면 '
                          + '<b>대부분의 회원에게 숨겨지고 구매도 막힙니다.</b> 저장한 뒤 아래 「N명에게 보임」을 확인하세요.</div>' : '')
       +  '<div style="font-size:11px;font-weight:800;letter-spacing:.16em;color:#a69f94;margin-top:16px;">제외</div>'
       +  '<div class="pks"><span class="pk lock">이용 제한 · 항상</span></div>'

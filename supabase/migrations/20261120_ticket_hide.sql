@@ -19,6 +19,13 @@
 --      · 라이브 본문에서 고친 것 셋: (a) 프로필 없는 uid·null uid 가 공개 대상 등급 조건을 통과하던 것(NULL 논리) → 통과 못 함
 --        (b) 공개 대상 등급을 원래 등급으로 보던 것 → 실효 등급(taam_user_tier · 만료된 M = T)
 --        (c) 방문 조건이 taam_visit_count 의 호출자 검사 때문에 「남의 uid 로」 물으면 예외를 내던 것 → 호출자 검사 없는 안쪽 식(_taam_visit_tier_raw).
+--        (d) 🆕 운영 결정(2026-11-20): 슈퍼어드민이 「방문 후 반환」 처리한 예약도 방문 1회로 센다 — 종전엔 visit_status='attended' 이고
+--            취소되지 않은 행만 셌는데, 방문 후 반환은 티켓을 cancelled 로 쓰므로 다녀온 손님이 「첫 방문」으로 남았다.
+--            판정은 회원이 못 쓰는 보호 칸으로만: extra_data.deposit_return.type='returned' · 조기 반환(early) 아님 ·
+--            _taam_seat_visited_return(라이브 · 2026-11-04 · 다녀온 기록 먼저 · 좌석 열기(seatOpened) = 아님 · 처리일(KST) ≥ 방문일) 이 참.
+--            방문 전 반환 · 좌석 열기 · 조기 반환 = 0회. 초대 좌석(INV-)도 그 회원 소유 행이면 같다.
+--            셈은 _taam_visit_count_raw 한 곳 — 공개 대상 조건(_taam_visit_tier_raw)과 라이브 taam_visit_count(→ taam_visit_tier)가 같은 셈을 쓴다
+--            (taam_visit_count 는 아는 판 md5 9536e965… 일 때만 교체 · 호출자 검사는 그대로 · 함수로 부르는 곳은 taam_visit_tier 뿐 — 라이브 확인).
 --      · 연계(패키지): 살아 있는 패키지의 한 회차가 숨겨진 회원에게는 그 패키지의 다른 회차도 숨긴다(_taam_ticket_hide_why 'package') —
 --        패키지는 통째로만 살 수 있고, 남은 회차를 보여 주면 패키지 카드에 숨긴 회차가 적힌다.
 --   E. 구매 가드 trg_taam_guard_ticket_seeable (tickets BEFORE INSERT) — 새 회원 구매 행(purchase_id 가 PAY 로 시작: 회원 세션의 PAYH- 홀드 ·
@@ -37,8 +44,9 @@
 -- 지키는 것
 --   · 아무 제한도 없는 회원이 보는 것·사는 것은 하나도 안 바뀐다(가드는 까닭이 없으면 규칙 함수를 부르지도 않는다).
 --   · 이미 가진 좌석(확정·취소·환불·출석)은 그대로 — UPDATE 는 보지 않는다. 제한 전에 잡은 홀드는 그 5분 안에 확정된다.
---   · taam_visit_count · taam_visit_tier · taam_is_banned · taam_can_manage_ticket_as · can_manage_ticket_access ·
+--   · taam_visit_tier · taam_is_banned · taam_can_manage_ticket_as · can_manage_ticket_access ·
 --     taam_ticket_audience_count · user_can_see_ticket · ticket_ids_with_allowlist 본문은 건드리지 않는다. Edge 변경 없음.
+--     taam_visit_count 는 셈(방문 후 반환 포함)만 _taam_visit_count_raw 로 옮긴다(호출자 검사 그대로 · 아는 판일 때만).
 --   · 배포 순서: 이 SQL → 앱. 옛 앱 + 이 SQL: 숨긴 회차가 옛 화면에 보여도 홀드 INSERT 가 결제 전에 거절된다(돈이 안 움직인다) ·
 --     옛 슈퍼어드민 화면의 직접 쓰기(이용 제한 prompt · 숨겨진 명단 모달)는 permission denied 로 드러나게 실패한다.
 --
@@ -46,7 +54,7 @@
 --   구매 가드만 끄기:   drop trigger if exists trg_taam_guard_ticket_seeable on public.tickets;
 --   옛 정책으로:        sql/ticket_access_lists.sql 의 "tal select/insert/delete" · sql/ticket_audience.sql 의 mb_read/mb_write 를 다시 만들고
 --                       grant all on public.ticket_access_lists, public.member_bans to authenticated;
---   옛 규칙 본문으로:   sql/_test/fx_ticket_hide_live_2026-11-20/taam_ticket_visible.sql · taam_repurchase_release_targets.sql (라이브 원문)
+--   옛 규칙 본문으로:   sql/_test/fx_ticket_hide_live_2026-11-20/taam_ticket_visible.sql · taam_repurchase_release_targets.sql · taam_visit_count.sql (라이브 원문)
 -- ============================================================================
 
 -- ── 0. 잠금 — 구매 트랜잭션과 같은 순서(tickets → ticket_products)로 먼저 잡는다 ──────────────────
@@ -66,7 +74,8 @@ declare v_miss text[] := '{}'; r text; c record;
 begin
   foreach r in array array[
       'auth.uid()', 'public._taam_fee_caller_ok()', 'public._taam_uid_is_super()', 'public.taam_user_tier(uuid)',
-      'public.taam_is_banned(uuid)', 'public.taam_can_manage_ticket_as(text,uuid)', 'public.taam_rest_admin_ok_for(uuid,text)'] loop
+      'public.taam_is_banned(uuid)', 'public.taam_can_manage_ticket_as(text,uuid)', 'public.taam_rest_admin_ok_for(uuid,text)',
+      'public._taam_seat_visited_return(jsonb,text,text)'] loop
     if to_regprocedure(r) is null then v_miss := v_miss || ('함수 ' || r); end if;
   end loop;
   foreach r in array array[
@@ -82,6 +91,7 @@ begin
       ('ticket_products','audience'), ('ticket_products','min_tier'), ('ticket_products','rest_id'), ('ticket_products','uploader_rest_id'),
       ('ticket_products','rest_name'), ('ticket_products','date'), ('ticket_products','time'), ('ticket_products','status'), ('ticket_products','updated_at'),
       ('tickets','purchase_id'), ('tickets','ticket_product_id'), ('tickets','visit_status'), ('tickets','restaurant_id'),
+      ('tickets','extra_data'), ('tickets','reservation_date'),
       ('member_bans','until'), ('member_bans','banned_by'), ('ticket_access_lists','added_by'), ('ticket_access_lists','added_at'),
       ('ticket_packages','status'), ('ticket_package_rounds','package_id'), ('admin_grants','status'),
       ('reservation_requests','venue_id'), ('reservation_requests','visit_status')) as x(t, c)
@@ -132,25 +142,44 @@ create index if not exists idx_tp_audience_conditions on public.ticket_products 
 
 -- ── C. 규칙 ───────────────────────────────────────────────────────────────────
 
--- 방문 등급(first · repeat · regular) — taam_visit_count 의 두 셈(같은 where) + taam_visit_tier 의 문턱, **호출자 검사 없이**.
---   그 둘은 다른 곳(정산 가져오기 · 방문 기록 트리거)도 쓰는 라이브 함수라 건드리지 않는다. 원본이 바뀌면 확인 표 ⑨ 가 ⚠ 로 알린다.
-create or replace function public._taam_visit_tier_raw(p_user uuid, p_restaurant text)
-returns text language plpgsql stable security definer set search_path = public as $$
-declare v_n int; v_rep int; v_reg int;
+-- 방문 횟수 — 셈 한 곳(호출자 검사 없음 · 정의자 함수 안에서만). 2026-11-20 운영 결정으로 「방문 후 반환」도 1회.
+--   ① 방문 완료(visit_status='attended')이고 취소되지 않은 티켓   — 종전 taam_visit_count 와 같은 식
+--   ② 방문 후 반환된 티켓 — deposit_return.type='returned' · 조기 반환(early) 아님 · _taam_seat_visited_return 참
+--      (그 함수: 다녀온 기록이 먼저 · 좌석 열기 = 아님 · 처리일(KST) ≥ 방문일 · 방문일을 모르면 참) — 판매 현황·초대장 동기화와 같은 기준
+--      방문 후 반환은 티켓을 cancelled 로 쓰므로 ① 에 안 걸린다 · 한 행은 한 번만 센다(①·② 를 OR 로)
+--   ③ 예약 요청(reservation_requests)의 방문 완료 — 종전 그대로
+--   보는 칸은 전부 회원이 못 쓰는 칸이다(visit_status · deposit_return · super_admin_processed_at · reservation_date — 가드가 지킨다).
+create or replace function public._taam_visit_count_raw(p_user uuid, p_restaurant text)
+returns int language plpgsql stable security definer set search_path = public as $$
+declare v_n int;
 begin
+  if p_user is null or p_restaurant is null then return 0; end if;
   select
     (select count(*) from public.tickets t
       where t.user_id = p_user
         and t.restaurant_id = p_restaurant
-        and t.visit_status = 'attended'
-        and coalesce(t.status, '') not in ('cancelled', 'canceled'))
+        and (   (t.visit_status = 'attended' and coalesce(t.status, '') not in ('cancelled', 'canceled'))
+             or (jsonb_typeof(t.extra_data) = 'object'
+                 and jsonb_typeof(t.extra_data -> 'deposit_return') = 'object'
+                 and coalesce(t.extra_data -> 'deposit_return' ->> 'type', '') = 'returned'
+                 and coalesce(t.extra_data -> 'deposit_return' ->> 'early', '') <> 'true'
+                 and coalesce(public._taam_seat_visited_return(t.extra_data, t.reservation_date, t.visit_status), false))))
   + (select count(*) from public.reservation_requests r
       where r.user_id = p_user
         and r.venue_id = p_restaurant
         and r.visit_status = 'attended'
         and coalesce(r.status, '') not in ('cancelled', 'canceled'))
   into v_n;
-  v_n := coalesce(v_n, 0);
+  return coalesce(v_n, 0);
+end $$;
+
+-- 방문 등급(first · repeat · regular) — 셈(_taam_visit_count_raw) + taam_visit_tier 의 문턱, **호출자 검사 없이**.
+--   taam_visit_tier 본문은 건드리지 않는다(셈은 taam_visit_count → _taam_visit_count_raw 로 같다). 원본이 바뀌면 확인 표 ⑨ 가 ⚠ 로 알린다.
+create or replace function public._taam_visit_tier_raw(p_user uuid, p_restaurant text)
+returns text language plpgsql stable security definer set search_path = public as $$
+declare v_n int; v_rep int; v_reg int;
+begin
+  v_n := coalesce(public._taam_visit_count_raw(p_user, p_restaurant), 0);
 
   select repeat_min, regular_min into v_rep, v_reg
     from public.visit_tier_rules where restaurant_id = p_restaurant;
@@ -289,6 +318,45 @@ $w$;
 $fn$;
   raise notice '[ticket_hide] taam_ticket_visible — 포장으로 교체';
 end $vis$;
+
+-- ── D-2. taam_visit_count = 셈 한 곳(_taam_visit_count_raw)을 부른다 — 아는 판(md5 9536e965…)일 때만 ──────────
+--   2026-11-20 운영 결정(방문 후 반환 = 방문)을 라이브 방문 횟수에도 똑같이. 호출자 검사는 라이브 그대로 둔다.
+--   함수로 부르는 곳은 taam_visit_tier 하나뿐(라이브 확인 · taam_kashikiri_import_teams · trg_reservation_visit_status 는
+--   profiles.taam_visit_count **칸** 이름이 같을 뿐 이 함수를 부르지 않는다). 권한(proacl)은 create or replace 가 그대로 둔다.
+do $vc$
+declare v_oid oid := to_regprocedure('public.taam_visit_count(uuid,text)'); v_src text;
+begin
+  if v_oid is null then
+    raise warning '[ticket_hide] taam_visit_count(uuid,text) 가 없습니다 — 건너뜀';
+    return;
+  end if;
+  select p.prosrc into v_src from pg_proc p where p.oid = v_oid;
+  if v_src like '%_taam_visit_count_raw(%' then
+    raise notice '[ticket_hide] taam_visit_count — 이미 방문 후 반환 포함 판(그대로)';
+    return;
+  end if;
+  if md5(v_src) <> '9536e9658140a918ee5d19e519718537' then
+    raise warning '[ticket_hide] taam_visit_count 본문이 아는 판이 아닙니다(md5 %) — 건드리지 않음(공개 대상 조건은 방문 후 반환을 센다)', md5(v_src);
+    return;
+  end if;
+  execute $fn$
+create or replace function public.taam_visit_count(p_user uuid, p_restaurant text)
+returns integer language plpgsql stable security definer set search_path = public as $w$
+begin
+  -- 남의 방문 횟수를 아무나 못 본다(라이브 그대로).
+  if not (
+       p_user = auth.uid()
+    or public.taam_can_mark_visit(p_restaurant)
+  ) then
+    raise exception '조회 권한이 없습니다' using errcode = '42501';
+  end if;
+  -- TICKET_HIDE_20261120: 셈은 한 곳 — 방문 완료(취소 아님) + 방문 후 반환 + 예약 요청 방문 완료
+  return public._taam_visit_count_raw(p_user, p_restaurant);
+end;
+$w$;
+$fn$;
+  raise notice '[ticket_hide] taam_visit_count — 방문 후 반환 포함 판으로 교체';
+end $vc$;
 
 -- ── E. 구매 가드 ────────────────────────────────────────────────────────────────
 create or replace function public.taam_guard_ticket_seeable()
@@ -927,6 +995,7 @@ revoke all on sequence public.ticket_hide_log_id_seq from public, anon, authenti
 -- 함수 권한 — Supabase 는 새 함수에 anon·authenticated 실행 권한을 기본으로 준다. 전부 명시해서 거둔다.
 -- (1) 규칙·도우미·트리거 함수: 어느 로그인 세션도 직접 못 부른다(남의 uid 로 묻는 길). 정의자 함수 안에서만 돈다.
 revoke all on function
+  public._taam_visit_count_raw(uuid, text),
   public._taam_visit_tier_raw(uuid, text),
   public._taam_ticket_rule_why(text, uuid, boolean),
   public._taam_ticket_rule(text, uuid, boolean),
@@ -941,6 +1010,7 @@ revoke all on function
   public.taam_can_manage_ticket_as(text, uuid)
 from public, anon, authenticated;
 grant execute on function
+  public._taam_visit_count_raw(uuid, text),
   public._taam_visit_tier_raw(uuid, text),
   public._taam_ticket_rule_why(text, uuid, boolean),
   public._taam_ticket_rule(text, uuid, boolean),
@@ -994,9 +1064,11 @@ end $acl$;
 
 -- ── J. 확인 (한 표) — ❌ 가 한 줄도 없어야 정상 · ⚠ 는 알림(설치는 된 것) · 건수만(이름·번호 없음) ──────────
 with fn_rule(sig) as (values
+    ('public._taam_visit_count_raw(uuid,text)'),
     ('public._taam_visit_tier_raw(uuid,text)'), ('public._taam_ticket_rule_why(text,uuid,boolean)'), ('public._taam_ticket_rule(text,uuid,boolean)'),
     ('public._taam_ticket_hide_why(text,uuid)'), ('public._taam_ticket_hidden_for(text,uuid)')),
 fn_closed(sig) as (values
+    ('public._taam_visit_count_raw(uuid,text)'),
     ('public._taam_visit_tier_raw(uuid,text)'), ('public._taam_ticket_rule_why(text,uuid,boolean)'), ('public._taam_ticket_rule(text,uuid,boolean)'),
     ('public._taam_ticket_hide_why(text,uuid)'), ('public._taam_ticket_hidden_for(text,uuid)'),
     ('public._taam_th_member_json(uuid)'), ('public._taam_th_nudge(text)'),
@@ -1030,7 +1102,7 @@ trg as (
   select t.tgname::text as n, t.tgenabled::text as en, t.tgtype
     from pg_trigger t where not t.tgisinternal and t.tgname in
       ('trg_taam_guard_ticket_seeable', 'trg_taam_member_bans_log', 'trg_taam_tal_log', 'trg_taam_tp_audience_log'))
-select '① 규칙 함수 5개(보안 정의자 · search_path=public)' as what,
+select '① 규칙 함수 6개(보안 정의자 · search_path=public)' as what,
        case when (select v from bad_rule) is null then '✅' else '❌ ' || (select v from bad_rule) end as result
 union all
 select '② taam_ticket_visible = 규칙의 포장(등급 단계 포함)',
@@ -1109,10 +1181,13 @@ select '⑧ 재구매 해제 알림 대상에서 숨긴 회원 제외(taam_repur
             else '⚠ 모르는 판이라 손대지 않음(md5 ' || (select md5(prosrc) from pg_proc where oid = to_regprocedure('public.taam_repurchase_release_targets(text)'))
                  || ') — 재구매 해제 알림은 숨긴 회원에게도 갈 수 있다' end
 union all
-select '⑨ 방문 판정 원본(taam_visit_count · taam_visit_tier) = _taam_visit_tier_raw 를 옮겨 온 판',
-       case when (select md5(prosrc) from pg_proc where oid = to_regprocedure('public.taam_visit_count(uuid,text)')) = '9536e9658140a918ee5d19e519718537'
+select '⑨ 방문 판정 — taam_visit_count 가 셈 한 곳(_taam_visit_count_raw · 방문 후 반환 포함)을 부르고 taam_visit_tier 문턱은 _taam_visit_tier_raw 를 옮겨 온 판',
+       case when coalesce((select prosrc from pg_proc where oid = to_regprocedure('public.taam_visit_count(uuid,text)')), '') like '%_taam_visit_count_raw(%'
              and (select md5(prosrc) from pg_proc where oid = to_regprocedure('public.taam_visit_tier(uuid,text)')) = 'e0fc20e39dbf392b2fc5c91301435beb'
-            then '✅' else '⚠ 방문 판정 원본이 바뀌었다 — _taam_visit_tier_raw 를 맞출 것' end
+            then '✅'
+            when coalesce((select prosrc from pg_proc where oid = to_regprocedure('public.taam_visit_count(uuid,text)')), '') not like '%_taam_visit_count_raw(%'
+            then '⚠ taam_visit_count 가 모르는 판이라 손대지 않음 — 공개 대상 조건만 방문 후 반환을 센다(라이브 방문 횟수와 다를 수 있다)'
+            else '⚠ 방문 등급 문턱 원본(taam_visit_tier)이 바뀌었다 — _taam_visit_tier_raw 를 맞출 것' end
 union all
 select '⑩ 자체 점검 — 이 세션(서버)의 taam_my_hidden_tickets() 는 「없음」',
        case when public.taam_my_hidden_tickets() = jsonb_build_object('v', 1, 'all', false, 'ids', '[]'::jsonb) then '✅' else '❌' end
