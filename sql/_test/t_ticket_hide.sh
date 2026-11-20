@@ -1,0 +1,530 @@
+#!/bin/bash
+# 특정 회원에게 티켓 숨기기 회귀 — 2026-11-20 (supabase/migrations/20261120_ticket_hide.sql)
+#   먼저: 로컬 pg(/tmp 소켓). 실행: bash sql/_test/t_ticket_hide.sh   (DB 이름: TH_DB=… 로 바꿀 수 있다 · 기본 t_ticket_hide · _unk · _brk 도 만든다)
+#   픽스처: fx_ticket_hide_schema.sql(라이브 모양 표 · Supabase 기본 권한) → fx_ticket_hide_live_2026-11-20/*.sql(라이브 pg_get_functiondef 원문 35개 · 2026-11-20 읽기 전용으로 받음)
+#           → fx_ticket_hide_wiring.sql(라이브 정책·함수 권한·tickets 트리거). 함수 원문이 라이브 md5 와 같은지부터 본다.
+#   세션: 서버 = psql -U postgres(SQL Editor·마이그레이션) · 앱 = psql -U taam_t_authn 뒤 set role(PostgREST 처럼 session_user 가 postgres 가 아니다).
+cd "$(dirname "$0")/../.."
+FX=sql/_test/fx_ticket_hide_live_2026-11-20; MIG=${TH_MIG:-supabase/migrations/20261120_ticket_hide.sql}
+DB=${TH_DB:-t_ticket_hide}; DBU=${DB}_unk; DBB=${DB}_brk
+H="-h /tmp -X -q"
+FAIL=0; N=0
+ok(){ N=$((N+1)); if [ "$2" = "$3" ]; then echo "✅ $1"; else echo "❌ $1  (기대 [$2] · 실제 [$3])"; FAIL=$((FAIL+1)); fi; }
+
+SU=a0000000-0000-4000-8000-0000000000ff; M=a0000000-0000-4000-8000-000000000001; MX=a0000000-0000-4000-8000-000000000002
+T=a0000000-0000-4000-8000-000000000003;  A=a0000000-0000-4000-8000-000000000004;  N_=a0000000-0000-4000-8000-000000000005
+PT=a0000000-0000-4000-8000-000000000007; BAN=a0000000-0000-4000-8000-000000000008; BEX=a0000000-0000-4000-8000-000000000009
+REG=a0000000-0000-4000-8000-00000000000a; PB=a0000000-0000-4000-8000-00000000000b; BT=a0000000-0000-4000-8000-00000000000c
+PP=a0000000-0000-4000-8000-00000000000d; PS=a0000000-0000-4000-8000-00000000000e; REP=a0000000-0000-4000-8000-00000000000f
+DEL=a0000000-0000-4000-8000-000000000010; TST=a0000000-0000-4000-8000-000000000011; NP=a0000000-0000-4000-8000-000000000012
+GH=a0000000-0000-4000-8000-000000000013
+G1=a0000000-0000-4000-8000-000000000021; G2=a0000000-0000-4000-8000-000000000022; G3=a0000000-0000-4000-8000-000000000023; GX=a0000000-0000-4000-8000-000000000024
+RA=b0000000-0000-4000-8000-00000000000a; RB=b0000000-0000-4000-8000-00000000000b; RC=b0000000-0000-4000-8000-00000000000c
+ALLU="$SU $M $MX $T $A $N_ $PT $BAN $BEX $REG $PB $BT $PP $PS $REP $DEL $TST"
+
+build(){ # build <db> — 표 → 라이브 함수 원문 → 정책·권한·트리거 → 씨앗
+  local d=$1 P
+  psql $H -U postgres -d postgres -c "drop database if exists $d" >/dev/null 2>&1
+  psql $H -U postgres -d postgres -c "create database $d" >/dev/null || { echo "DB 생성 실패 $d"; exit 1; }
+  P="psql $H -U postgres -d $d -At -v ON_ERROR_STOP=1"
+  $P -f sql/_test/fx_ticket_hide_schema.sql >/dev/null 2>&1 || { echo "FIXTURE(schema) FAIL"; exit 1; }
+  for f in $FX/*.sql; do
+    { echo "set check_function_bodies = off;"; cat "$f"; } | $P >/dev/null || { echo "LOAD FAIL $f"; exit 1; }
+  done
+  $P -f sql/_test/fx_ticket_hide_wiring.sql >/dev/null || { echo "FIXTURE(wiring) FAIL"; exit 1; }
+  $P >/dev/null <<SQL || { echo "SEED FAIL"; exit 1; }
+insert into auth.users select unnest(array['$SU','$M','$MX','$T','$A','$N_','$PT','$BAN','$BEX','$REG','$PB','$BT','$PP','$PS','$REP','$DEL','$TST','$NP','$G1','$G2','$G3','$GX']::uuid[]);
+insert into public.profiles(id, display_name, phone, email, role, membership_tier, membership_expires_at, deleted_at, is_test) values
+ ('$SU', '이름-SU',  '010-9000-00ff', 'su@th.example',  'super_admin', 'M', now() + interval '300 days', null, false),
+ ('$M',  '이름-M',   '010-9000-0001', 'm@th.example',   'member', 'M', now() + interval '300 days', null, false),
+ ('$MX', '이름-MX',  '010-9000-0002', 'mx@th.example',  'member', 'M', now() - interval '3 days',   null, false),
+ ('$T',  '이름-T',   '010-9000-0003', 't@th.example',   'member', 'T', null, null, false),
+ ('$A',  '이름-A',   '010-9000-0004', 'a@th.example',   'member', 'A', null, null, false),
+ ('$N_', '이름-N',   '010-9000-0005', 'n@th.example',   'member', null, null, null, false),
+ ('$PT', '이름-PT',  '010-9000-0007', 'pt@th.example',  'member', 'T', null, null, false),
+ ('$BAN','이름-BAN', '010-9000-0008', 'ban@th.example', 'member', 'T', null, null, false),
+ ('$BEX','이름-BEX', '010-9000-0009', 'bex@th.example', 'member', 'T', null, null, false),
+ ('$REG','이름-REG', '010-9000-000a', 'reg@th.example', 'member', 'T', null, null, false),
+ ('$PB', '이름-PB',  '010-9000-000b', 'pb@th.example',  'member', 'T', null, null, false),
+ ('$BT', '이름-BT',  '010-9000-000c', 'bt@th.example',  'member', 'T', null, null, false),
+ ('$PP', '이름-PP',  '010-9000-000d', 'pp@th.example',  'member', 'T', null, null, false),
+ ('$PS', '이름-PS',  '010-9000-000e', 'ps@th.example',  'member', 'T', null, null, false),
+ ('$REP','이름-REP', '010-9000-000f', 'rep@th.example', 'member', 'M', now() + interval '300 days', null, false),
+ ('$DEL','이름-DEL', '010-9000-0010', 'del@th.example', 'member', 'T', null, now(), false),
+ ('$TST','이름-TST', '010-9000-0011', 'tst@th.example', 'member', 'T', null, null, true),
+ ('$G1', '이름-G1',  '010-9000-0021', 'g1@th.example',  'member', 'T', null, null, false),
+ ('$G2', '이름-G2',  '010-9000-0022', 'g2@th.example',  'member', 'T', null, null, false),
+ ('$G3', '이름-G3',  '010-9000-0023', 'g3@th.example',  'member', 'T', null, null, false),
+ ('$GX', '이름-GX',  '010-9000-0024', 'gx@th.example',  'member', 'T', null, null, false);
+insert into public.restaurants(id, name, guest_seat_allowed, repurchase_day) values ('$RA','A', true, 90), ('$RB','B', false, 0), ('$RC','C', false, 0);
+insert into public.visit_tier_rules(restaurant_id, repeat_min, regular_min) values ('*', 1, 3), ('$RC', 2, 5);
+insert into public.admin_grants(user_id, rest_id, status) values ('$PT','$RA','approved'), ('$PB','$RA','approved'), ('$PP','$RB','pending'), ('$PS','$RB','suspended');
+insert into public.ticket_products(id, rest_id, uploader_rest_id, rest_name, status, date, time, min_tier, audience, guest_open, guest_open_reason, guest_price, guest_seat_qty) values
+ ('R_all',    '$RA', null, 'A', 'active', '2027.03.01', '18:00', null, null, false, null, null, 0),
+ ('R_T',      '$RA', null, 'A', 'active', '2027.03.03', '18:00', 'T',  null, false, null, null, 0),
+ ('R_M',      '$RA', null, 'A', 'active', '2027.03.04', '18:00', 'M',  null, false, null, null, 0),
+ ('R_Tg',     '$RA', null, 'A', 'active', '2027.03.05', '18:00', 'T',  null, true, '게스트석 안내', 500000, 2),
+ ('R_cM',     '$RA', null, 'A', 'active', '2027.03.06', '18:00', null, '{"mode":"conditions","tiers":["M"],"visit":[]}', false, null, null, 0),
+ ('R_cT',     '$RA', null, 'A', 'active', '2027.03.07', '18:00', null, '{"mode":"conditions","tiers":["T"]}', false, null, null, 0),
+ ('R_cV',     '$RA', null, 'A', 'active', '2027.03.08', '18:00', null, '{"mode":"conditions","tiers":[],"visit":["repeat","regular"]}', false, null, null, 0),
+ ('R_cF',     '$RA', null, 'A', 'active', '2027.03.09', '18:00', null, '{"mode":"conditions","visit":["first"]}', false, null, null, 0),
+ ('R_cMV',    '$RA', null, 'A', 'active', '2027.03.10', '18:00', null, '{"mode":"conditions","tiers":["M"],"visit":["first"]}', false, null, null, 0),
+ ('R_allow',  '$RA', null, 'A', 'active', '2027.03.11', '18:00', null, null, false, null, null, 0),
+ ('R_block',  '$RA', null, 'A', 'active', '2027.03.12', '18:00', null, null, false, null, null, 0),
+ ('R_both',   '$RA', null, 'A', 'active', '2027.03.13', '18:00', null, null, false, null, null, 0),
+ ('R_B',      '$RB', null, 'B', 'active', '2027.03.14', '18:00', null, null, false, null, null, 0),
+ ('R_Cv',     '$RC', null, 'C', 'active', '2027.03.15', '18:00', null, '{"mode":"conditions","visit":["repeat"]}', false, null, null, 0),
+ ('R_past',   '$RA', null, 'A', 'soldout','2026.01.05', '18:00', null, null, false, null, null, 0),
+ ('R_norest', null,  null, 'X', 'active', '2027.03.16', '18:00', null, '{"mode":"conditions","visit":["first"]}', false, null, null, 0),
+ ('R_upl',    null, '$RA', 'A', 'active', '2027.03.17', '18:00', null, '{"mode":"conditions","visit":["regular"]}', false, null, null, 0),
+ ('R_bad_str','$RA', null, 'A', 'active', '2027.03.18', '18:00', null, '"abc"', false, null, null, 0),
+ ('R_bad_arr','$RA', null, 'A', 'active', '2027.03.19', '18:00', null, '[]', false, null, null, 0),
+ ('R_bad_tiers','$RA', null, 'A', 'active', '2027.03.20', '18:00', null, '{"mode":"conditions","tiers":"M"}', false, null, null, 0),
+ ('R_bad_mix','$RA', null, 'A', 'active', '2027.03.21', '18:00', null, '{"mode":"conditions","tiers":[1,null],"visit":{"a":1}}', false, null, null, 0),
+ ('R_bad_mode','$RA', null, 'A', 'active', '2027.03.22', '18:00', null, '{"mode":5}', false, null, null, 0),
+ ('R_bad_null','$RA', null, 'A', 'active', '2027.03.23', '18:00', null, 'null', false, null, null, 0),
+ ('R_pend',   '$RA', null, 'A', 'pending','2027.03.24', '18:00', null, null, false, null, null, 0),
+ ('P1a',      '$RA', null, 'A', 'active', '2027.04.01', '18:00', null, null, false, null, null, 0),
+ ('P1b',      '$RA', null, 'A', 'active', '2027.04.02', '18:00', null, null, false, null, null, 0),
+ ('P2a',      '$RA', null, 'A', 'active', '2027.04.03', '18:00', null, null, false, null, null, 0),
+ ('P2b',      '$RA', null, 'A', 'active', '2027.04.04', '18:00', null, null, false, null, null, 0),
+ ('P3a',      '$RA', null, 'A', 'active', '2027.04.05', '18:00', null, null, false, null, null, 0),
+ ('P3b',      '$RB', null, 'B', 'active', '2027.04.06', '18:00', null, null, false, null, null, 0),
+ ('G_r1',     '$RB', null, 'B', 'active', '2027.05.01', '18:00', null, null, false, null, null, 0),
+ ('G_r2',     '$RB', null, 'B', 'active', '2027.05.02', '18:00', null, null, false, null, null, 0),
+ ('G_pk',     '$RB', null, 'B', 'active', '2027.05.03', '18:00', null, null, false, null, null, 0),
+ ('G_pk2',    '$RB', null, 'B', 'active', '2027.05.04', '18:00', null, null, false, null, null, 0),
+ ('H_rep',    '$RA', null, 'A', 'active', '2027.02.20', '18:00', null, null, false, null, null, 0);
+insert into public.ticket_packages(id, title, status, rounds) values ('PK1','패키지1','active','{P1a,P1b}'), ('PK2','패키지2','unlinked','{P2a,P2b}'),
+ ('PK3','패키지3','active','{P3a,P3b}'), ('PKG','패키지G','active','{G_pk,G_pk2}');
+insert into public.ticket_package_rounds(ticket_product_id, package_id, sort) values ('P1a','PK1',0), ('P1b','PK1',1), ('P2a','PK2',0), ('P2b','PK2',1),
+ ('P3a','PK3',0), ('P3b','PK3',1), ('G_pk','PKG',0), ('G_pk2','PKG',1);
+insert into public.ticket_access_lists(ticket_id, user_id, access_type) values
+ ('R_allow','$T','allow'), ('R_both','$T','allow'), ('R_both','$M','allow'),
+ ('R_block','$T','block'), ('R_both','$T','block'), ('R_past','$T','block'), ('R_all','$PT','block'),
+ ('R_B','$PT','block'), ('R_B','$PP','block'), ('R_B','$PS','block'), ('P1b','$T','block'), ('P2b','$T','block');
+insert into public.member_bans(user_id, reason, until) values
+ ('$BAN','사유-비밀-BAN', null), ('$PB','사유-비밀-PB', null),
+ ('$BEX','사유-비밀-BEX', (now() at time zone 'Asia/Seoul')::date - 1),
+ ('$BT', '사유-비밀-BT',  (now() at time zone 'Asia/Seoul')::date);
+-- 방문 기록(회차 연결 없는 옛 행 모양 — 가드가 보지 않는다): REG 는 A 매장 3회(+취소 1 = 안 셈) · C 매장 2회 / REP 는 A 매장 1회(예약 요청 쪽) · C 매장 1회 / M 은 취소된 1회뿐
+insert into public.tickets(user_id, restaurant_id, status, purchase_id, visit_status) values
+ ('$REG','$RA','active','OLD-reg-1','attended'), ('$REG','$RA','active','OLD-reg-2','attended'), ('$REG','$RA','active','OLD-reg-3','attended'),
+ ('$REG','$RA','cancelled','OLD-reg-4','attended'), ('$REG','$RC','active','OLD-reg-5','attended'), ('$REG','$RC','active','OLD-reg-6','attended'),
+ ('$REP','$RC','active','OLD-rep-1','attended'), ('$M','$RA','cancelled','OLD-m-1','attended');
+insert into public.reservation_requests(user_id, status, venue_id, visit_status) values ('$REP','confirmed','$RA','attended'), ('$T','cancelled','$RA','attended');
+-- 대조용: 라이브 taam_ticket_visible 원문을 다른 이름으로 한 벌 더 · 마이그레이션 전의 답(전 회차 × 전 회원 · 서버로 물음)
+create schema th_ref;
+create table th_ref.names(uid uuid primary key, label text);
+insert into th_ref.names values ('$SU','SU'),('$M','M'),('$MX','MX'),('$T','T'),('$A','A'),('$N_','N'),('$PT','PT'),('$BAN','BAN'),('$BEX','BEX'),('$REG','REG'),
+ ('$PB','PB'),('$BT','BT'),('$PP','PP'),('$PS','PS'),('$REP','REP'),('$DEL','DEL'),('$TST','TST'),('$NP','NP'),('$GH','GH'),('$G1','G1'),('$G2','G2'),('$G3','G3'),('$GX','GX');
+SQL
+  sed 's/public\.taam_ticket_visible(/th_ref.live_visible(/' $FX/taam_ticket_visible.sql | { echo "set check_function_bodies = off;"; cat; } | $P >/dev/null || { echo "REF FN FAIL"; exit 1; }
+  $P -c "create table th_ref.before as select tp.id as tid, n.uid, public.taam_ticket_visible(tp.id, n.uid) as v from public.ticket_products tp cross join th_ref.names n" >/dev/null || { echo "REF FAIL"; exit 1; }
+}
+
+build $DB
+PG="psql $H -U postgres -d $DB -At"
+AP="psql $H -U taam_t_authn -d $DB -At -v VERBOSITY=verbose"
+q(){ $PG -c "$1" 2>&1 | tail -1; }
+ses(){ # ses <anon|service|svcnoclaim|uid> <commit|rollback> "<sql>" — 앱 세션(트랜잭션 하나)
+  local pre
+  case "$1" in
+    anon)       pre="set local role anon;";;
+    service)    pre="set local role service_role; set local request.jwt.claims = '{\"role\":\"service_role\"}';";;
+    svcnoclaim) pre="set local role service_role;";;
+    *)          pre="set local role authenticated; set local taam.uid = '$1';";;
+  esac
+  $AP -c "begin; $pre $3; $2;" 2>&1
+}
+st(){   if echo "$1" | grep -q 'ERROR:'; then echo "$1" | grep -m1 'ERROR:' | sed -E 's/^.*ERROR: +([0-9A-Z]{5}): .*$/\1/'; else echo OK; fi; }
+msg(){  echo "$1" | grep -m1 'ERROR:' | sed -E 's/^.*ERROR: +[0-9A-Z]{5}: +//'; }
+code(){ # 오류면 'SQLSTATE:코드낱말' (메시지 맨 앞의 대문자 낱말 · 없으면 SQLSTATE: 뿐) · 아니면 OK
+  if echo "$1" | grep -q 'ERROR:'; then echo "$(st "$1"):$(msg "$1" | sed -E 's/^([A-Z_]*).*$/\1/')"; else echo OK; fi; }
+val(){  if echo "$1" | grep -q 'ERROR:'; then code "$1"; else echo "$1" | tail -1; fi; }
+rpc(){  # rpc <who> <commit|rollback> "<함수 호출>" "<r 로 쓴 식>" → 값 또는 오류 코드
+  val "$(ses "$1" "$2" "select $4 from (select $3 as r) s")"; }
+why(){  q "select coalesce(public._taam_ticket_rule_why($1, $2, $3), 'ok')"; }          # why "'R'" "'uid'" false
+hwhy(){ q "select coalesce(public._taam_ticket_hide_why('$1', '$2'), 'ok')"; }
+hold(){ # hold <세션 uid> <회차> [주인=세션] [매장=RA] [구매 id] — 회원 앱과 같은 문장(PAYH- 홀드)
+  val "$(ses "$1" rollback "insert into public.tickets(user_id, restaurant_id, ticket_product_id, reservation_date, status, purchase_id, price) values ('${3:-$1}','${4:-$RA}','$2','2027.03.01','hold','${5:-PAYH-$2-x}', 0) returning status")"; }
+srv(){  # srv <주인> <회차> <구매 id> [상태=active] — Edge(service_role) 의 INSERT(카드 확정 폴백·운영 행)
+  val "$(ses service rollback "insert into public.tickets(user_id, restaurant_id, ticket_product_id, reservation_date, status, purchase_id, price) values ('$1','$RA','$2', null,'${4:-active}','$3', 1000) returning status")"; }
+mine(){ val "$(ses "$1" rollback "select public.taam_my_hidden_tickets()::text")"; }
+mig(){  psql -h /tmp -X -U postgres -d "${2:-$DB}" -v ON_ERROR_STOP=1 --single-transaction -f $MIG > "$1" 2>&1; echo $?; }
+OUT=$(mktemp -d)
+
+echo "── 0. 픽스처 = 라이브 원문"
+BAD=""; CNT=0
+while IFS=$'\t' read -r name want; do
+  CNT=$((CNT+1)); got=$(q "select md5(prosrc) from pg_proc where pronamespace='public'::regnamespace and proname='$name'")
+  [ "$got" = "$want" ] || BAD="$BAD $name"
+done < $FX/_md5_live.tsv
+ok "라이브 함수 원문 ${CNT}개 — 올린 본문의 md5 가 라이브 값과 같다" "" "$BAD"
+ok "tickets BEFORE INSERT 트리거(라이브 이름 순)" "trg_taam_guard_ticket_hidden_round,trg_taam_guard_ticket_insert,trg_taam_guard_ticket_rest_pin,trg_taam_guard_ticket_round_open,trg_taam_guard_ticket_tier" \
+  "$(q "select string_agg(tgname, ',' order by tgname collate \"C\") from pg_trigger where tgrelid='public.tickets'::regclass and not tgisinternal and (tgtype & 2) <> 0 and (tgtype & 4) <> 0")"
+
+echo "── 0-1. [이전] 마이그레이션 전 — 지금 라이브의 모양(이 검사들이 뒤에서 뒤집힌다)"
+ok "[이전] 이용 제한된 회원도 홀드를 잡는다(서버가 안 막는다)" hold "$(hold $BAN R_all)"
+ok "[이전] 차단 명단의 회원도 홀드를 잡는다" hold "$(hold $T R_block)"
+ok "[이전] 회원이 자기 제한 줄(사유)을 읽는다" "사유-비밀-BAN" "$(val "$(ses $BAN rollback "select reason from public.member_bans")")"
+ok "[이전] 회원이 자기 차단 줄을 읽는다" "5" "$(val "$(ses $T rollback "select count(*) from public.ticket_access_lists where access_type = 'block'")")"
+ok "[이전] 승인 파트너가 자기 매장 회차 명단에 줄을 넣는다(added_by 는 보낸 값 그대로)" "$SU" "$(val "$(ses $PT rollback "insert into public.ticket_access_lists(ticket_id, user_id, access_type, added_by) values ('R_all','$M','block','$SU') returning added_by")")"
+ok "[이전] 비로그인이 남의 uid 로 규칙을 묻는다(taam_ticket_visible)" "f" "$(val "$(ses anon rollback "select public.taam_ticket_visible('R_all', '$BAN')")")"
+ok "[이전] 비로그인이 전용 명단이 걸린 회차 id 를 받는다" "2" "$(val "$(ses anon rollback "select count(*) from public.ticket_ids_with_allowlist()")")"
+
+echo "── A. 설치 · 교체 가드"
+ok "첫 실행 — psql --single-transaction 성공" 0 "$(mig $OUT/run1.txt)"
+ok "첫 실행 — ❌ 0 · ⚠ 0" "0/0" "$(grep -c '❌' $OUT/run1.txt)/$(grep -c '⚠' $OUT/run1.txt)"
+ok "첫 실행 — 포장으로 교체 · 재구매 대상 덧댐(알림 줄)" "1/1" "$(grep -c 'taam_ticket_visible — 포장으로 교체' $OUT/run1.txt)/$(grep -c 'taam_repurchase_release_targets — 덧댐' $OUT/run1.txt)"
+ok "taam_ticket_visible 이 포장(sql · 정의자 · stable)" "sql/t/s/t" "$(q "select l.lanname::text || '/' || p.prosecdef::text::char(1) || '/' || p.provolatile::text || '/' || (p.prosrc like '%_taam_ticket_rule(p_ticket_id, p_user, true)%')::text::char(1) from pg_proc p join pg_language l on l.oid = p.prolang where p.oid = 'public.taam_ticket_visible(text,uuid)'::regprocedure")"
+ok "재구매 대상 함수에 숨김 줄이 정확히 한 번 · 나머지 본문은 라이브 그대로" "1/t" "$(q "select (length(prosrc) - length(replace(prosrc, '_taam_ticket_hidden_for(tk.tid, k.user_id)', ''))) / length('_taam_ticket_hidden_for(tk.tid, k.user_id)') || '/' || (md5(regexp_replace(prosrc, E'      and not public\\\\._taam_ticket_hidden_for[^\\n]*\\n', '')) = '7bdbb0c17399441d7c6e1af121e400f5')::text::char(1) from pg_proc where proname = 'taam_repurchase_release_targets'")"
+ok "건드리지 않은 라이브 함수 8개 — md5 그대로" "" "$(BAD=""; for n in taam_visit_count taam_visit_tier taam_is_banned taam_can_manage_ticket_as can_manage_ticket_access taam_ticket_audience_count user_can_see_ticket ticket_ids_with_allowlist; do w=$(grep -P "^$n\t" $FX/_md5_live.tsv | cut -f2); g=$(q "select md5(prosrc) from pg_proc where pronamespace='public'::regnamespace and proname='$n'"); [ "$g" = "$w" ] || BAD="$BAD $n"; done; echo "$BAD")"
+SNAP1=$(q "select md5(string_agg(p.proname || md5(p.prosrc) || coalesce(p.proacl::text, ''), ',' order by p.proname, p.oid)) from pg_proc p where p.pronamespace='public'::regnamespace")
+ok "두 번째 실행 — 성공 · ❌ 0 · ⚠ 0" "0/0/0" "$(mig $OUT/run2.txt)/$(grep -c '❌' $OUT/run2.txt)/$(grep -c '⚠' $OUT/run2.txt)"
+ok "두 번째 실행 — 「이미」로 지나간다(포장 · 덧댐)" "1/1" "$(grep -c 'taam_ticket_visible — 이미 포장' $OUT/run2.txt)/$(grep -c 'taam_repurchase_release_targets — 이미 덧댐' $OUT/run2.txt)"
+ok "두 번째 실행 뒤 — 함수 본문·권한이 한 글자도 안 바뀜" "$SNAP1" "$(q "select md5(string_agg(p.proname || md5(p.prosrc) || coalesce(p.proacl::text, ''), ',' order by p.proname, p.oid)) from pg_proc p where p.pronamespace='public'::regnamespace")"
+ok "두 번째 실행 뒤 — 정책·트리거가 겹쳐 생기지 않음" "1/1/1/1" "$(q "select (select count(*) from pg_policy where polrelid='public.ticket_access_lists'::regclass) || '/' || (select count(*) from pg_policy where polrelid='public.member_bans'::regclass) || '/' || (select count(*) from pg_trigger where tgname='trg_taam_guard_ticket_seeable') || '/' || (select count(*) from pg_trigger where tgname='trg_taam_tal_log')")"
+# 모르는 판 — 다른 DB 에서: 두 함수 본문을 한 글자씩 바꿔 두고 돌린다
+build $DBU
+PU="psql $H -U postgres -d $DBU -At"
+$PU -c "do \$\$ declare d text; begin
+  d := pg_get_functiondef('public.taam_ticket_visible(text,uuid)'::regprocedure); execute replace(d, 'return false; end if;' || E'\n\n  -- ', 'return false; end if;' || E'\n  -- 손본 판\n  -- ');
+  d := pg_get_functiondef('public.taam_repurchase_release_targets(text)'::regprocedure); execute replace(d, 'return query', '-- 손본 판' || E'\n  return query');
+end \$\$" >/dev/null 2>&1
+UV=$($PU -c "select md5(prosrc) from pg_proc where proname='taam_ticket_visible'"); UR=$($PU -c "select md5(prosrc) from pg_proc where proname='taam_repurchase_release_targets'")
+ok "(모르는 판) 준비 — 두 본문의 md5 가 라이브 값이 아니다" "t/t" "$([ "$UV" != 6988cb6bb0223851c3be75378812fdd2 ] && echo t)/$([ "$UR" != 7bdbb0c17399441d7c6e1af121e400f5 ] && echo t)"
+ok "(모르는 판) 설치는 성공한다" 0 "$(mig $OUT/unk.txt $DBU)"
+ok "(모르는 판) 두 함수 본문은 그대로" "$UV/$UR" "$($PU -c "select md5(prosrc) from pg_proc where proname='taam_ticket_visible'")/$($PU -c "select md5(prosrc) from pg_proc where proname='taam_repurchase_release_targets'")"
+ok "(모르는 판) 확인 표 — ❌ 0 · ②·⑧ 이 ⚠" "0/1/1" "$(grep -c '❌' $OUT/unk.txt)/$(grep '② ' $OUT/unk.txt | grep -c '⚠ 모르는 판')/$(grep '⑧ ' $OUT/unk.txt | grep -c '⚠ 모르는 판')"
+ok "(모르는 판) 그래도 숨김·구매 가드는 새 규칙으로 돈다 — 제한 회원 홀드 거절" "P0001:TICKET_NOT_AVAILABLE" "$(val "$(psql $H -U taam_t_authn -d $DBU -At -v VERBOSITY=verbose -c "begin; set local role authenticated; set local taam.uid = '$BAN'; insert into public.tickets(user_id, restaurant_id, ticket_product_id, status, purchase_id, price) values ('$BAN','$RA','R_all','hold','PAYH-u', 0); rollback;" 2>&1)")"
+ok "(모르는 판) 그 함수들도 로그인 세션에서 직접 못 부른다(권한은 거둔다)" "42501" "$(st "$(psql $H -U taam_t_authn -d $DBU -At -v VERBOSITY=verbose -c "begin; set local role authenticated; set local taam.uid = '$T'; select public.taam_ticket_visible('R_all', '$BAN'); rollback;" 2>&1)")"
+# 의존 객체가 없으면 아무것도 안 바꾼다
+build $DBB
+PB_="psql $H -U postgres -d $DBB -At"
+$PB_ -c "drop table public.ticket_package_rounds" >/dev/null 2>&1
+SNAPB=$($PB_ -c "select md5(string_agg(p.proname || md5(p.prosrc), ',' order by p.proname, p.oid)) || (select count(*) from pg_policy) || (select count(*) from pg_trigger where not tgisinternal) from pg_proc p where p.pronamespace='public'::regnamespace")
+ok "(의존 없음) 표 하나가 없으면 실패한다(0 아님) · 이유를 말한다" "3/1" "$(mig $OUT/brk.txt $DBB)/$(grep -c '의존 객체가 없습니다.*ticket_package_rounds' $OUT/brk.txt)"
+ok "(의존 없음) 아무것도 안 바뀜(함수·정책·트리거 · note 칸 · 감사 표)" "$SNAPB/0/f" "$($PB_ -c "select md5(string_agg(p.proname || md5(p.prosrc), ',' order by p.proname, p.oid)) || (select count(*) from pg_policy) || (select count(*) from pg_trigger where not tgisinternal) from pg_proc p where p.pronamespace='public'::regnamespace")/$($PB_ -c "select count(*) from information_schema.columns where table_name='ticket_access_lists' and column_name='note'")/$($PB_ -c "select (to_regclass('public.ticket_hide_log') is not null)::text::char(1)")"
+
+echo "── B. 규칙 (_taam_ticket_rule_why — NULL 은 ok 로 적는다)"
+ok "제한 없음: 일반 회차 × T·M·A·등급 없음 → ok" "ok/ok/ok/ok" "$(why "'R_all'" "'$T'" false)/$(why "'R_all'" "'$M'" false)/$(why "'R_all'" "'$A'" false)/$(why "'R_all'" "'$N_'" false)"
+ok "이용 제한 무기한 → ban" ban "$(why "'R_all'" "'$BAN'" false)"
+ok "이용 제한 기한이 어제까지 → 풀림(ok) / 오늘까지 → 아직 제한(ban)" "ok/ban" "$(why "'R_all'" "'$BEX'" false)/$(why "'R_all'" "'$BT'" false)"
+ok "차단 명단: 명단의 T → block / 명단 밖 M → ok" "block/ok" "$(why "'R_block'" "'$T'" false)/$(why "'R_block'" "'$M'" false)"
+ok "전용 명단: 명단의 T → ok / 명단 밖 M·A → allow_other" "ok/allow_other/allow_other" "$(why "'R_allow'" "'$T'" false)/$(why "'R_allow'" "'$M'" false)/$(why "'R_allow'" "'$A'" false)"
+ok "옛 두 줄(전용+차단)이 같이 걸린 T → block(차단이 이긴다) · 전용만 걸린 M → ok" "block/ok" "$(why "'R_both'" "'$T'" false)/$(why "'R_both'" "'$M'" false)"
+ok "제한이 명단보다 먼저: 제한 회원 × 전용 명단 회차 → ban" ban "$(why "'R_allow'" "'$BAN'" false)"
+ok "슈퍼어드민: 전용 명단 밖 · 조건 회차 · 매장 없는 회차 → ok" "ok/ok/ok" "$(why "'R_allow'" "'$SU'" false)/$(why "'R_cV'" "'$SU'" false)/$(why "'R_norest'" "'$SU'" false)"
+ok "승인 파트너(A 매장): 자기 매장 회차에선 차단 줄이 안 닿는다(ok) / 남의 매장 회차에선 block" "ok/block" "$(why "'R_all'" "'$PT'" false)/$(why "'R_B'" "'$PT'" false)"
+ok "제한된 승인 파트너: 자기 매장 ok / 남의 매장 ban / 업로더 매장으로 이어진 회차도 관리자(ok)" "ok/ban/ok" "$(why "'R_all'" "'$PB'" false)/$(why "'R_B'" "'$PB'" false)/$(why "'R_upl'" "'$PB'" false)"
+ok "승인 대기·정지 권한은 관리자가 아니다 — 그 매장 회차의 차단 줄이 닿는다" "block/block" "$(why "'R_B'" "'$PP'" false)/$(why "'R_B'" "'$PS'" false)"
+ok "없는 회차 · null 회차 → no_ticket(슈퍼어드민도 · 두 모드 다)" "no_ticket/no_ticket/no_ticket/no_ticket" "$(why "'NOPE'" "'$T'" false)/$(why "null" "'$T'" false)/$(why "'NOPE'" "'$SU'" true)/$(why "null" "null" true)"
+ok "null uid: 일반 회차 ok · 전용 명단 allow_other · 등급 조건 audience_tier — 예외 없음" "ok/allow_other/audience_tier" "$(why "'R_all'" "null" false)/$(why "'R_allow'" "null" false)/$(why "'R_cM'" "null" false)"
+ok "프로필 없는 uid(auth 에만 있음 · 어디에도 없음): 일반 ok · 등급 조건 audience_tier" "ok/audience_tier/ok/audience_tier" "$(why "'R_all'" "'$NP'" false)/$(why "'R_cM'" "'$NP'" false)/$(why "'R_all'" "'$GH'" false)/$(why "'R_cT'" "'$GH'" false)"
+ok "공개 대상 등급 [M]: M ok · 만료된 M → 숨김(실효 T) · T · A · 등급 없음 → audience_tier" "ok/audience_tier/audience_tier/audience_tier/audience_tier" "$(why "'R_cM'" "'$M'" false)/$(why "'R_cM'" "'$MX'" false)/$(why "'R_cM'" "'$T'" false)/$(why "'R_cM'" "'$A'" false)/$(why "'R_cM'" "'$N_'" false)"
+ok "공개 대상 등급 [T]: M → 숨김 · 만료된 M ok(실효 T) · T ok · A · 등급 없음 → 숨김" "audience_tier/ok/ok/audience_tier/audience_tier" "$(why "'R_cT'" "'$M'" false)/$(why "'R_cT'" "'$MX'" false)/$(why "'R_cT'" "'$T'" false)/$(why "'R_cT'" "'$A'" false)/$(why "'R_cT'" "'$N_'" false)"
+ok "방문 조건 [재방문·단골] · 기본 문턱(1·3): 3회 REG ok · 1회(예약 요청 쪽) REP ok · 0회 T 숨김 · 취소된 1회뿐인 M 숨김" "ok/ok/audience_visit/audience_visit" "$(why "'R_cV'" "'$REG'" false)/$(why "'R_cV'" "'$REP'" false)/$(why "'R_cV'" "'$T'" false)/$(why "'R_cV'" "'$M'" false)"
+ok "방문 조건 [첫 방문]: T ok · REG·REP 숨김" "ok/audience_visit/audience_visit" "$(why "'R_cF'" "'$T'" false)/$(why "'R_cF'" "'$REG'" false)/$(why "'R_cF'" "'$REP'" false)"
+ok "방문 조건 [재방문] · 매장별 문턱(C 매장 2·5): 2회 REG ok · 1회 REP 는 그 매장에선 첫 방문 → 숨김" "ok/audience_visit" "$(why "'R_Cv'" "'$REG'" false)/$(why "'R_Cv'" "'$REP'" false)"
+ok "등급+방문 조건 [M]·[첫 방문]: M ok · M 이지만 재방문인 REP → audience_visit · T → audience_tier(등급이 먼저)" "ok/audience_visit/audience_tier" "$(why "'R_cMV'" "'$M'" false)/$(why "'R_cMV'" "'$REP'" false)/$(why "'R_cMV'" "'$T'" false)"
+ok "매장이 없는 회차의 방문 조건 → 누구에게나 audience_visit / 업로더 매장으로 이어진 회차는 그 매장 기준(REG ok · T 숨김)" "audience_visit/ok/audience_visit" "$(why "'R_norest'" "'$T'" false)/$(why "'R_upl'" "'$REG'" false)/$(why "'R_upl'" "'$T'" false)"
+ok "깨진 audience(글자·배열·tiers 가 글자·mode 가 숫자·JSON null) → 조건 없음(ok) · 예외 없음" "ok/ok/ok/ok/ok" "$(why "'R_bad_str'" "'$T'" false)/$(why "'R_bad_arr'" "'$T'" false)/$(why "'R_bad_tiers'" "'$T'" false)/$(why "'R_bad_mode'" "'$T'" false)/$(why "'R_bad_null'" "'$T'" false)"
+ok "깨진 audience(tiers 에 숫자·null · visit 가 객체) → 등급 조건은 아무도 못 맞춤(audience_tier) · 예외 없음" "audience_tier/audience_tier" "$(why "'R_bad_mix'" "'$T'" false)/$(why "'R_bad_mix'" "null" true)"
+ok "승인 대기 회차도 규칙은 답한다(상태는 이 규칙 몫이 아니다)" ok "$(why "'R_pend'" "'$T'" false)"
+ok "p_with_tier — M 전용 회차 × T: 포함이면 tier · 제외면 ok(숨기지 않고 잠근다)" "tier/ok" "$(why "'R_M'" "'$T'" true)/$(why "'R_M'" "'$T'" false)"
+ok "p_with_tier — M 전용 × M · 만료된 M(원래 등급으로 본다 = 라이브 그대로) → ok" "ok/ok" "$(why "'R_M'" "'$M'" true)/$(why "'R_M'" "'$MX'" true)"
+ok "p_with_tier — T 회차 × 게스트 A · 등급 없음: 포함이면 tier · 제외면 ok" "tier/ok/tier/ok" "$(why "'R_T'" "'$A'" true)/$(why "'R_T'" "'$A'" false)/$(why "'R_T'" "'$N_'" true)/$(why "'R_T'" "'$N_'" false)"
+ok "p_with_tier — 게스트석 열린 T 회차 × 게스트 A: 포함이면 tier · 제외면 ok(게스트석 구매를 가로막지 않는다)" "tier/ok" "$(why "'R_Tg'" "'$A'" true)/$(why "'R_Tg'" "'$A'" false)"
+ok "p_with_tier — null 은 제외 모드로 본다" ok "$(why "'R_M'" "'$T'" null)"
+ok "_taam_ticket_rule = (사유 없음)" "t/f/f" "$(q "select public._taam_ticket_rule('R_all', '$T', false)")/$(q "select public._taam_ticket_rule('R_block', '$T', false)")/$(q "select public._taam_ticket_rule('NOPE', '$T', false)")"
+ok "숨김 사유: 살아 있는 패키지의 형제가 숨겨지면 package · 풀린 패키지는 확장 없음 · 직접 사유가 먼저" "package/block/ok/block" "$(hwhy P1a $T)/$(hwhy P1b $T)/$(hwhy P2a $T)/$(hwhy P2b $T)"
+ok "숨김 사유: 제한된 파트너 — 남의 매장 형제가 숨겨지면 자기 매장 회차도 package" "package/ban" "$(hwhy P3a $PB)/$(hwhy P3b $PB)"
+ok "_taam_ticket_hidden_for — 형제가 안 숨겨진 회원에겐 패키지 회차가 보인다 · 없는 회차는 hidden" "f/t/t" "$(q "select public._taam_ticket_hidden_for('P1a', '$M')")/$(q "select public._taam_ticket_hidden_for('P1a', '$T')")/$(q "select public._taam_ticket_hidden_for('NOPE', '$M')")"
+echo "── B-1. taam_ticket_visible(포장) vs 라이브 원문 — 전 회차 × 전 회원(+프로필 없는 uid 둘)"
+ok "달라진 답은 고친 두 가지뿐: (a) 프로필 없는 uid 가 등급 조건을 통과하던 것 (b) 만료된 M 을 M 으로 보던 것" \
+  "R_bad_mix×GH,R_bad_mix×NP,R_cM×GH,R_cM×MX,R_cM×NP,R_cMV×GH,R_cMV×MX,R_cMV×NP,R_cT×GH,R_cT×MX,R_cT×NP" \
+  "$(q "select string_agg(b.tid || '×' || n.label, ',' order by b.tid collate \"C\", n.label collate \"C\") from th_ref.before b join th_ref.names n on n.uid = b.uid where b.v is distinct from public.taam_ticket_visible(b.tid, b.uid)")"
+ok "  그 방향: 프로필 없는 uid 는 통과 → 숨김 · 만료된 M 은 [M] 통과 → 숨김, [T] 숨김 → 통과" "t→f,t→f,t→f,f→t" \
+  "$(q "select string_agg(b.v::text::char(1) || '→' || public.taam_ticket_visible(b.tid, b.uid)::text::char(1), ',' order by k.o) from (values ('R_cM','$NP',1),('R_cT','$GH',2),('R_cM','$MX',3),('R_cT','$MX',4)) k(tid, uid, o) join th_ref.before b on b.tid = k.tid and b.uid = k.uid::uuid")"
+ok "  비교한 쌍 수(회차 × uid)" "$(q "select (select count(*) from public.ticket_products) * (select count(*) from th_ref.names)")" "$(q "select count(*) from th_ref.before")"
+
+echo "── C. 방문 등급 — 호출자 검사 없는 안쪽 식"
+ok "_taam_visit_tier_raw = taam_visit_tier — 전 회원 × (매장 셋 · '*' · 없는 매장) (서버로 물음)" "0" \
+  "$(q "select count(*) from th_ref.names n cross join (select id::text as r from public.restaurants union all select '*' union all select 'nope') x where public._taam_visit_tier_raw(n.uid, x.r) is distinct from public.taam_visit_tier(n.uid, x.r)")"
+ok "  값: REG@A regular · REG@C repeat · REP@A repeat · REP@C first · T@A first · M@A first(취소된 방문은 안 셈)" "regular/repeat/repeat/first/first/first" \
+  "$(q "select public._taam_visit_tier_raw('$REG','$RA') || '/' || public._taam_visit_tier_raw('$REG','$RC') || '/' || public._taam_visit_tier_raw('$REP','$RA') || '/' || public._taam_visit_tier_raw('$REP','$RC') || '/' || public._taam_visit_tier_raw('$T','$RA') || '/' || public._taam_visit_tier_raw('$M','$RA')")"
+ok "  null uid · null 매장도 예외 없이 first" "first/first" "$(q "select public._taam_visit_tier_raw(null, '$RA') || '/' || public._taam_visit_tier_raw('$T', null)")"
+# (c) 다른 회원 세션이 남의 uid 로 묻는 모양 — 직접 실행 권한은 없으니 이 트랜잭션 안에서만 열어 본다(되돌린다)
+ok "라이브 원문: 다른 회원 세션이 남의 uid 로 방문 조건 회차를 물으면 예외(조회 권한)" "42501" \
+  "$(st "$(psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "begin; grant usage on schema th_ref to authenticated; grant execute on function th_ref.live_visible(text, uuid) to authenticated; grant execute on function public.taam_is_banned(uuid), public.taam_can_manage_ticket_as(text, uuid) to authenticated; set local role authenticated; set local taam.uid = '$T'; select th_ref.live_visible('R_cV', '$REG'); rollback;" 2>&1)")"
+ok "새 규칙: 같은 물음에 예외 없이 답한다(REG 는 단골 → ok · M 은 숨김)" "ok/audience_visit" \
+  "$(psql $H -U postgres -d $DB -At -c "begin; grant execute on function public._taam_ticket_rule_why(text, uuid, boolean) to authenticated; set local role authenticated; set local taam.uid = '$T'; select coalesce(public._taam_ticket_rule_why('R_cV', '$REG', false), 'ok') || '/' || coalesce(public._taam_ticket_rule_why('R_cV', '$M', false), 'ok'); rollback;" 2>&1 | tail -1)"
+
+echo "── D. 구매 가드 (라이브 가드 insert · rest_pin · round_open · tier 위에서)"
+ok "BEFORE INSERT 트리거 이름 순서 — …round_open < …seeable < …tier" "trg_taam_guard_ticket_hidden_round,trg_taam_guard_ticket_insert,trg_taam_guard_ticket_rest_pin,trg_taam_guard_ticket_round_open,trg_taam_guard_ticket_seeable,trg_taam_guard_ticket_tier" \
+  "$(q "select string_agg(tgname, ',' order by tgname collate \"C\") from pg_trigger where tgrelid='public.tickets'::regclass and not tgisinternal and (tgtype & 2) <> 0 and (tgtype & 4) <> 0")"
+ok "가드는 INSERT 에만 걸린다(UPDATE·DELETE 아님) · 켜져 있다" "t/O" "$(q "select ((tgtype & 4) <> 0 and (tgtype & 16) = 0 and (tgtype & 8) = 0)::text::char(1) || '/' || tgenabled::text from pg_trigger where tgname = 'trg_taam_guard_ticket_seeable'")"
+ok "제한 없는 회원 T·M · 일반 회차 → 홀드" "hold/hold" "$(hold $T R_all)/$(hold $M R_all)"
+O=$(ses $BAN rollback "insert into public.tickets(user_id, restaurant_id, ticket_product_id, reservation_date, status, purchase_id, price) values ('$BAN','$RA','R_all','2027.03.01','hold','PAYH-ban-1', 0)")
+ok "이용 제한 회원 · 일반 회차 → SQLSTATE P0001 · 메시지는 정확히 TICKET_NOT_AVAILABLE" "P0001|TICKET_NOT_AVAILABLE" "$(st "$O")|$(msg "$O")"
+ok "  그 오류에 DETAIL · HINT 가 없다(이유를 안 알린다)" 0 "$(echo "$O" | grep -c -E '^(DETAIL|HINT):')"
+ok "기한 지난 제한 → 홀드 / 오늘까지인 제한 → 거절" "hold/P0001:TICKET_NOT_AVAILABLE" "$(hold $BEX R_all)/$(hold $BT R_all)"
+ok "차단 명단의 T → 거절 / 명단 밖 M → 홀드" "P0001:TICKET_NOT_AVAILABLE/hold" "$(hold $T R_block)/$(hold $M R_block)"
+ok "전용 명단: 명단의 T → 홀드 / 명단 밖 M → 거절" "hold/P0001:TICKET_NOT_AVAILABLE" "$(hold $T R_allow)/$(hold $M R_allow)"
+ok "전용+차단 둘 다 걸린 T → 거절" "P0001:TICKET_NOT_AVAILABLE" "$(hold $T R_both)"
+ok "공개 대상 등급 [M]: M 홀드 / T 거절 / 만료된 M 거절" "hold/P0001:TICKET_NOT_AVAILABLE/P0001:TICKET_NOT_AVAILABLE" "$(hold $M R_cM)/$(hold $T R_cM)/$(hold $MX R_cM)"
+ok "공개 대상 방문 [재방문·단골]: 단골 REG 홀드 / 방문 기록 없는 T 거절" "hold/P0001:TICKET_NOT_AVAILABLE" "$(hold $REG R_cV)/$(hold $T R_cV)"
+ok "깨진 audience 회차도 그대로 산다" "hold/hold" "$(hold $T R_bad_str)/$(hold $T R_bad_tiers)"
+echo "── D-1. 등급 축은 그대로(등급 가드가 답한다 — 숨김 가드가 가로채지 않는다)"
+ok "T 가 M 전용 회차 → TIER_BLOCKED(42501 · 종전 문구)" "42501:TIER_BLOCKED" "$(hold $T R_M)"
+ok "게스트 A 가 회원 전용(빈 값) 회차 → GUEST_BLOCKED(종전)" "42501:GUEST_BLOCKED" "$(hold $A R_all)"
+ok "게스트 A 가 게스트석 열린 T 회차 → 확정 대기(pending_confirm · 게스트석 규칙 그대로)" "pending_confirm" "$(hold $A R_Tg)"
+ok "숨김이 등급보다 먼저 답한다: 제한된 T 가 M 전용 회차 → TICKET_NOT_AVAILABLE(등급 문구가 아니다)" "P0001:TICKET_NOT_AVAILABLE" "$(val "$(ses $BAN rollback "insert into public.tickets(user_id, restaurant_id, ticket_product_id, status, purchase_id, price) values ('$BAN','$RA','R_M','hold','PAYH-bm', 0)")")"
+echo "── D-2. 서버 경로(Edge 카드 확정 폴백 · service_role) — 행 주인으로 판정"
+ok "제한 회원의 PAYC- 폴백 INSERT → 거절(→ Edge seat_lost: 예치금 환원·카드 취소)" "P0001:TICKET_NOT_AVAILABLE" "$(srv $BAN R_all PAYC-R_all_1)"
+ok "제한 회원의 만료 홀드 id 재사용(PAYH-) 폴백 → 거절" "P0001:TICKET_NOT_AVAILABLE" "$(srv $BAN R_all PAYH-R_all-old)"
+ok "차단 명단 T 의 폴백 → 거절 / 일반 회원 M 의 폴백 → 들어간다" "P0001:TICKET_NOT_AVAILABLE/active" "$(srv $T R_block PAYC-b1)/$(srv $M R_block PAYC-b2)"
+ok "운영 행은 제한 회원이어도 통과: INV- · INVH-(hold) · LINK- · MAN-(manual) · KSK-" "active/hold/active/manual/active" "$(srv $BAN R_all INV-aaaa-1)/$(srv $BAN R_all INVH-1 hold)/$(srv $BAN R_all LINK-x1)/$(srv $BAN R_all MAN-1 manual)/$(srv $BAN R_all KSK-1)"
+ok "접두어 없는 옛 행 · 취소·만료 상태의 PAY 행은 보지 않는다" "active/cancelled/expired" "$(srv $BAN R_all OLD-1)/$(srv $BAN R_all PAYC-c1 cancelled)/$(srv $BAN R_all PAYC-c2 expired)"
+ok "없는 회차의 서버 PAYC- → 이 가드는 안 막는다(종전과 같다) / 회원 세션은 rest_pin 의 TICKET_NOT_FOUND 가 먼저" "active/42501:TICKET_NOT_FOUND" "$(srv $BAN NOPE PAYC-nope)/$(hold $BAN NOPE)"
+ok "회차가 빈 PAY 행(서버) → 보지 않는다" "active" "$(val "$(ses service rollback "insert into public.tickets(user_id, restaurant_id, status, purchase_id, price) values ('$BAN','$RA','active','PAYC-notp', 0) returning status")")"
+ok "슈퍼어드민 세션이 회원 이름으로 넣는 PAY 행도 주인으로 판정: 제한 회원 → 거절 · 일반 회원 → 들어간다" "P0001:TICKET_NOT_AVAILABLE/hold" "$(hold $SU R_all $BAN)/$(hold $SU R_all $M)"
+ok "SQL Editor(postgres)가 넣는 PAY 행도 같다" "P0001:TICKET_NOT_AVAILABLE" "$(val "$(psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "begin; insert into public.tickets(user_id, restaurant_id, ticket_product_id, status, purchase_id, price) values ('$BAN','$RA','R_all','active','PAYC-sql', 0); rollback;" 2>&1)")"
+echo "── D-3. 남의 uid 로 묻는 길이 없다 · 관리자 · 이미 가진 좌석"
+ok "회원 T 가 남의 uid 로 홀드 → 제한 회원이든 아니든 같은 소유권 오류(42501)" "42501:/42501:" "$(hold $T R_all $BAN)/$(hold $T R_all $M)"
+ok "  두 오류 글이 한 글자도 다르지 않다" "$(msg "$(ses $T rollback "insert into public.tickets(user_id, restaurant_id, ticket_product_id, status, purchase_id, price) values ('$M','$RA','R_all','hold','PAYH-o', 0)")")" "$(msg "$(ses $T rollback "insert into public.tickets(user_id, restaurant_id, ticket_product_id, status, purchase_id, price) values ('$BAN','$RA','R_all','hold','PAYH-o', 0)")")"
+ok "주인이 슈퍼어드민: 전용 명단 밖 · 조건 회차 → 홀드" "hold/hold" "$(hold $SU R_allow)/$(hold $SU R_cV)"
+ok "제한된 승인 파트너: 자기 매장 회차 홀드 / 남의 매장 회차 거절" "hold/P0001:TICKET_NOT_AVAILABLE" "$(hold $PB R_all)/$(hold $PB R_B $PB $RB)"
+ok "승인 파트너: 자기 매장 회차의 차단 줄은 안 닿는다(홀드) / 남의 매장 회차의 차단 줄은 닿는다" "hold/P0001:TICKET_NOT_AVAILABLE" "$(hold $PT R_all)/$(hold $PT R_B $PT $RB)"
+ok "홀드를 잡은 뒤 제한 → 서버 확정(hold→active) 통과" "active" "$(psql $H -U postgres -d $DB -At -c "begin; insert into public.tickets(user_id, restaurant_id, ticket_product_id, status, purchase_id, price) values ('$M','$RA','R_all','hold','PAYH-keep', 0); insert into public.member_bans(user_id, reason) values ('$M','x'); update public.tickets set status = 'active' where purchase_id = 'PAYH-keep' returning status; rollback;" 2>&1 | tail -1)"
+ok "확정된 좌석을 가진 뒤 제한 → 회원 본인 취소(UPDATE) 통과" "cancelled" "$(psql $H -U postgres -d $DB -At -c "begin; insert into public.tickets(user_id, restaurant_id, ticket_product_id, status, purchase_id, price) values ('$M','$RA','R_all','active','PAYH-keep2', 0); insert into public.member_bans(user_id, reason) values ('$M','x'); set local taam.uid = '$M'; set local role authenticated; update public.tickets set status = 'cancelled' where purchase_id = 'PAYH-keep2' returning status; rollback;" 2>&1 | tail -1)"
+ok "그 회차가 나중에 숨겨져도 방문 표시(UPDATE)는 통과" "attended" "$(psql $H -U postgres -d $DB -At -c "begin; insert into public.tickets(user_id, restaurant_id, ticket_product_id, status, purchase_id, price) values ('$M','$RA','R_all','active','PAYH-keep3', 0); insert into public.ticket_access_lists(ticket_id, user_id, access_type) values ('R_all','$M','block'); update public.tickets set visit_status = 'attended' where purchase_id = 'PAYH-keep3' returning visit_status; rollback;" 2>&1 | tail -1)"
+ok "패키지 홀드: 숨겨지지 않은 회차 P1a 는 잡히고 숨겨진 형제 P1b 는 거절 — 결제 전에 패키지 구매가 멈춘다" "hold/P0001:TICKET_NOT_AVAILABLE" "$(hold $T P1a)/$(hold $T P1b)"
+echo "── D-4. 실패 방향"
+BRK="create or replace function public._taam_ticket_rule(p_ticket_id text, p_user uuid, p_with_tier boolean) returns boolean language plpgsql stable security definer set search_path = public as \$f\$ begin raise exception 'boom'; end \$f\$;"
+brk(){ # brk "<고장 내는 SQL>" <세션 uid> <회차> — 고장 낸 트랜잭션 안에서 회원 홀드(되돌린다)
+  psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "begin; $1 set local taam.uid = '$2'; set local role authenticated; insert into public.tickets(user_id, restaurant_id, ticket_product_id, status, purchase_id, price) values ('$2','$RA','$3','hold','PAYH-brk', 0) returning status; rollback;" 2>&1; }
+ok "규칙 함수가 고장: 숨길 까닭이 없는 회원·회차는 그대로 산다(규칙을 부르지도 않는다)" "hold" "$(val "$(brk "$BRK" $M R_all)")"
+ok "규칙 함수가 고장: 이용 제한 회원은 막힌다" "P0001:TICKET_NOT_AVAILABLE" "$(val "$(brk "$BRK" $BAN R_all)")"
+ok "규칙 함수가 고장: 전용 명단이 걸린 회차는 명단의 회원도 막힌다(막는 쪽)" "P0001:TICKET_NOT_AVAILABLE" "$(val "$(brk "$BRK" $T R_allow)")"
+ok "규칙 함수가 고장: 기한 지난 제한 줄이 남은 회원도 막힌다(막는 쪽 — 줄을 지우면 풀린다)" "P0001:TICKET_NOT_AVAILABLE" "$(val "$(brk "$BRK" $BEX R_all)")"
+O=$(brk "alter table public.member_bans rename to member_bans_x;" $M R_all)
+ok "앞 검사가 고장(표 이름이 바뀜): 구매는 통과 + 경고" "hold/1" "$(val "$O")/$(echo "$O" | grep -c 'WARNING:.*구매 가드 앞 검사 실패')"
+ok "앞 검사가 고장: 제한 회원도 통과한다(여는 쪽 — 구매 전체를 세우지 않는다)" "hold" "$(val "$(brk "alter table public.member_bans rename to member_bans_x;" $BAN R_all)")"
+ok "가드를 지우면(되돌리기) 제한 회원이 다시 홀드를 잡는다 — 막는 것은 이 트리거 하나다" "hold" "$(val "$(brk "drop trigger trg_taam_guard_ticket_seeable on public.tickets;" $BAN R_all)")"
+
+echo "── E. 회원 RPC taam_my_hidden_tickets()"
+NONE='{"v": 1, "all": false, "ids": []}'
+ok "비로그인 → 없음" "$NONE" "$(mine anon)"
+ok "슈퍼어드민 → 없음" "$NONE" "$(mine $SU)"
+ok "이용 제한 회원 → all" '{"v": 1, "all": true, "ids": []}' "$(mine $BAN)"
+ok "기한이 오늘까지인 제한 → all / 어제까지 → all 아님" "true/false" "$(rpc $BT rollback "public.taam_my_hidden_tickets()" "r->>'all'")/$(rpc $BEX rollback "public.taam_my_hidden_tickets()" "r->>'all'")"
+exp(){ q "select coalesce(jsonb_agg(x order by x), '[]'::jsonb)::text from unnest(array[$1]::text[]) x"; }
+ids(){ rpc "$1" rollback "public.taam_my_hidden_tickets()" "(r->'ids')::text"; }
+ok "회원 T: 차단 4(지난 회차 포함) · 패키지 형제 P1a · 조건 7 — M 전용(R_M)·풀린 패키지 형제(P2a)·전용 명단 안(R_allow)은 없음" \
+  "$(exp "'R_block','R_both','R_past','P1b','P2b','P1a','R_cM','R_cMV','R_bad_mix','R_cV','R_Cv','R_norest','R_upl'")" "$(ids $T)"
+ok "회원 M: 전용 명단 밖 · 등급 [T] · 방문 조건 · 깨진 등급 조건(R_bad_mix — 아무도 못 맞춤)" "$(exp "'R_allow','R_cT','R_cV','R_Cv','R_norest','R_upl','R_bad_mix'")" "$(ids $M)"
+ok "게스트 A: 전용 명단 둘 · 등급 조건 넷 · 방문 조건 넷 — 등급 미달 회차(R_T · R_M · R_Tg)는 없음" \
+  "$(exp "'R_allow','R_both','R_cM','R_cT','R_cMV','R_bad_mix','R_cV','R_Cv','R_norest','R_upl'")" "$(ids $A)"
+ok "단골 REG(T): 방문 조건이 반대로 걸린다(첫 방문 전용 회차가 숨김)" "$(exp "'R_allow','R_both','R_cM','R_cMV','R_bad_mix','R_cF','R_norest'")" "$(ids $REG)"
+ok "제한된 승인 파트너: all 아님 · 자기 매장 밖 회차 전부 + 패키지 형제(P3a) — 자기 매장 회차는 없음" \
+  "false|$(exp "'R_B','R_Cv','R_norest','P3b','P3a','G_r1','G_r2','G_pk','G_pk2'")" "$(rpc $PB rollback "public.taam_my_hidden_tickets()" "(r->>'all') || '|' || (r->'ids')::text")"
+ok "승인 파트너(제한 없음): 자기 매장 회차는 조건·명단이 안 닿는다 — 남의 매장 것만" "$(exp "'R_B','R_Cv','R_norest'")" "$(ids $PT)"
+DIFF=""
+for u in $ALLU $NP $G1; do
+  a=$(rpc $u rollback "public.taam_my_hidden_tickets()" "(r->>'all') || '|' || (r->'ids')::text")
+  b=$(q "select case when (public.taam_is_banned('$u') and not exists (select 1 from public.admin_grants g where g.user_id = '$u' and g.status = 'approved') and not exists (select 1 from public.profiles p where p.id = '$u' and p.role = 'super_admin')) then 'true|[]' when exists (select 1 from public.profiles p where p.id = '$u' and p.role = 'super_admin') then 'false|[]' else 'false|' || (select coalesce(jsonb_agg(tp.id order by tp.id), '[]'::jsonb)::text from public.ticket_products tp where public._taam_ticket_hidden_for(tp.id, '$u')) end")
+  [ "$a" = "$b" ] || DIFF="$DIFF $(q "select label from th_ref.names where uid = '$u'")"
+done
+ok "회원 19명(탈퇴·테스트·프로필 없음 포함): RPC 의 답 = 전 회차에 _taam_ticket_hidden_for 를 돌린 답 (all ⇔ 활성 제한 + 승인 권한 없음)" "" "$DIFF"
+ok "읽기 전용 트랜잭션에서도 돈다(PostgREST 의 stable 함수 호출)" "$(ids $T)" "$(val "$($AP -c "begin read only; set local role authenticated; set local taam.uid = '$T'; select (public.taam_my_hidden_tickets()->'ids')::text; rollback;" 2>&1)")"
+ok "답에 사유·누가·언제가 없다 — 키는 v · all · ids 뿐" "all,ids,v" "$(rpc $T rollback "public.taam_my_hidden_tickets()" "(select string_agg(k, ',' order by k) from jsonb_object_keys(r) k)")"
+# 빠른 길 — 아무것도 안 걸린 상태에서 규칙 함수를 깨도 답이 나온다
+CLEAN="delete from public.ticket_access_lists; delete from public.member_bans; update public.ticket_products set audience = null;"
+BRK2="create or replace function public._taam_ticket_rule_why(p_ticket_id text, p_user uuid, p_with_tier boolean) returns text language plpgsql stable security definer set search_path = public as \$f\$ begin raise exception 'boom'; end \$f\$;"
+fast(){ psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "begin; $1 set local taam.uid = '$2'; set local role authenticated; select public.taam_my_hidden_tickets()::text; rollback;" 2>&1; }
+ok "빠른 길: 제한·명단·조건이 하나도 없으면 없음 — 규칙 함수가 깨져 있어도(= 부르지 않는다)" "$NONE" "$(val "$(fast "$CLEAN $BRK2" $T)")"
+ok "빠른 길: 남의 차단 줄만 있을 때도 다른 회원은 빠른 길" "$NONE" "$(val "$(fast "$CLEAN insert into public.ticket_access_lists(ticket_id, user_id, access_type) values ('R_all','$T','block'); $BRK2" $M)")"
+ok "빠른 길이 아닐 때 규칙이 깨져 있으면 답 대신 오류(앱은 직전 답을 쓴다 — 넓히지 않는다)" "P0001" "$(st "$(fast "$BRK2" $T)")"
+ok "빠른 길이 아닌 까닭 넷 — 내 줄 · 전용 명단 하나 · 조건 회차 하나 · 내 제한(파트너)" "P0001/P0001/P0001/P0001" \
+  "$(st "$(fast "$CLEAN insert into public.ticket_access_lists(ticket_id, user_id, access_type) values ('R_all','$T','block'); $BRK2" $T)")/$(st "$(fast "$CLEAN insert into public.ticket_access_lists(ticket_id, user_id, access_type) values ('R_all','$M','allow'); $BRK2" $T)")/$(st "$(fast "$CLEAN update public.ticket_products set audience = '{\"mode\":\"conditions\",\"tiers\":[\"M\"]}' where id = 'R_all'; $BRK2" $T)")/$(st "$(fast "$CLEAN insert into public.member_bans(user_id, reason) values ('$PT','x'); $BRK2" $PT)")"
+
+echo "── F. 읽기·쓰기 권한 (D4 · D5)"
+ok "회원은 자기 제한 줄을 못 읽는다(0줄) — 사유가 API 로 안 나간다" "0" "$(val "$(ses $BAN rollback "select count(*) from public.member_bans")")"
+ok "회원은 자기 차단 줄을 못 읽는다(0줄) · 자기 전용 줄은 읽는다(네 칸)" "0/R_allow,R_both" "$(val "$(ses $T rollback "select count(*) from public.ticket_access_lists where access_type = 'block'")")/$(val "$(ses $T rollback "select string_agg(ticket_id, ',' order by ticket_id) from public.ticket_access_lists where user_id = '$T' and access_type = 'allow' and id is not null")")"
+ok "회원은 남의 전용 줄을 못 읽는다(R_both 의 M 줄)" "0" "$(val "$(ses $T rollback "select count(*) from public.ticket_access_lists where user_id <> '$T'")")"
+ok "회원: note · added_by · added_at · select * → 42501" "42501/42501/42501/42501" "$(st "$(ses $T rollback "select note from public.ticket_access_lists")")/$(st "$(ses $T rollback "select added_by from public.ticket_access_lists")")/$(st "$(ses $T rollback "select added_at from public.ticket_access_lists")")/$(st "$(ses $T rollback "select * from public.ticket_access_lists")")"
+ok "비로그인: 세 표 전부 42501" "42501/42501/42501" "$(st "$(ses anon rollback "select ticket_id from public.ticket_access_lists")")/$(st "$(ses anon rollback "select user_id from public.member_bans")")/$(st "$(ses anon rollback "select id from public.ticket_hide_log")")"
+ok "회원: 감사 표는 0줄(권한은 있고 정책이 거른다) — 슈퍼어드민은 읽는다" "0/t" "$(val "$(ses $T rollback "select count(*) from public.ticket_hide_log")")/$(val "$(ses $SU rollback "select (count(*) >= 0)::text::char(1) from public.ticket_hide_log")")"
+for f in "_taam_ticket_rule_why('R_all', '$BAN', false)" "_taam_ticket_rule('R_all', '$BAN', false)" "_taam_ticket_hide_why('R_all', '$BAN')" "_taam_ticket_hidden_for('R_all', '$BAN')" "_taam_visit_tier_raw('$REG', '$RA')" "taam_ticket_visible('R_all', '$BAN')" "taam_is_banned('$BAN')" "taam_can_manage_ticket_as('R_all', '$PT')" "_taam_th_member_json('$BAN')" "_taam_th_nudge('R_all')"; do
+  ok "직접 실행 불가(회원·슈퍼어드민 세션·비로그인): ${f%%(*}" "42501/42501/42501" "$(st "$(ses $T rollback "select public.$f")")/$(st "$(ses $SU rollback "select public.$f")")/$(st "$(ses anon rollback "select public.$f")")"
+done
+ok "service_role 은 규칙 함수를 부를 수 있다" "ban" "$(val "$(ses service rollback "select public._taam_ticket_rule_why('R_all', '$BAN', false)")")"
+ok "ticket_ids_with_allowlist: 비로그인 ✗ · 회원 ✓(옛 앱 폴백)" "42501/2" "$(st "$(ses anon rollback "select count(*) from public.ticket_ids_with_allowlist()")")/$(val "$(ses $T rollback "select count(*) from public.ticket_ids_with_allowlist()")")"
+for who in $T $PT $SU; do
+  L=$(q "select label from th_ref.names where uid = '$who'")
+  ok "직접 쓰기 불가($L 세션) — 명단 INSERT · UPDATE · DELETE" "42501/42501/42501" "$(st "$(ses $who rollback "insert into public.ticket_access_lists(ticket_id, user_id, access_type, added_by) values ('R_all','$M','block','$SU')")")/$(st "$(ses $who rollback "update public.ticket_access_lists set access_type = 'allow' where ticket_id = 'R_block'")")/$(st "$(ses $who rollback "delete from public.ticket_access_lists where ticket_id = 'R_block'")")"
+  ok "직접 쓰기 불가($L 세션) — 이용 제한 INSERT(옛 화면의 upsert) · UPDATE · DELETE" "42501/42501/42501" "$(st "$(ses $who rollback "insert into public.member_bans(user_id, reason, banned_by) values ('$M', null, null) on conflict (user_id) do update set reason = excluded.reason")")/$(st "$(ses $who rollback "update public.member_bans set until = null")")/$(st "$(ses $who rollback "delete from public.member_bans where user_id = '$BAN'")")"
+done
+ok "감사 표 직접 쓰기 불가(슈퍼어드민 세션)" "42501/42501" "$(st "$(ses $SU rollback "insert into public.ticket_hide_log(action) values ('ban_set')")")/$(st "$(ses $SU rollback "delete from public.ticket_hide_log")")"
+ok "옛 앱의 조회 모양 — 회원: select ticket_id, user_id, access_type → 자기 전용 줄만" "2" "$(val "$(ses $T rollback "select count(*) from (select ticket_id, user_id, access_type from public.ticket_access_lists) s")")"
+ok "옛 앱의 조회 모양 — 슈퍼어드민: select user_id, access_type (회차의 명단 전부)" "2" "$(val "$(ses $SU rollback "select count(*) from (select user_id, access_type from public.ticket_access_lists where ticket_id = 'R_both' and access_type = 'allow') s")")"
+ok "옛 앱의 조회 모양 — 슈퍼어드민: select user_id, reason, banned_at, until from member_bans (4줄 전부)" "4" "$(val "$(ses $SU rollback "select count(*) from (select user_id, reason, banned_at, until from public.member_bans order by banned_at desc) s")")"
+ok "승인 파트너는 이제 명단을 못 읽는다(자기 매장 회차 것도 · 자기 전용 줄이 없으니 0줄)" "0" "$(val "$(ses $PT rollback "select count(*) from (select ticket_id, user_id, access_type from public.ticket_access_lists) s")")"
+ok "정의자 함수는 그대로 돈다 — 인원수(슈퍼어드민 · 파트너) · user_can_see_ticket" "t/t/f" "$(val "$(ses $SU rollback "select (public.taam_ticket_audience_count('R_block') > 0)::text::char(1)")")/$(val "$(ses $PT rollback "select (public.taam_ticket_audience_count('R_block') > 0)::text::char(1)")")/$(val "$(ses $M rollback "select public.user_can_see_ticket('R_allow')::text::char(1)")")"
+ok "인원수는 파트너가 남의 매장 회차에 물으면 종전대로 거절" "42501" "$(st "$(ses $PT rollback "select public.taam_ticket_audience_count('R_B')")")"
+
+echo "── G. 관리 RPC"
+LOGN(){ q "select count(*) from public.ticket_hide_log"; }
+for f in "taam_member_ban_set('$G1', '사유', null)" "taam_member_ban_clear('$G1')" "taam_member_bans_list()" "taam_ticket_access_set('G_r1', '$G1', 'block', null)" "taam_ticket_access_list('G_r1')" "taam_ticket_access_counts(null)" "taam_ticket_audience_stats('G_r1')" "taam_member_hidden_tickets('$G1')" "taam_ticket_hidden_uids(array['G_r1'])" "taam_ticket_hidden_check('G_r1', '$G1')"; do
+  ok "권한: ${f%%(*} — 회원 FORBIDDEN · 승인 파트너 FORBIDDEN · 비로그인 실행 불가 · claim 없는 service_role 역할 FORBIDDEN" "42501:FORBIDDEN/42501:FORBIDDEN/42501:/42501:FORBIDDEN" \
+    "$(code "$(ses $T rollback "select public.$f")")/$(code "$(ses $PT rollback "select public.$f")")/$(code "$(ses anon rollback "select public.$f")" | sed -E 's/:.*/:/')/$(code "$(ses svcnoclaim rollback "select public.$f")")"
+done
+ok "거절된 호출은 아무것도 안 남긴다(제한·명단·기록)" "4/12/0" "$(q "select count(*) from public.member_bans")/$(q "select count(*) from public.ticket_access_lists")/$(LOGN)"
+echo "── G-1. 이용 제한"
+ok "검사: 사유 빈 값·공백 REASON_REQUIRED · 201자 REASON_TOO_LONG · 어제 날짜 BAD_UNTIL · 없는 회원·null USER_NOT_FOUND · 슈퍼어드민 CANNOT_TARGET_ADMIN" \
+  "P0001:REASON_REQUIRED/P0001:REASON_REQUIRED/P0001:REASON_TOO_LONG/P0001:BAD_UNTIL/P0001:USER_NOT_FOUND/P0001:USER_NOT_FOUND/P0001:CANNOT_TARGET_ADMIN" \
+  "$(rpc $SU rollback "public.taam_member_ban_set('$G1', '', null)" "r")/$(rpc $SU rollback "public.taam_member_ban_set('$G1', '   ', null)" "r")/$(rpc $SU rollback "public.taam_member_ban_set('$G1', repeat('가', 201), null)" "r")/$(rpc $SU rollback "public.taam_member_ban_set('$G1', '사유', (now() at time zone 'Asia/Seoul')::date - 1)" "r")/$(rpc $SU rollback "public.taam_member_ban_set('$GH', '사유', null)" "r")/$(rpc $SU rollback "public.taam_member_ban_set(null, '사유', null)" "r")/$(rpc $SU rollback "public.taam_member_ban_set('$SU', '사유', null)" "r")"
+ok "200자 사유 · 오늘 날짜 기한은 된다" "true/true" "$(rpc $SU rollback "public.taam_member_ban_set('$G1', repeat('가', 200), null)" "r->>'ok'")/$(rpc $SU rollback "public.taam_member_ban_set('$G1', '사유', (now() at time zone 'Asia/Seoul')::date)" "r->'ban'->>'active'")"
+L0=$(LOGN)
+ok "슈퍼어드민: G1 에 제한(기한 +30일 · 사유 앞뒤 공백은 잘라 적는다)" "true/true/노쇼 반복/true/$SU/[]" "$(rpc $SU commit "public.taam_member_ban_set('$G1', '  노쇼 반복  ', (now() at time zone 'Asia/Seoul')::date + 30)" "(r->>'ok') || '/' || (r->>'changed') || '/' || (r->'ban'->>'reason') || '/' || (r->'ban'->>'active') || '/' || (r->'ban'->>'banned_by') || '/' || (r->'warn')::text")"
+ok "  표: 사유·기한·누가(호출자)·언제(방금)" "노쇼 반복|30|$SU|t" "$(q "select reason || '|' || (until - (now() at time zone 'Asia/Seoul')::date) || '|' || banned_by || '|' || (banned_at > now() - interval '1 minute')::text::char(1) from public.member_bans where user_id = '$G1'")"
+ok "  기록 1줄: ban_set · 누가 = 슈퍼어드민 · 대상 · 사유" "1|ban_set|$SU|$G1|노쇼 반복" "$(q "select ($(LOGN) - $L0) || '|' || action || '|' || actor || '|' || user_id || '|' || (detail->>'reason') from public.ticket_hide_log order by id desc limit 1")"
+ok "  그 회원은 이제 홀드를 못 잡는다 · 내 숨김 = all" "P0001:TICKET_NOT_AVAILABLE/true" "$(hold $G1 G_r1 $G1 $RB)/$(rpc $G1 rollback "public.taam_my_hidden_tickets()" "r->>'all'")"
+L0=$(LOGN); BA=$(q "select banned_at from public.member_bans where user_id = '$G1'")
+ok "같은 사유·기한으로 다시 → changed false · 쓰지 않음(banned_at 그대로) · 기록 없음" "false/t/0" "$(rpc $SU commit "public.taam_member_ban_set('$G1', '노쇼 반복', (now() at time zone 'Asia/Seoul')::date + 30)" "r->>'changed'")/$([ "$BA" = "$(q "select banned_at from public.member_bans where user_id = '$G1'")" ] && echo t)/$(( $(LOGN) - L0 ))"
+ok "기한 없이 다시 걸면 옛 기한이 지워진다(무기한) — 기록 ban_update 1줄(옛·새 값)" "true//1|ban_update|30|" "$(rpc $SU commit "public.taam_member_ban_set('$G1', '노쇼 반복', null)" "(r->>'changed') || '/' || coalesce(r->'ban'->>'until', '')")/$(q "select ($(LOGN) - $L0) || '|' || action || '|' || ((detail->'old'->>'until')::date - (now() at time zone 'Asia/Seoul')::date) || '|' || coalesce(detail->'new'->>'until', '') from public.ticket_hide_log order by id desc limit 1")"
+ok "서버(SQL Editor · postgres)가 걸면 누가 = null" "t" "$(q "select (r->'ban'->>'banned_by') is null from (select public.taam_member_ban_set('$G2', '서버 설정', null) as r) s")"
+ok "service_role(claim)도 된다 · 승인 파트너에게 걸면 warn partner" "true/[\"partner\"]" "$(rpc service commit "public.taam_member_ban_set('$G3', 'Edge', null)" "r->>'ok'")/$(rpc $SU rollback "public.taam_member_ban_set('$PT', '파트너', null)" "(r->'warn')::text")"
+ok "목록: today(한국 날짜) · 줄 수 7 · 최근 순(G3) · 활성 6(BAN·PB·BT 오늘까지·G1·G2·G3) · 설정자 이름(G1 = 슈퍼어드민) · 키" "t/7/이름-G3/6/1/t" "$(rpc $SU rollback "public.taam_member_bans_list()" "(r->>'today' = to_char((now() at time zone 'Asia/Seoul')::date, 'YYYY-MM-DD'))::text::char(1) || '/' || jsonb_array_length(r->'rows') || '/' || (r->'rows'->0->>'display_name') || '/' || (select count(*) from jsonb_array_elements(r->'rows') e where (e->>'active')::boolean) || '/' || (select count(*) from jsonb_array_elements(r->'rows') e where e->>'banned_by_name' = '이름-SU' and e->>'user_id' = '$G1') || '/' || (r->'rows'->0 ?& array['user_id','display_name','phone','email','membership_tier','deleted','is_test','reason','until','active','banned_at','banned_by','banned_by_name'])::text::char(1)")"
+L0=$(LOGN)
+ok "해제: removed 1 · 다시 부르면 0 · 기록 ban_clear 1줄(지운 값이 남는다)" "1/0/1|ban_clear|$SU|노쇼 반복" "$(rpc $SU commit "public.taam_member_ban_clear('$G1')" "r->>'removed'")/$(rpc $SU commit "public.taam_member_ban_clear('$G1')" "r->>'removed'")/$(q "select ($(LOGN) - $L0) || '|' || action || '|' || actor || '|' || (detail->>'reason') from public.ticket_hide_log order by id desc limit 1")"
+ok "  해제 뒤 홀드가 다시 잡힌다" "hold" "$(hold $G1 G_r1 $G1 $RB)"
+$PG -c "select public.taam_member_ban_clear('$G2'); select public.taam_member_ban_clear('$G3');" >/dev/null 2>&1
+echo "── G-2. 명단"
+ok "검사: 종류 BAD_TYPE · 메모 201자 NOTE_TOO_LONG · 없는 회차 TICKET_NOT_FOUND · 없는 회원 USER_NOT_FOUND · 슈퍼어드민 CANNOT_TARGET_ADMIN" \
+  "P0001:BAD_TYPE/P0001:BAD_TYPE/P0001:NOTE_TOO_LONG/P0001:TICKET_NOT_FOUND/P0001:TICKET_NOT_FOUND/P0001:USER_NOT_FOUND/P0001:CANNOT_TARGET_ADMIN" \
+  "$(rpc $SU rollback "public.taam_ticket_access_set('G_r1', '$G1', 'deny', null)" "r")/$(rpc $SU rollback "public.taam_ticket_access_set('G_r1', '$G1', null, null)" "r")/$(rpc $SU rollback "public.taam_ticket_access_set('G_r1', '$G1', 'block', repeat('가', 201))" "r")/$(rpc $SU rollback "public.taam_ticket_access_set('NOPE', '$G1', 'block', null)" "r")/$(rpc $SU rollback "public.taam_ticket_access_set(null, '$G1', 'allow', null)" "r")/$(rpc $SU rollback "public.taam_ticket_access_set('G_r1', '$GH', 'block', null)" "r")/$(rpc $SU rollback "public.taam_ticket_access_set('G_r1', '$SU', 'block', null)" "r")"
+L0=$(LOGN); U0=$(q "select updated_at from public.ticket_products where id = 'G_r1'"); J0=$(q "select md5((to_jsonb(tp) - 'updated_at')::text) from public.ticket_products tp where id = 'G_r1'")
+ok "차단 추가: prev none · changed · counts · 메모는 잘라 적는다" "block/none/true/1/0/[]" "$(rpc $SU commit "public.taam_ticket_access_set('G_r1', '$G1', 'BLOCK', '  요청  ')" "(r->>'type') || '/' || (r->>'prev') || '/' || (r->>'changed') || '/' || (r->'counts'->>'block') || '/' || (r->'counts'->>'allow') || '/' || (r->'warn')::text")"
+ok "  표: 누가(호출자)·언제(방금)·메모" "$SU|t|요청" "$(q "select added_by || '|' || (added_at > now() - interval '1 minute')::text::char(1) || '|' || note from public.ticket_access_lists where ticket_id = 'G_r1' and user_id = '$G1'")"
+ok "  기록 1줄 list_add · 회차의 updated_at 만 올라감(다른 칸 그대로)" "1|list_add|$SU|G_r1|block|t|t" "$(q "select ($(LOGN) - $L0) || '|' || action || '|' || actor || '|' || ticket_id || '|' || (detail->>'type') from public.ticket_hide_log order by id desc limit 1")|$(q "select (updated_at > '$U0')::text::char(1) from public.ticket_products where id = 'G_r1'")|$([ "$J0" = "$(q "select md5((to_jsonb(tp) - 'updated_at')::text) from public.ticket_products tp where id = 'G_r1'")" ] && echo t)"
+ok "  그 회원: 그 회차 홀드 거절 · 다른 회차는 잡힌다 · 내 숨김에 그 회차(다른 회차는 없음)" "P0001:TICKET_NOT_AVAILABLE/hold/tf" "$(hold $G1 G_r1 $G1 $RB)/$(hold $G1 G_r2 $G1 $RB)/$(rpc $G1 rollback "public.taam_my_hidden_tickets()" "((r->'ids') ? 'G_r1')::text::char(1) || ((r->'ids') ? 'G_r2')::text::char(1)")"
+L0=$(LOGN)
+ok "같은 종류·같은 메모로 다시 → changed false · 기록 없음" "false/0" "$(rpc $SU commit "public.taam_ticket_access_set('G_r1', '$G1', 'block', '요청')" "r->>'changed'")/$(( $(LOGN) - L0 ))"
+ok "같은 종류·다른 메모 → 메모만 바뀐다(누가·언제 그대로) · 기록 list_update 1줄" "true/t/1|list_update|요청|새 메모" "$(rpc $SU commit "public.taam_ticket_access_set('G_r1', '$G1', 'block', '새 메모')" "r->>'changed'")/$(q "select (added_at < now() and note = '새 메모')::text::char(1) from public.ticket_access_lists where ticket_id = 'G_r1' and user_id = '$G1'")/$(q "select ($(LOGN) - $L0) || '|' || action || '|' || (detail->>'old_note') || '|' || (detail->>'new_note') from public.ticket_hide_log order by id desc limit 1")"
+L0=$(LOGN)
+ok "차단 → 전용으로 옮김: prev block · 줄은 하나 · 기록은 뺌+넣음 2줄(둘 다 누가 있음)" "allow/block/true/0/1|1|2|list_remove,list_add|2" "$(rpc $SU commit "public.taam_ticket_access_set('G_r1', '$G1', 'allow', null)" "(r->>'type') || '/' || (r->>'prev') || '/' || (r->>'changed') || '/' || (r->'counts'->>'block') || '/' || (r->'counts'->>'allow')")|$(q "select count(*) from public.ticket_access_lists where ticket_id = 'G_r1' and user_id = '$G1'")|$(( $(LOGN) - L0 ))|$(q "select string_agg(action, ',' order by id) from (select * from public.ticket_hide_log order by id desc limit 2) s")|$(q "select count(*) from (select * from public.ticket_hide_log order by id desc limit 2) s where actor = '$SU'")"
+ok "  전용 명단이 생기자 명단 밖 회원 전원이 그 회차를 못 산다 · 명단의 회원은 산다" "P0001:TICKET_NOT_AVAILABLE/hold" "$(hold $G2 G_r1 $G2 $RB)/$(hold $G1 G_r1 $G1 $RB)"
+L0=$(LOGN)
+ok "none: 줄을 뺀다(prev allow) · 다시 none 은 changed false · 기록 list_remove 1줄" "none/allow/true/false/1" "$(rpc $SU commit "public.taam_ticket_access_set('G_r1', '$G1', 'none', null)" "(r->>'type') || '/' || (r->>'prev') || '/' || (r->>'changed')")/$(rpc $SU commit "public.taam_ticket_access_set('G_r1', '$G1', 'none', null)" "r->>'changed'")/$(( $(LOGN) - L0 ))"
+ok "none 은 회차가 사라졌어도 된다(정리) — 옛 줄을 뺀다" "true/0" "$(psql $H -U postgres -d $DB -At -c "begin; insert into public.ticket_access_lists(ticket_id, user_id, access_type) values ('GONE','$G1','block'); select r->>'changed' from (select public.taam_ticket_access_set('GONE', '$G1', 'none', null) as r) s; select count(*) from public.ticket_access_lists where ticket_id = 'GONE'; rollback;" 2>&1 | tr '\n' '/' | sed 's/\/$//')"
+ok "옛 두 줄(차단+전용)인 회원을 차단으로 → 전용 줄이 지워지고 하나만 남는다(prev block)" "block/true/1" "$(psql $H -U postgres -d $DB -At -c "begin; select (r->>'prev') || '/' || (r->>'changed') from (select public.taam_ticket_access_set('R_both', '$T', 'block', null) as r) s; select count(*) from public.ticket_access_lists where ticket_id = 'R_both' and user_id = '$T'; rollback;" 2>&1 | tr '\n' '/' | sed 's/\/$//')"
+ok "warn: 그 회차의 관리자(manager) · 제한 중(banned) · 살아 있는 패키지의 회차(package)" "[\"manager\"]/[\"banned\"]/[\"package\"]" "$(rpc $SU rollback "public.taam_ticket_access_set('R_all', '$PT', 'block', null)" "(r->'warn')::text")/$(rpc $SU rollback "public.taam_ticket_access_set('G_r1', '$BAN', 'block', null)" "(r->'warn')::text")/$(rpc $SU rollback "public.taam_ticket_access_set('G_pk', '$G1', 'block', null)" "(r->'warn')::text")"
+ok "서버(postgres)가 넣으면 누가 = null" "t" "$(psql $H -U postgres -d $DB -At -c "begin; select public.taam_ticket_access_set('G_r2', '$G2', 'block', null) is not null; select added_by is null from public.ticket_access_lists where ticket_id = 'G_r2' and user_id = '$G2'; rollback;" 2>&1 | tail -1)"
+$PG -c "select public.taam_ticket_access_set('G_r1', '$G1', 'block', '메모-G1'); select public.taam_ticket_access_set('G_r1', '$G2', 'allow', null); select public.taam_ticket_access_set('G_pk', '$G3', 'block', null);" >/dev/null 2>&1
+ok "회차 명단: 회차 정보 · 차단 1 · 전용 1 · 줄의 키 · 패키지 없음" "G_r1|B|2027.05.01|18:00||1|1|이름-G1|메모-G1|t|null" \
+  "$(rpc $SU rollback "public.taam_ticket_access_list('G_r1')" "(r->>'ticket_id') || '|' || (r->>'rest_name') || '|' || (r->>'date') || '|' || (r->>'time') || '|' || (r->>'min_tier') || '|' || jsonb_array_length(r->'block') || '|' || jsonb_array_length(r->'allow') || '|' || (r->'block'->0->>'display_name') || '|' || (r->'block'->0->>'note') || '|' || (r->'block'->0 ?& array['user_id','display_name','phone','email','membership_tier','deleted','is_test','banned','manager','note','added_at','added_by','added_by_name'])::text::char(1) || '|' || (r->'package')::text")"
+ok "회차 명단: 패키지 회차면 패키지(id·이름·회차들) · 없는 회차 TICKET_NOT_FOUND · 줄의 banned·manager 표시" "PKG|패키지G|[\"G_pk\", \"G_pk2\"]/P0001:TICKET_NOT_FOUND/true|true" \
+  "$(rpc $SU rollback "public.taam_ticket_access_list('G_pk')" "(r->'package'->>'id') || '|' || (r->'package'->>'title') || '|' || (r->'package'->'round_ids')::text")/$(rpc $SU rollback "public.taam_ticket_access_list('NOPE')" "r")/$(rpc $SU rollback "public.taam_ticket_access_list('R_all')" "(r->'block'->0->>'manager')")|$(psql $H -U postgres -d $DB -At -c "begin; insert into public.ticket_access_lists(ticket_id, user_id, access_type) values ('G_r2','$BAN','block'); select r->'block'->0->>'banned' from (select public.taam_ticket_access_list('G_r2') as r) s; rollback;" 2>&1 | tail -1)"
+ok "건수: 줄이 있는 회차만 · 고른 회차만 · 활성 제한 수 · 501개 TOO_MANY" "{\"allow\": 1, \"block\": 1}|t|1|3|P0001:TOO_MANY" \
+  "$(rpc $SU rollback "public.taam_ticket_access_counts(null)" "(r->'counts'->'G_r1')::text || '|' || (not (r->'counts' ? 'G_r2'))::text::char(1)")|$(rpc $SU rollback "public.taam_ticket_access_counts(array['G_r1','R_all','NOPE'])" "(select count(*) from jsonb_object_keys(r->'counts')) - 1")|$(rpc $SU rollback "public.taam_ticket_access_counts(array['G_r1'])" "r->>'bans_active'")|$(rpc $SU rollback "public.taam_ticket_access_counts((select array_agg('x' || g) from generate_series(1, 501) g))" "r")"
+echo "── G-3. 통계 · 회원별 · 숨김 대상 · 한 건"
+ok "통계(G_r1 · 전용 명단 1명): 대상 = 탈퇴·슈퍼어드민·테스트 제외 · 보임+숨김 = 대상 · 사유별 합 = 숨김" "t|t|t|1" \
+  "$(rpc $SU rollback "public.taam_ticket_audience_stats('G_r1')" "((r->>'members')::int = (select count(*) from public.profiles p where p.deleted_at is null and p.role <> 'super_admin' and not p.is_test))::text::char(1) || '|' || ((r->>'visible')::int + (r->>'hidden')::int = (r->>'members')::int)::text::char(1) || '|' || ((select sum(v::int) from jsonb_each_text(r->'why') e(k, v)) = (r->>'hidden')::int)::text::char(1) || '|' || (r->>'visible')")"
+ok "통계(G_r1): 사유 = 제한 3(BAN·PB·BT) · 차단 1(G1) · 전용 밖 나머지 — 키 여섯" "3/1/t/allow_other,audience_tier,audience_visit,ban,block,package" \
+  "$(rpc $SU rollback "public.taam_ticket_audience_stats('G_r1')" "(r->'why'->>'ban') || '/' || (r->'why'->>'block') || '/' || ((r->'why'->>'allow_other')::int > 5)::text::char(1) || '/' || (select string_agg(k, ',' order by k) from jsonb_object_keys(r->'why') k)")"
+ok "통계: 패키지 형제(G_pk2)는 package 1 · 없는 회차 TICKET_NOT_FOUND" "1/P0001:TICKET_NOT_FOUND" "$(rpc $SU rollback "public.taam_ticket_audience_stats('G_pk2')" "r->'why'->>'package'")/$(rpc $SU rollback "public.taam_ticket_audience_stats('NOPE')" "r")"
+ok "통계 = 전 회원에 _taam_ticket_hide_why 를 돌린 답(회차 전부)" "" "$(DIFF=""; for r in $(q "select string_agg(id, ' ') from public.ticket_products"); do a=$(rpc $SU rollback "public.taam_ticket_audience_stats('$r')" "(r->>'hidden') || ':' || (r->'why')::text"); b=$(q "select count(*) filter (where w is not null) || ':' || jsonb_build_object('ban', count(*) filter (where w = 'ban'), 'block', count(*) filter (where w = 'block'), 'allow_other', count(*) filter (where w = 'allow_other'), 'audience_tier', count(*) filter (where w = 'audience_tier'), 'audience_visit', count(*) filter (where w = 'audience_visit'), 'package', count(*) filter (where w = 'package'))::text from (select public._taam_ticket_hide_why('$r', p.id) as w from public.profiles p where p.deleted_at is null and p.role <> 'super_admin' and not p.is_test offset 0) s"); [ "$a" = "$b" ] || DIFF="$DIFF $r"; done; echo "$DIFF")"
+ok "회원별(T): 제한 없음 · all 아님 · 앞으로의 숨긴 회차(지난 R_past 는 빠짐)와 사유 · 명단 줄 전부 7(지난 것 · 옛 두 줄 포함 · past 표시)" "null|false|f|block|package|audience_visit|7|t" \
+  "$(rpc $SU rollback "public.taam_member_hidden_tickets('$T')" "(r->'ban')::text || '|' || (r->>'all') || '|' || (exists (select 1 from jsonb_array_elements(r->'rounds') e where e->>'ticket_id' = 'R_past'))::text::char(1) || '|' || (select e->>'why' from jsonb_array_elements(r->'rounds') e where e->>'ticket_id' = 'R_block') || '|' || (select e->>'why' from jsonb_array_elements(r->'rounds') e where e->>'ticket_id' = 'P1a') || '|' || (select e->>'why' from jsonb_array_elements(r->'rounds') e where e->>'ticket_id' = 'R_cV') || '|' || jsonb_array_length(r->'lists') || '|' || (select (e->>'past')::boolean from jsonb_array_elements(r->'lists') e where e->>'ticket_id' = 'R_past')::text::char(1)")"
+ok "회원별(T): rounds(회차:사유) = 앞으로의 회차에 _taam_ticket_hide_why 를 돌린 답 · 키" "$(q "select coalesce(jsonb_agg(tp.id || ':' || public._taam_ticket_hide_why(tp.id, '$T') order by tp.id), '[]'::jsonb)::text from public.ticket_products tp where tp.date >= to_char((now() at time zone 'Asia/Seoul')::date - 1, 'YYYY.MM.DD') and public._taam_ticket_hidden_for(tp.id, '$T')")/t/t" \
+  "$(rpc $SU rollback "public.taam_member_hidden_tickets('$T')" "(select coalesce(jsonb_agg((e->>'ticket_id') || ':' || (e->>'why') order by e->>'ticket_id'), '[]'::jsonb) from jsonb_array_elements(r->'rounds') e)::text || '/' || (r->'rounds'->0 ?& array['ticket_id','rest_name','date','time','status','why','note'])::text::char(1) || '/' || (r->'lists'->0 ?& array['ticket_id','type','note','added_at','added_by_name','rest_name','date','time','past'])::text::char(1)")"
+ok "회원별: 제한 회원 → all · rounds 빈 배열 · ban(사유·기한·활성·누가) / 기한 지난 제한 → active false · all 아님" "true|0|사유-비밀-BAN|true/false|false" \
+  "$(rpc $SU rollback "public.taam_member_hidden_tickets('$BAN')" "(r->>'all') || '|' || jsonb_array_length(r->'rounds') || '|' || (r->'ban'->>'reason') || '|' || (r->'ban'->>'active')")/$(rpc $SU rollback "public.taam_member_hidden_tickets('$BEX')" "(r->'ban'->>'active') || '|' || (r->>'all')")"
+ok "회원별: 제한된 파트너 → partner true · all 아님 · 숨긴 회차는 사유 ban/package / 사라진 회차의 줄도 lists 에(이름 null · past) / 없는 회원 USER_NOT_FOUND / user 키" "true|false|ban|package/t/P0001:USER_NOT_FOUND/t" \
+  "$(rpc $SU rollback "public.taam_member_hidden_tickets('$PB')" "(r->'user'->>'partner') || '|' || (r->>'all') || '|' || (select e->>'why' from jsonb_array_elements(r->'rounds') e where e->>'ticket_id' = 'R_B') || '|' || (select e->>'why' from jsonb_array_elements(r->'rounds') e where e->>'ticket_id' = 'P3a')")/$(psql $H -U postgres -d $DB -At -c "begin; insert into public.ticket_access_lists(ticket_id, user_id, access_type) values ('GONE','$G2','block'); select (e->>'rest_name' is null and (e->>'past')::boolean) from (select public.taam_member_hidden_tickets('$G2') as r) s, jsonb_array_elements(r->'lists') e where e->>'ticket_id' = 'GONE'; rollback;" 2>&1 | tail -1)/$(rpc $SU rollback "public.taam_member_hidden_tickets('$GH')" "r")/$(rpc $SU rollback "public.taam_member_hidden_tickets('$T')" "(r->'user' ?& array['user_id','display_name','phone','email','membership_tier','deleted','is_test','role','partner'])::text::char(1)")"
+ok "숨김 대상 uid: v · tickets = 실제로 있는 회차 수 · 숨긴 회원이 없는 회차·없는 id 는 안 실림 · 201개 TOO_MANY" "1|2|t|f|f/P0001:TOO_MANY/0|{}" \
+  "$(rpc $SU rollback "public.taam_ticket_hidden_uids(array['R_block','R_bad_str','NOPE','R_block'])" "(r->>'v') || '|' || (r->>'tickets') || '|' || (r->'hidden' ? 'R_block')::text::char(1) || '|' || (r->'hidden' ? 'NOPE')::text::char(1) || '|' || (r->'hidden'->'R_block' ? '$M')::text::char(1)")/$(rpc $SU rollback "public.taam_ticket_hidden_uids((select array_agg('x' || g) from generate_series(1, 201) g))" "r")/$(rpc $SU rollback "public.taam_ticket_hidden_uids(null)" "(r->>'tickets') || '|' || (r->'hidden')::text")"
+ok "숨김 대상 uid(R_block): 차단 T + 제한 BAN·BT(제한된 파트너 PB 는 자기 매장이라 빠짐) — 탈퇴 회원·슈퍼어드민 없음" "$(q "select jsonb_agg(x order by x)::text from unnest(array['$T','$BAN','$BT']::uuid[]) x")" "$(rpc $SU rollback "public.taam_ticket_hidden_uids(array['R_block'])" "(r->'hidden'->'R_block')::text")"
+ok "숨김 대상 uid = 회차 전부 × 회원 전부에 _taam_ticket_hidden_for 를 돌린 답(탈퇴·슈퍼어드민 제외)" "$(q "select coalesce(jsonb_object_agg(s.tid, s.uids), '{}'::jsonb)::text from (select tp.id as tid, jsonb_agg(p.id order by p.id) as uids from public.ticket_products tp cross join public.profiles p where p.deleted_at is null and p.role not in ('super_admin', 'superadmin') and public._taam_ticket_hidden_for(tp.id, p.id) group by tp.id) s")" \
+  "$(rpc $SU rollback "public.taam_ticket_hidden_uids((select array_agg(id) from public.ticket_products))" "(r->'hidden')::text")"
+ok "숨김 대상 uid: 아무것도 안 걸린 회차만 물으면 규칙을 부르지 않는다(깨져 있어도 답)" "{}" "$(val "$(psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "begin; delete from public.member_bans; $BRK2 select (public.taam_ticket_hidden_uids(array['R_T','R_M','H_rep'])->'hidden')::text; rollback;" 2>&1)")"
+ok "한 건 확인: 숨김+사유 · 안 숨김 · 없는 회차" "true|block/false|null/true|no_ticket" "$(rpc $SU rollback "public.taam_ticket_hidden_check('R_block', '$T')" "(r->>'hidden') || '|' || (r->>'why')")/$(rpc $SU rollback "public.taam_ticket_hidden_check('R_block', '$M')" "(r->>'hidden') || '|' || (r->'why')::text")/$(rpc $SU rollback "public.taam_ticket_hidden_check('NOPE', '$M')" "(r->>'hidden') || '|' || (r->>'why')")"
+ro(){ val "$($AP -c "begin read only; set local role authenticated; set local taam.uid = '$SU'; select ($1) is not null; rollback;" 2>&1)"; }
+ok "읽는 RPC 일곱은 읽기 전용 트랜잭션에서 돈다" "t/t/t/t/t/t/t" "$(ro "public.taam_member_bans_list()")/$(ro "public.taam_ticket_access_list('G_r1')")/$(ro "public.taam_ticket_access_counts(null)")/$(ro "public.taam_ticket_audience_stats('G_r1')")/$(ro "public.taam_member_hidden_tickets('$T')")/$(ro "public.taam_ticket_hidden_uids(array['G_r1'])")/$(ro "public.taam_ticket_hidden_check('G_r1', '$T')")"
+ok "쓰는 RPC 셋은 volatile(읽기 전용에서 거절 25006)" "25006/25006/25006" "$(st "$($AP -c "begin read only; set local role authenticated; set local taam.uid = '$SU'; select public.taam_member_ban_set('$GX', 'x', null); rollback;" 2>&1)")/$(st "$($AP -c "begin read only; set local role authenticated; set local taam.uid = '$SU'; insert into public.member_bans(user_id) values ('$GX'); select public.taam_member_ban_clear('$GX'); rollback;" 2>&1 | grep -v 'permission denied' ; $AP -c "begin; set local role authenticated; set local taam.uid = '$SU'; select public.taam_member_ban_set('$GX', 'x', null); commit;" >/dev/null 2>&1; $AP -c "begin read only; set local role authenticated; set local taam.uid = '$SU'; select public.taam_member_ban_clear('$GX'); rollback;" 2>&1)")/$(st "$($AP -c "begin read only; set local role authenticated; set local taam.uid = '$SU'; select public.taam_ticket_access_set('G_r2', '$GX', 'block', null); rollback;" 2>&1)")"
+echo "── G-4. 새로고침 신호 · 기록 실패 방향 · 계정 삭제"
+PEND0=$(q "select updated_at from public.ticket_products where id = 'R_pend'")
+$PG -c "update public.ticket_products set updated_at = now() + interval '1 hour' where id = 'R_pend'; update public.ticket_products set updated_at = now() + interval '30 minutes' where id = 'G_r2'" >/dev/null
+J0=$(q "select md5(string_agg((to_jsonb(tp) - 'updated_at')::text, '|' order by tp.id)) from public.ticket_products tp"); U0=$(q "select md5(string_agg(tp.id || tp.updated_at::text, '|' order by tp.id)) from public.ticket_products tp where tp.id <> 'G_r2'")
+ok "제한 해제의 신호: 가장 최근에 바뀐 회차(승인 대기 제외) 하나의 updated_at 만 · 다른 칸·다른 회차 그대로" "1/t/t/t" "$(rpc $SU commit "public.taam_member_ban_clear('$GX')" "r->>'removed'")/$(q "select (updated_at > now() - interval '1 minute' and updated_at < now() + interval '1 minute')::text::char(1) from public.ticket_products where id = 'G_r2'")/$([ "$J0" = "$(q "select md5(string_agg((to_jsonb(tp) - 'updated_at')::text, '|' order by tp.id)) from public.ticket_products tp")" ] && echo t)/$([ "$U0" = "$(q "select md5(string_agg(tp.id || tp.updated_at::text, '|' order by tp.id)) from public.ticket_products tp where tp.id <> 'G_r2'")" ] && echo t)"
+$PG -c "update public.ticket_products set updated_at = '$PEND0' where id = 'R_pend'" >/dev/null
+NT0=$(q "select count(*) from public.notifications"); AB0=$(q "select md5(string_agg(tp.id || ':' || tp.status || ':' || coalesce(tp.approved_by::text, '') || ':' || coalesce(tp.approved_at::text, ''), '|' order by tp.id)) from public.ticket_products tp")
+ok "신호는 라이브 회차 트리거(enforce_ticket_approval · approval_notify)를 지난다 — 슈퍼어드민·서버·service_role 셋 다 성공 · 상태·승인 도장 그대로 · 알림 0" "true/1/1/t/0" \
+  "$(rpc $SU commit "public.taam_ticket_access_set('G_r2', '$G2', 'block', null)" "r->>'changed'")/$(q "select (public.taam_ticket_access_set('G_r2', '$G2', 'none', null)->>'changed')::boolean::int")/$(rpc service commit "public.taam_member_ban_set('$G2', '신호 점검', null)" "(r->>'changed')::boolean::int")/$([ "$AB0" = "$(q "select md5(string_agg(tp.id || ':' || tp.status || ':' || coalesce(tp.approved_by::text, '') || ':' || coalesce(tp.approved_at::text, ''), '|' order by tp.id)) from public.ticket_products tp")" ] && echo t)/$(( $(q "select count(*) from public.notifications") - NT0 ))"
+$PG -c "select public.taam_member_ban_clear('$G2')" >/dev/null 2>&1
+NOUP="create function public._th_noup() returns trigger language plpgsql as \$f\$ begin raise exception 'no update today'; end \$f\$; create trigger zz_noup before update on public.ticket_products for each row execute function public._th_noup();"
+O=$(psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "begin; $NOUP set local taam.uid = '$SU'; set local role authenticated; select (r->>'ok') || '/' || (r->>'changed') from (select public.taam_ticket_access_set('G_r2', '$GX', 'block', null) as r) s; select (r->>'ok') || '/' || (r->>'changed') from (select public.taam_member_ban_set('$GX', 'x', null) as r) s; reset role; select count(*) from public.ticket_access_lists where ticket_id = 'G_r2' and user_id = '$GX'; rollback;" 2>&1)
+ok "신호가 실패해도(회차 갱신이 막힘) 명단·제한 설정은 된다 + 경고" "true/true|true/true|1|2" "$(echo "$O" | grep -v -E 'WARNING|CONTEXT|LOCATION|PL/pgSQL|SQL statement' | tr '\n' '|' | sed 's/|$//')|$(echo "$O" | grep -c 'WARNING:.*화면 새로고침 신호 실패')"
+NOLOG="alter table public.ticket_hide_log rename to ticket_hide_log_x;"
+ok "기록을 못 남기면 제한 걸기·명단 넣기는 실패한다(기록 없는 제한을 만들지 않는다)" "42P01/42P01" "$(st "$(psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "begin; $NOLOG select public.taam_member_ban_set('$GX', 'x', null); rollback;" 2>&1)")/$(st "$(psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "begin; $NOLOG select public.taam_ticket_access_set('G_r2', '$GX', 'block', null); rollback;" 2>&1)")"
+$PG -c "select public.taam_member_ban_set('$GX', '지울 회원', null); select public.taam_ticket_access_set('G_r2', '$GX', 'block', '지울 줄');" >/dev/null 2>&1
+O=$(psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "begin; $NOLOG select r->>'removed' from (select public.taam_member_ban_clear('$GX') as r) s; select r->>'changed' from (select public.taam_ticket_access_set('G_r2', '$GX', 'none', null) as r) s; update public.ticket_products set audience = '{\"mode\":\"conditions\",\"tiers\":[\"M\"]}' where id = 'G_r2' returning id; rollback;" 2>&1)
+ok "기록을 못 남겨도 해제·줄 빼기·회차의 공개 대상 저장은 된다 + 경고 셋" "1|true|G_r2|3" "$(echo "$O" | grep -v -E 'WARNING|CONTEXT|LOCATION|PL/pgSQL|SQL statement' | tr '\n' '|' | sed 's/|$//')|$(echo "$O" | grep -c 'WARNING:.*감사 기록 실패')"
+L0=$(LOGN)
+ok "계정 삭제(auth.users 삭제 → 제한·명단 줄 연쇄 삭제)가 된다 · 기록 2줄(누가 = null)" "0/0/2/ban_clear,list_remove/2" "$($PG -c "delete from auth.users where id = '$GX'" >/dev/null 2>&1; q "select count(*) from public.member_bans where user_id = '$GX'")/$(q "select count(*) from public.ticket_access_lists where user_id = '$GX'")/$(( $(LOGN) - L0 ))/$(q "select string_agg(action, ',' order by action) from (select * from public.ticket_hide_log order by id desc limit 2) s")/$(q "select count(*) from (select * from public.ticket_hide_log order by id desc limit 2) s where actor is null and user_id = '$GX'")"
+ok "계정 삭제는 기록 표가 고장 나 있어도 된다" "0" "$(psql $H -U postgres -d $DB -At -c "begin; $NOLOG delete from auth.users where id = '$G3'; select count(*) from auth.users where id = '$G3'; rollback;" 2>&1 | tail -1)"
+L0=$(LOGN)
+ok "회차의 공개 대상 저장(슈퍼어드민의 직접 UPDATE — 종전 화면)이 기록된다: audience_set · 누가 · 옛값·새값 / 값이 같으면 기록 없음 / 다른 칸 저장은 기록 없음" "1|audience_set|$SU|G_r2|null|conditions/0/0" \
+  "$(psql $H -U postgres -d $DB -At -c "begin; set local taam.uid = '$SU'; update public.ticket_products set audience = '{\"mode\":\"conditions\",\"tiers\":[\"M\"]}' where id = 'G_r2'; commit;" >/dev/null 2>&1; q "select ($(LOGN) - $L0) || '|' || action || '|' || actor || '|' || ticket_id || '|' || (detail->'old')::text || '|' || (detail->'new'->>'mode') from public.ticket_hide_log order by id desc limit 1")/$(L1=$(LOGN); $PG -c "update public.ticket_products set audience = '{\"mode\":\"conditions\",\"tiers\":[\"M\"]}' where id = 'G_r2'" >/dev/null; echo $(( $(LOGN) - L1 )))/$(L1=$(LOGN); $PG -c "update public.ticket_products set rest_name = 'B' where id = 'G_r2'" >/dev/null; echo $(( $(LOGN) - L1 )))"
+$PG -c "update public.ticket_products set audience = null where id = 'G_r2'" >/dev/null
+ok "기록의 action 은 정해진 일곱 가지뿐(제약)" "23514" "$(st "$(psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "insert into public.ticket_hide_log(action) values ('other')" 2>&1)")"
+ok "표 제약: 명단 메모 201자 · 제한 사유 201자는 서버 호출이어도 못 넣는다" "23514/23514" "$(st "$(psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "insert into public.ticket_access_lists(ticket_id, user_id, access_type, note) values ('G_r2','$G2','block', repeat('가', 201))" 2>&1)")/$(st "$(psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "insert into public.member_bans(user_id, reason) values ('$G2', repeat('가', 201))" 2>&1)")"
+
+echo "── H. 기대는 것들 — 취소표 수신자 · 인원수 · 재구매 해제 대상"
+rest(){ # rest <회차> — 취소표 이벤트를 하나 넣고 수신자(member_ids)를 받는다(되돌린다)
+  psql $H -U postgres -d $DB -At -c "begin; insert into public.ticket_restock_events(ticket_product_id) values ('$1'); select (r->'rows'->0->'member_ids')::text from (select public.taam_ticket_restock_process(5) as r) s; rollback;" 2>&1 | tail -1; }
+RS=$(rest R_block)
+ok "취소표(R_block): 차단 T · 제한 BAN·BT 는 안 받는다 · M·REG 는 받는다 · 제한된 파트너 PB 는 자기 매장이라 받는다" "f/f/f/t/t/t" "$(q "select ('$RS'::jsonb ? '$T')::text::char(1) || '/' || ('$RS'::jsonb ? '$BAN')::text::char(1) || '/' || ('$RS'::jsonb ? '$BT')::text::char(1) || '/' || ('$RS'::jsonb ? '$M')::text::char(1) || '/' || ('$RS'::jsonb ? '$REG')::text::char(1) || '/' || ('$RS'::jsonb ? '$PB')::text::char(1)")"
+RS=$(rest R_allow)
+ok "취소표(R_allow · 전용 명단): 명단의 T 만(+ 그 매장 파트너) — 명단 밖 M 은 안 받는다" "t/f/t" "$(q "select ('$RS'::jsonb ? '$T')::text::char(1) || '/' || ('$RS'::jsonb ? '$M')::text::char(1) || '/' || ('$RS'::jsonb ? '$PT')::text::char(1)")"
+RS=$(rest R_M)
+ok "취소표(R_M · M 전용): 등급 단계가 살아 있다 — T 는 안 받고 M 은 받는다(포장 = 등급 포함)" "f/t" "$(q "select ('$RS'::jsonb ? '$T')::text::char(1) || '/' || ('$RS'::jsonb ? '$M')::text::char(1)")"
+ok "인원수(R_block · 슈퍼어드민): 프로필(슈퍼어드민 제외) − 차단 T − 제한 BAN·BT" "$(q "select count(*) - 3 from public.profiles where role <> 'super_admin'")" "$(val "$(ses $SU rollback "select public.taam_ticket_audience_count('R_block')")")"
+# 재구매 해제 대상: H_rep(2027.02.20 · A 매장 90일) — 2027.01.10 에 A 매장 방문 예정인 회원 셋
+$PG >/dev/null <<SQL
+insert into public.ticket_products(id, rest_id, rest_name, date, time, repurchase_open) values ('H_prev','$RA','A','2027.01.10','18:00', false);
+insert into public.tickets(user_id, restaurant_id, ticket_product_id, reservation_date, status, purchase_id) values
+ ('$M','$RA','H_prev','2027-01-10','active','INV-h-m'), ('$G1','$RA','H_prev','2027-01-10','active','INV-h-g1'), ('$G2','$RA','H_prev','2027-01-10','active','INV-h-g2');
+update public.ticket_products set repurchase_open = true where id = 'H_rep';
+select public.taam_ticket_access_set('H_rep', '$G1', 'block', null);
+SQL
+ok "재구매 해제 대상(H_rep): 차단된 G1 은 빠지고 M·G2 만(슈퍼어드민 호출)" "$(q "select string_agg(x::text, ',' order by x) from unnest(array['$M','$G2']::uuid[]) x")" "$(val "$(ses $SU rollback "select string_agg(user_id::text, ',' order by user_id) from public.taam_repurchase_release_targets('H_rep')")")"
+ok "재구매 해제 대상: 이용 제한을 걸면 그 회원도 빠진다 · 회원이 부르면 종전대로 거절" "$G2/42501" "$(psql $H -U postgres -d $DB -At -c "begin; insert into public.member_bans(user_id, reason) values ('$M','x'); select string_agg(user_id::text, ',' order by user_id) from public.taam_repurchase_release_targets('H_rep'); rollback;" 2>&1 | tail -1)/$(st "$(ses $T rollback "select count(*) from public.taam_repurchase_release_targets('H_rep')")")"
+ok "매일 크론(taam_notify_repurchase_released · postgres): 알림은 M·G2 에게만 — 숨긴 G1 에게는 안 간다" "2/0" "$(psql $H -U postgres -d $DB -At -c "begin; select public.taam_notify_repurchase_released(); select count(*) from public.notifications where type = 'repurchase_released' and user_id = '$G1'; rollback;" 2>&1 | tr '\n' '/' | sed 's/\/$//')"
+
+echo "── I. 확인 표 · 개인 자료"
+ok "세 번째 실행(자료가 쌓인 뒤) — 성공 · ❌ 0 · ⚠ 0 · ✅ 14줄 + 정보 5줄" "0/0/0/14/19" "$(mig $OUT/run3.txt)/$(grep -c '❌' $OUT/run3.txt)/$(grep -c '⚠' $OUT/run3.txt)/$(grep -c '✅' $OUT/run3.txt)/$(grep -c -E '^ (①|②|③|④|⑤|⑥|⑦|⑧|⑨|⑩|⑪|⑫|⑬|⑭|⑮|⑯)' $OUT/run3.txt)"
+ok "정보 줄 — 차단·전용·활성 제한·조건 회차·살아 있는 패키지 수가 표의 실제 값" "$(q "select (select count(*) from public.ticket_access_lists where access_type='block') || '/' || (select count(*) from public.ticket_access_lists where access_type='allow') || '/' || (select count(*) from public.member_bans where until is null or until >= (now() at time zone 'Asia/Seoul')::date) || '/' || (select count(*) from public.ticket_products where audience->>'mode' = 'conditions') || '/' || (select count(*) from public.ticket_packages where status = 'active')")" \
+  "$(grep '⑫' $OUT/run3.txt | sed -E 's/.*\| *//')/$(grep '⑬' $OUT/run3.txt | sed -E 's/.*\| *//')/$(grep '⑭' $OUT/run3.txt | sed -E 's/.*\| *//')/$(grep '⑮' $OUT/run3.txt | sed -E 's/.*\| *//')/$(grep '⑯' $OUT/run3.txt | sed -E 's/.*\| *//')"
+ok "실행 출력 어디에도 이름·전화·이메일·사유·uid 가 없다(공개 로그)" "0" "$(cat $OUT/run1.txt $OUT/run2.txt $OUT/run3.txt $OUT/unk.txt | grep -c -E '이름-|010-9000|th\.example|사유-비밀|a0000000-0000-4000')"
+ok "설치 뒤에도 자료는 그대로(명단·제한·기록 건수가 실행 전후 같다)" "t" "$([ "$(q "select (select count(*) from public.ticket_access_lists) || '/' || (select count(*) from public.member_bans) || '/' || (select count(*) from public.ticket_hide_log)")" = "$(mig $OUT/run4.txt >/dev/null; q "select (select count(*) from public.ticket_access_lists) || '/' || (select count(*) from public.member_bans) || '/' || (select count(*) from public.ticket_hide_log)")" ] && echo t)"
+# 확인 표만 떼어 — 일부러 깨뜨린 설치에서 ❌ 가 나오는가
+sed -n '/^with fn_rule(sig) as (values/,$p' $MIG > $OUT/check.sql
+chk(){ psql -h /tmp -X -U postgres -d $DB -At -c "begin; $1" -f $OUT/check.sql -c "rollback;" 2>&1; }
+ok "확인 표만 다시 — 멀쩡한 설치는 ❌ 0" "0" "$(chk "" | grep -c '❌')"
+ok "깨진 설치: 가드 트리거를 지우면 ③ 이 ❌" "1" "$(chk "drop trigger trg_taam_guard_ticket_seeable on public.tickets;" | grep '③' | grep -c '❌')"
+ok "깨진 설치: 가드를 꺼 두면(disable) ③ 이 ❌" "1" "$(chk "alter table public.tickets disable trigger trg_taam_guard_ticket_seeable;" | grep '③' | grep -c '❌')"
+ok "깨진 설치: 규칙 함수를 회원에게 열면 ④-a 가 ❌(이름을 말한다)" "1" "$(chk "grant execute on function public._taam_ticket_rule_why(text, uuid, boolean) to authenticated;" | grep '④-a' | grep -c '❌ public._taam_ticket_rule_why')"
+ok "깨진 설치: 옛 정책이 남으면 ⑤ 가 ❌ · 회원에게 쓰기 권한이 생기면 ⑥ 이 ❌ · note 칸을 열면 ⑥ 이 ❌" "1/1/1" "$(chk "create policy mb_read on public.member_bans for select to authenticated using (user_id = auth.uid());" | grep '⑤' | grep -c '❌')/$(chk "grant insert on public.member_bans to authenticated;" | grep '⑥' | grep -c '❌')/$(chk "grant select (note) on public.ticket_access_lists to authenticated;" | grep '⑥' | grep -c '❌')"
+ok "깨진 설치: 관리 RPC 를 비로그인에게 열면 ④-b 가 ❌ · 기록 트리거를 지우면 ⑦ 이 ❌" "1/1" "$(chk "grant execute on function public.taam_member_bans_list() to anon;" | grep '④-b' | grep -c '❌')/$(chk "drop trigger trg_taam_tal_log on public.ticket_access_lists;" | grep '⑦' | grep -c '❌')"
+ok "방문 판정 원본이 바뀌면 ⑨ 가 ⚠(❌ 아님)" "1/0" "$(chk "create or replace function public.taam_visit_tier(p_user uuid, p_restaurant text) returns text language sql stable as \$f\$ select 'first'::text \$f\$;" | grep '⑨' | grep -c '⚠')/$(chk "create or replace function public.taam_visit_tier(p_user uuid, p_restaurant text) returns text language sql stable as \$f\$ select 'first'::text \$f\$;" | grep -c '❌')"
+
+rm -rf "$OUT"
+# 이 스크립트가 만든 DB 셋을 지운다(TH_KEEP=1 이면 남긴다 — 실패를 손으로 볼 때)
+if [ -z "${TH_KEEP:-}" ]; then for d in $DB $DBU $DBB; do psql $H -U postgres -d postgres -c "drop database if exists $d" >/dev/null 2>&1; done; fi
+echo
+if [ $FAIL = 0 ]; then echo "ALL OK ($N)"; else echo "FAILED $FAIL / $N"; fi
+exit $FAIL
