@@ -12,7 +12,7 @@ const { chromium } = require('playwright-core');
     const ms = document.getElementById('mainScreen'); if (ms) ms.style.display='block';
     ['splash','checkinModal','magSheet'].forEach(id=>{const e=document.getElementById(id); if(e) e.style.display='none';});
     window._currentRole = 'superadmin';
-    r.fns = ['mbSetSeg','acUnban','acBanPick','acEditRule','acAddRestRule','_acRenderAccess','_acLoadAccess']
+    r.fns = ['mbSetSeg','mhidOpen','acToggleOld','acEditRule','acAddRestRule','_acRenderAccess','_acLoadAccess']   // 2026-11-20 prompt 사슬(acUnban·acBanPick) → 이용 제한 팝업 mhidOpen
       .map(n => n + '=' + (typeof window[n]));
     // 접근 제어 렌더 — SQL 이 아직 없는 DB 를 흉내
     window._mbRows = [{id:'u1', display_name:'김도윤', phone:'010-1111-2222'}];
