@@ -47,6 +47,10 @@
 --      승인 대기(pending) 회차는 싣지 않는다(수정 1차 — 그 회차를 못 읽는 회원·파트너에게 id 를 주면 미승인 업로드가 있다는 것이 샌다).
 --   G. 관리 RPC(슈퍼어드민 · SQL Editor · service_role — _taam_fee_caller_ok): 이용 제한 설정·해제·목록 · 명단 설정·목록·건수 ·
 --      공개 대상 통계 · 회원별 숨긴 티켓 · 회차별 숨김 대상 uid(오픈 알림 제외용) · 한 건 확인.
+--      🆕 수정 3차: 승인 대기(pending) 회차에는 명단(차단·전용)을 못 만든다(TICKET_PENDING · 빼기는 된다) — 명단 줄은 옛 함수
+--        ticket_ids_with_allowlist() · user_can_see_ticket() · 회원 자기 전용 줄로 로그인 회원 누구에게나 회차 id 를 알려,
+--        미승인 업로드가 있다는 것과 올린 시각이 샜다(수정 1차 R5 와 같은 샘). 확인 표 ⑲ 가 남은 줄을 센다.
+--        통계에 managers(그 회차 관리자 수 — 늘 보인다) · 한 건 확인에 manager 를 더했다(첫 전용 회원 확인창의 수).
 --   H. 재구매 해제 알림 대상(taam_repurchase_release_targets)에서 숨긴 회원을 뺀다(본문 md5 7bdbb0c17399441d7c6e1af121e400f5 일 때만 한 줄 덧댐).
 --   H-2. 🆕 수정 1차 — 파트너 「예약 · 회원 조회」의 방문 수도 같은 셈(운영자 답 ④ 「같은 수를 보여 주는 곳이 있으면 거기에도 똑같이」):
 --      taam_partner_member 의 stats.visits = _taam_visit_count_raw · cancels 는 방문으로 센 줄을 뺀다 ·
@@ -760,6 +764,13 @@ begin
     if p_ticket_id is null or not exists (select 1 from public.ticket_products tp where tp.id = p_ticket_id) then
       raise exception 'TICKET_NOT_FOUND: 회차를 찾을 수 없습니다' using errcode = 'P0001';
     end if;
+    -- 🆕 수정 3차: 승인 대기(pending) 회차에는 명단을 못 만든다(빼기 'none' 은 된다).
+    --   명단 줄은 옛 함수 ticket_ids_with_allowlist() · user_can_see_ticket() · 회원 자기 전용 줄(tal_read_v2)로 로그인 회원 누구에게나
+    --   회차 id 를 알린다 — 그 회차를 못 읽는 회원·남의 매장 파트너에게 미승인 업로드가 있다는 것과 올린 시각(id = Date.now())이 샌다
+    --   (수정 1차 R5 가 taam_my_hidden_tickets 에서 막은 것과 같은 샘). 명단은 게시 승인 뒤에 만든다.
+    if exists (select 1 from public.ticket_products tp where tp.id = p_ticket_id and lower(coalesce(tp.status, '')) = 'pending') then
+      raise exception 'TICKET_PENDING: 승인 대기 회차에는 명단을 만들 수 없습니다 — 게시 승인 뒤에 만드세요' using errcode = 'P0001';
+    end if;
     select p.role into v_role from public.profiles p where p.id = p_user;
     if not found then raise exception 'USER_NOT_FOUND: 회원을 찾을 수 없습니다' using errcode = 'P0001'; end if;
     if coalesce(v_role, '') in ('super_admin', 'superadmin') then
@@ -885,16 +896,19 @@ begin
 end $$;
 
 -- G-7. 한 회차가 몇 명에게 보이고 몇 명에게 숨겨지나(사유별) — 탈퇴·슈퍼어드민·테스트 계정 제외
+--   🆕 수정 3차: managers = 그 중 이 회차의 관리자(그 매장 승인 파트너) 수 — 규칙 단계 ② 라 어떤 명단·조건에도 늘 보인다.
+--     「첫 전용 회원을 넣으면 몇 명에게서 숨겨지나」 = visible − managers − (고른 회원이 지금 보이고 이 셈에 드는 회원이면 1).
 create or replace function public.taam_ticket_audience_stats(p_ticket_id text)
 returns jsonb language plpgsql stable security definer set search_path = public as $$
-declare v_all int; v_hid int; v_ban int; v_block int; v_allow int; v_at int; v_av int; v_pkg int;
+declare v_all int; v_hid int; v_ban int; v_block int; v_allow int; v_at int; v_av int; v_pkg int; v_mgr int;
 begin
   if not public._taam_fee_caller_ok() then raise exception 'FORBIDDEN' using errcode = '42501'; end if;
   if p_ticket_id is null or not exists (select 1 from public.ticket_products tp where tp.id = p_ticket_id) then
     raise exception 'TICKET_NOT_FOUND: 회차를 찾을 수 없습니다' using errcode = 'P0001';
   end if;
   with s as materialized (
-    select public._taam_ticket_hide_why(p_ticket_id, p.id) as w
+    select public._taam_ticket_hide_why(p_ticket_id, p.id) as w,
+           coalesce(public.taam_can_manage_ticket_as(p_ticket_id, p.id), false) as mgr
       from public.profiles p
      where p.deleted_at is null
        and coalesce(p.role, '') not in ('super_admin', 'superadmin')
@@ -902,10 +916,11 @@ begin
   )
   select count(*), count(*) filter (where w is not null),
          count(*) filter (where w = 'ban'), count(*) filter (where w = 'block'), count(*) filter (where w = 'allow_other'),
-         count(*) filter (where w = 'audience_tier'), count(*) filter (where w = 'audience_visit'), count(*) filter (where w = 'package')
-    into v_all, v_hid, v_ban, v_block, v_allow, v_at, v_av, v_pkg
+         count(*) filter (where w = 'audience_tier'), count(*) filter (where w = 'audience_visit'), count(*) filter (where w = 'package'),
+         count(*) filter (where mgr and w is null)
+    into v_all, v_hid, v_ban, v_block, v_allow, v_at, v_av, v_pkg, v_mgr
     from s;
-  return jsonb_build_object('ticket_id', p_ticket_id, 'members', v_all, 'visible', v_all - v_hid, 'hidden', v_hid,
+  return jsonb_build_object('ticket_id', p_ticket_id, 'members', v_all, 'visible', v_all - v_hid, 'hidden', v_hid, 'managers', coalesce(v_mgr, 0),
     'why', jsonb_build_object('ban', v_ban, 'block', v_block, 'allow_other', v_allow,
                               'audience_tier', v_at, 'audience_visit', v_av, 'package', v_pkg));
 end $$;
@@ -1024,7 +1039,9 @@ declare v_why text;
 begin
   if not public._taam_fee_caller_ok() then raise exception 'FORBIDDEN' using errcode = '42501'; end if;
   v_why := public._taam_ticket_hide_why(p_ticket_id, p_user);
-  return jsonb_build_object('hidden', v_why is not null, 'why', v_why);
+  -- 🆕 수정 3차: manager — 이 회차의 관리자(규칙 단계 ②)라 명단·조건과 무관하게 늘 보인다(첫 전용 회원 확인창이 수를 셀 때 뺀다)
+  return jsonb_build_object('hidden', v_why is not null, 'why', v_why,
+                            'manager', coalesce(public.taam_can_manage_ticket_as(p_ticket_id, p_user), false));
 end $$;
 
 -- ── 감사 기록 — 누가·언제는 서버가 적는다 ──────────────────────────────────────────────
@@ -1494,4 +1511,10 @@ select '⑭ 활성 이용 제한 수(정보)',
 union all
 select '⑮ 공개 대상 조건이 걸린 회차 수(정보)', (select count(*)::text from public.ticket_products where audience->>'mode' = 'conditions')
 union all
-select '⑯ 살아 있는 패키지 수(정보)', (select count(*)::text from public.ticket_packages where status = 'active');
+select '⑯ 살아 있는 패키지 수(정보)', (select count(*)::text from public.ticket_packages where status = 'active')
+union all
+select '⑲ 승인 대기 회차에 걸린 명단 줄 수(정보 · 수정 3차 — 0 이어야: 있으면 옛 함수 ticket_ids_with_allowlist 로 미승인 회차 id 가 로그인 회원에게 보인다)',
+       (select case when count(*) = 0 then '0'
+                    else '⚠ ' || count(*) || '줄 — 그 회차를 승인하거나 명단을 빼세요(taam_ticket_access_set … ''none'')' end
+          from public.ticket_access_lists l join public.ticket_products tp on tp.id = l.ticket_id
+         where lower(coalesce(tp.status, '')) = 'pending');
