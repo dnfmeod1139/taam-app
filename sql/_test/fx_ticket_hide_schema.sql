@@ -23,6 +23,7 @@ create or replace function auth.uid() returns uuid language sql stable as $$ sel
 
 create table public.profiles (
   id uuid primary key, display_name text, phone text, email text, role text default 'member',
+  membership_deposit_balance bigint not null default 0, general_deposit_balance bigint not null default 0,
   membership_tier text, membership_expires_at timestamptz, guest_expires_at timestamptz,
   deleted_at timestamptz, notif_prefs jsonb not null default '{}'::jsonb, is_test boolean not null default false,
   created_at timestamptz default now());
@@ -63,7 +64,23 @@ create table public.reservation_requests (
 create table public.kashikiri_charges (id uuid primary key default gen_random_uuid(), link_invite boolean, status text, refund_krw bigint);
 -- 2026-11-21 수정 1차: 카드 확정 폴백의 주문 표 · 파트너 조회(taam_partner_member · _reservations · _taam_pt_row)가 읽는 표
 create table public.payment_orders (
-  order_id text primary key, user_id uuid, purpose text, amount bigint, currency text, status text default 'pending', metadata jsonb, created_at timestamptz default now());
+  order_id text primary key, user_id uuid, purpose text, amount bigint, currency text, status text default 'pending', metadata jsonb, created_at timestamptz default now(),
+  settle_krw bigint, fail_reason text, payment_key text, method text, receipt_url text, approved_at timestamptz, fx_rate numeric, updated_at timestamptz default now());
+-- 2026-11-21 수정 2차: 패키지 묶음(taam_package_start 가 넣는다 · 라이브 칸 그대로) · 대관 게스트 시트(taam_kashikiri_import_teams 가 쓰는 칸)
+create table public.ticket_package_orders (
+  id text primary key, package_id text, user_id uuid, pax int, status text default 'hold', purchase_ids text[], items jsonb default '[]'::jsonb,
+  total bigint default 0, deposit_used bigint default 0, card_paid bigint default 0, order_id text, paid_at timestamptz, cancelled_at timestamptz,
+  cancel jsonb, card_refund jsonb, fail_reason text, expires_at timestamptz default (now() + interval '20 minutes'),
+  created_at timestamptz default now(), updated_at timestamptz default now());
+create table public.kashikiri_events (
+  id uuid primary key default gen_random_uuid(), venue_id text, venue_name text, event_date date, ticket_product_id text, total_pax int default 0,
+  status text default 'draft', updated_at timestamptz default now());
+create table public.kashikiri_teams (
+  id uuid primary key default gen_random_uuid(), event_id uuid, seq int default 1, host_user_id uuid, host_label text, pax int default 1, ticket_id text,
+  created_at timestamptz default now());
+create table public.kashikiri_guests (
+  id uuid primary key default gen_random_uuid(), team_id uuid, seq int default 1, display_name text, user_id uuid, is_host boolean default false,
+  visit_count int default 0, created_at timestamptz default now());
 create table public.reservation_invites (
   id uuid primary key default gen_random_uuid(), invitee_user_id uuid, restaurant_id text, status text, visit_date text, visit_time text,
   pax int, total_amount int, created_at timestamptz default now(), paid_at timestamptz, cancelled_at timestamptz);

@@ -36,7 +36,10 @@
 --      🆕 수정 1차: 회원 구매 행(PAY)이 **홀드에서 확정으로** 바뀔 때(UPDATE)도 본다 — 홀드의 created_at 은 회원이 쓸 수 있어(미래 시각·1분마다 새로)
 --        5분 정리가 그 홀드를 안 풀므로, 제한·차단 뒤에도 몇 시간·며칠 뒤 확정할 수 있었다. 예치금 확정은 한 트랜잭션이라 통째로 롤백,
 --        카드(toss-confirm·billing-charge)는 UPDATE 실패 → INSERT 폴백도 거절 → 기존 seat_lost(예치금 환원·카드 취소).
---        패키지 카드 확정(서버 · taam.pkg_confirm)은 보지 않는다 — Edge 가 이 거절을 「애매」로 읽어 카드 돈이 확인 대기로 묶인다(묶음 20분 상한이 따로 있다).
+--        패키지 카드 확정(서버 · taam.pkg_confirm)은 보지 않는다 — Edge 가 이 거절을 「애매」로 읽어 카드 돈이 확인 대기로 묶인다.
+--        🆕 수정 2차: 그 대신 카드 돈이 움직이기 전 두 입구에서 본다 — 묶음 등록(ticket_package_orders INSERT · taam_package_start)과
+--        카드 주문(payment_orders INSERT purpose package_topup · taam_package_order_prepare). 제한 전에 잡아 둔 패키지 홀드도 여기서 막힌다.
+--        남는 틈: 카드 주문 뒤 결제창이 떠 있는 몇 분 사이에 건 제한은 그 승인을 막지 않는다(단일 티켓은 확정에서 막혀 자동 취소된다).
 --      운영 행(INV-/INVH-/LINK-/MAN-/KSK-)·그 밖의 UPDATE(취소·출석·인원·시간)는 보지 않는다 — 어드민이 그 회원을 위해 하는 일은 명시적 예외다.
 --      싼 앞 검사(색인 3번)로 「숨길 까닭」이 하나도 없으면 규칙 함수를 부르지 않는다. 앞 검사가 고장 나면 통과(구매 전체를 세우지 않는다),
 --      까닭이 있는데 규칙 함수가 고장 나면 막는다(숨김을 건 회원·회차만 영향).
@@ -57,6 +60,7 @@
 --   · 아무 제한도 없는 회원이 보는 것·사는 것은 하나도 안 바뀐다(가드는 까닭이 없으면 규칙 함수를 부르지도 않는다).
 --   · 이미 가진 좌석(확정·취소·환불·출석)은 그대로 — 홀드 → 확정 말고는 UPDATE 를 보지 않는다.
 --     제한 전에 잡은 홀드는 확정되지 않는다(확정 순간 다시 본다 · 수정 1차 — 종전 「5분 안에 확정된다」는 지켜지지 않는 약속이었다).
+--     패키지는 확정 대신 묶음 등록 · 카드 주문에서 다시 본다(수정 2차 — 카드 주문 뒤 결제창 몇 분 사이에 건 제한만 못 막는다).
 --   · taam_visit_tier · taam_is_banned · taam_can_manage_ticket_as · can_manage_ticket_access ·
 --     taam_ticket_audience_count · user_can_see_ticket · ticket_ids_with_allowlist 본문은 건드리지 않는다. Edge 변경 없음.
 --     taam_visit_count 는 셈(방문 후 반환 포함)을 _taam_visit_count_raw 로 옮기고, 호출자 검사의 NULL 구멍(비로그인이 auth.uid() null 로
@@ -97,7 +101,7 @@ begin
   foreach r in array array[
       'public.ticket_products', 'public.tickets', 'public.profiles', 'public.admin_grants',
       'public.ticket_access_lists', 'public.member_bans', 'public.visit_tier_rules',
-      'public.ticket_packages', 'public.ticket_package_rounds', 'public.reservation_requests', 'public.payment_orders'] loop
+      'public.ticket_packages', 'public.ticket_package_rounds', 'public.ticket_package_orders', 'public.reservation_requests', 'public.payment_orders'] loop
     if to_regclass(r) is null then v_miss := v_miss || ('표 ' || r); end if;
   end loop;
   for c in
@@ -111,7 +115,9 @@ begin
       ('member_bans','until'), ('member_bans','banned_by'), ('ticket_access_lists','added_by'), ('ticket_access_lists','added_at'),
       ('ticket_packages','status'), ('ticket_package_rounds','package_id'), ('admin_grants','status'),
       ('reservation_requests','venue_id'), ('reservation_requests','visit_status'),
-      ('payment_orders','order_id'), ('payment_orders','user_id'), ('payment_orders','purpose')) as x(t, c)
+      ('payment_orders','order_id'), ('payment_orders','user_id'), ('payment_orders','purpose'), ('payment_orders','metadata'), ('payment_orders','status'),
+      ('ticket_package_orders','id'), ('ticket_package_orders','user_id'), ('ticket_package_orders','package_id'),
+      ('ticket_package_orders','purchase_ids'), ('ticket_package_orders','status')) as x(t, c)
      where not exists (select 1 from information_schema.columns k
                         where k.table_schema = 'public' and k.table_name = x.t and k.column_name = x.c)
   loop
@@ -403,7 +409,8 @@ begin
     if lower(coalesce(new.status, '')) in ('hold', 'cancelled', 'canceled', 'expired', 'failed') then return new; end if;
     if upper(left(coalesce(new.purchase_id, ''), 3)) <> 'PAY' then return new; end if;
     -- 패키지 카드 확정(서버 · 묶음 확정 함수 안)은 보지 않는다 — Edge(toss-package-pay)가 이 거절을 「애매」로 읽어 카드 돈이 확인 대기로 묶인다.
-    --   패키지 홀드는 INSERT 때 이미 막혔고(숨긴 회원은 못 잡는다) 묶음은 20분 상한이 따로 있다. 회원 세션의 예치금 확정은 본다(통째로 롤백).
+    --   대신 카드 돈이 움직이기 전의 두 입구 — 묶음 등록 · 카드 주문 — 에서 본다(아래 E-2 · 수정 2차: 제한 전에 잡은 홀드도 거기서 막힌다).
+    --   회원 세션의 예치금 확정은 여기서 본다(통째로 롤백).
     if v_uid is null and coalesce(current_setting('taam.pkg_confirm', true), '') <> '' then return new; end if;
   else
     -- ① 새 회원 구매 행 — purchase_id 가 PAY 로 시작(대소문자 무관: PAYH- 홀드 · PAYC- 카드 확정 폴백)
@@ -471,6 +478,102 @@ drop trigger if exists trg_taam_guard_ticket_seeable on public.tickets;
 create trigger trg_taam_guard_ticket_seeable
   before insert or update of status on public.tickets
   for each row execute function public.taam_guard_ticket_seeable();
+
+-- ── E-2. 패키지 — 묶음 등록 · 카드 주문 때 다시 본다 (수정 2차) ─────────────────────────────────
+--   위 가드는 패키지 카드 확정(서버 · taam.pkg_confirm)을 보지 않는다 — Edge(toss-package-pay)가 확정 거절을 「애매」로 읽어 카드 돈이
+--   확인 대기로 묶이기 때문이다. 그런데 제한 **전에** 잡아 둔 패키지 홀드는 created_at 을 회원이 쓸 수 있어 5분 정리에 안 풀리고,
+--   묶음 등록(taam_package_start · 회원 세션)·카드 주문(taam_package_order_prepare · Edge)은 숨김을 안 봐서 제한 뒤에도 카드로 살 수 있었다(수정 2차 S1).
+--   → 카드 돈이 움직이기 **전**의 두 입구에서 본다: 묶음 줄(ticket_package_orders INSERT) · 카드 주문 줄(payment_orders INSERT · purpose package_topup).
+--     라이브 함수 본문은 건드리지 않는다(트리거로 덧댄다). 예치금만으로 끝나는 묶음은 회원 세션의 확정이라 위 가드가 본다.
+--   남는 틈(알고 둔 것): 카드 주문을 만든 뒤 결제창이 떠 있는 몇 분 사이에 건 제한은 그 승인을 막지 않는다(확정에서 거절하면 위 「애매」).
+--   판정은 위 가드와 같다 — 행 주인 · 묶음의 홀드 회차 + 패키지 회차 · 싼 앞 검사(고장 나면 통과) → 규칙(고장 나면 막는다).
+create or replace function public._taam_th_rounds_blocked(p_rounds text[], p_user uuid)
+returns boolean language plpgsql stable security definer set search_path = public as $$
+declare v_reason boolean := false; v_r text; v_ok boolean;
+begin
+  if p_user is null or coalesce(cardinality(p_rounds), 0) = 0 then return false; end if;
+  begin
+    v_reason := exists (select 1 from public.member_bans b where b.user_id = p_user)
+             or exists (select 1 from public.ticket_access_lists l
+                         where l.ticket_id = any(p_rounds) and (l.access_type = 'allow' or l.user_id = p_user))
+             or exists (select 1 from public.ticket_products tp
+                         where tp.id = any(p_rounds) and tp.audience->>'mode' = 'conditions');
+  exception when others then
+    raise warning '[ticket_hide] 패키지 가드 앞 검사 실패 — 통과시킨다: % %', sqlstate, sqlerrm;
+    return false;
+  end;
+  if not coalesce(v_reason, false) then return false; end if;
+  foreach v_r in array p_rounds loop
+    if coalesce(v_r, '') = '' or not exists (select 1 from public.ticket_products tp where tp.id = v_r) then continue; end if;
+    begin
+      v_ok := coalesce(public._taam_ticket_rule(v_r, p_user, false), false);
+    exception when others then
+      raise warning '[ticket_hide] 패키지 가드 규칙 판정 실패 — 막는다: % %', sqlstate, sqlerrm;
+      v_ok := false;
+    end;
+    if not v_ok then return true; end if;
+  end loop;
+  return false;
+end $$;
+
+-- 묶음의 회차 = 홀드들의 회차 ∪ 그 패키지의 회차(어느 쪽이 비어도 다른 쪽으로 판정)
+create or replace function public._taam_th_group_rounds(p_pids text[], p_package text)
+returns text[] language plpgsql stable security definer set search_path = public as $$
+declare v text[];
+begin
+  select array_agg(distinct x) into v from (
+      select t.ticket_product_id::text as x from public.tickets t where t.purchase_id = any(coalesce(p_pids, '{}'::text[]))
+      union
+      select r.ticket_product_id::text from public.ticket_package_rounds r where p_package is not null and r.package_id::text = p_package) s
+   where coalesce(x, '') <> '';
+  return coalesce(v, '{}'::text[]);
+exception when others then
+  raise warning '[ticket_hide] 패키지 가드 회차 읽기 실패 — 통과시킨다: % %', sqlstate, sqlerrm;
+  return '{}'::text[];
+end $$;
+
+create or replace function public.taam_guard_pkg_group_seeable()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if new.user_id is null or lower(coalesce(new.status, 'hold')) in ('failed', 'canceled', 'cancelled', 'expired') then return new; end if;
+  if public._taam_th_rounds_blocked(public._taam_th_group_rounds(new.purchase_ids, new.package_id::text), new.user_id) then
+    raise exception 'TICKET_NOT_AVAILABLE' using errcode = 'P0001';
+  end if;
+  return new;
+end $$;
+
+create or replace function public.taam_guard_pkg_topup_seeable()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare v_gid text; v_pids text[]; v_pkg text; v_owner uuid;
+begin
+  if coalesce(new.purpose, '') <> 'package_topup' or lower(coalesce(new.status, 'pending')) in ('failed', 'canceled', 'cancelled') then return new; end if;
+  v_gid := nullif(btrim(coalesce(new.metadata->>'group_id', '')), '');
+  if v_gid is not null then
+    begin
+      select o.purchase_ids, o.package_id::text, o.user_id into v_pids, v_pkg, v_owner from public.ticket_package_orders o where o.id = v_gid;
+    exception when others then
+      raise warning '[ticket_hide] 패키지 카드 주문 가드 묶음 읽기 실패 — 주문 메타로 본다: % %', sqlstate, sqlerrm;
+    end;
+  end if;
+  v_owner := coalesce(new.user_id, v_owner);
+  if v_pkg is null then v_pkg := nullif(new.metadata->>'package_id', ''); end if;
+  if v_pids is null and jsonb_typeof(new.metadata->'purchase_ids') = 'array' then
+    select array_agg(x) into v_pids from jsonb_array_elements_text(new.metadata->'purchase_ids') x;
+  end if;
+  if public._taam_th_rounds_blocked(public._taam_th_group_rounds(v_pids, v_pkg), v_owner) then
+    raise exception 'TICKET_NOT_AVAILABLE' using errcode = 'P0001';
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists trg_taam_guard_pkg_group_seeable on public.ticket_package_orders;
+create trigger trg_taam_guard_pkg_group_seeable
+  before insert on public.ticket_package_orders
+  for each row execute function public.taam_guard_pkg_group_seeable();
+drop trigger if exists trg_taam_guard_pkg_topup_seeable on public.payment_orders;
+create trigger trg_taam_guard_pkg_topup_seeable
+  before insert on public.payment_orders
+  for each row when (new.purpose = 'package_topup') execute function public.taam_guard_pkg_topup_seeable();
 
 -- ── F. 회원 RPC — 내게 숨겨진 회차 ─────────────────────────────────────────────────────
 create or replace function public.taam_my_hidden_tickets()
@@ -1067,6 +1170,23 @@ begin
           || E'\n' || '               and not ' || v_vis || ') or   -- TICKET_HIDE_20261120: 방문 후 반환은 「방문」',
           '(p_status = ''visited'' and ' || v_vis || '))']);
   raise notice '[ticket_hide] 파트너 조회 taam_partner_reservations — %', r;
+
+  -- 🆕 수정 2차: 대관 게스트 시트(셰프에게 가는 「御店 N回目 / 初訪問」)의 방문 횟수도 같은 셈 — 「구매자 불러오기」가 옛 식(attended · 취소 제외)을
+  --   본문에 따로 적어 두어 방문 후 반환 손님이 初訪問 으로 나갔다. 셈 한 곳(_taam_visit_count_raw)을 부르게 한 곳만 바꾼다(라이브 md5 d86ee6b4…).
+  r := pg_temp._th_patch('public.taam_kashikiri_import_teams(uuid)', 'd86ee6b4ec8ac7ccd5d308d2e60e6c65',
+    array[$a$    -- 그 매장 방문 횟수 — taam_visit_count 를 부르지 않는다.
+    --   그 함수는 호출자 권한을 따로 보므로 여기서 예외가 날 수 있다.
+    --   같은 규칙을 그대로 센다 (attended · 취소 제외).
+    select count(*) into v_visits
+      from public.tickets t2
+     where t2.user_id = r.user_id
+       and t2.restaurant_id = e.venue_id
+       and t2.visit_status = 'attended'
+       and coalesce(t2.status, '') not in ('cancelled', 'canceled');$a$],
+    array[$b$    -- 그 매장 방문 횟수 — TICKET_HIDE_20261120: 셈 한 곳(_taam_visit_count_raw · 호출자 검사 없음)을 부른다.
+    --   공개 대상 방문 조건 · taam_visit_count · 파트너 조회와 같은 수(방문 완료 + 방문 후 반환 + 예약 요청의 방문 완료).
+    v_visits := public._taam_visit_count_raw(r.user_id, e.venue_id::text);$b$]);
+  raise notice '[ticket_hide] 대관 게스트 시트 taam_kashikiri_import_teams — %', r;
 end $pt$;
 drop function pg_temp._th_patch(text, text, text[], text[]);
 
@@ -1121,6 +1241,10 @@ revoke all on function
   public._taam_th_member_json(uuid),
   public._taam_th_nudge(text),
   public.taam_guard_ticket_seeable(),
+  public._taam_th_rounds_blocked(text[], uuid),
+  public._taam_th_group_rounds(text[], text),
+  public.taam_guard_pkg_group_seeable(),
+  public.taam_guard_pkg_topup_seeable(),
   public.taam_ticket_hide_log_fn(),
   public.taam_ticket_visible(text, uuid),
   public.taam_is_banned(uuid),
@@ -1136,6 +1260,8 @@ grant execute on function
   public._taam_ticket_hidden_for(text, uuid),
   public._taam_th_member_json(uuid),
   public._taam_th_nudge(text),
+  public._taam_th_rounds_blocked(text[], uuid),
+  public._taam_th_group_rounds(text[], text),
   public.taam_ticket_visible(text, uuid),
   public.taam_is_banned(uuid),
   public.taam_can_manage_ticket_as(text, uuid)
@@ -1198,7 +1324,9 @@ fn_closed(sig) as (values
     ('public._taam_ticket_hide_why(text,uuid)'), ('public._taam_ticket_hidden_for(text,uuid)'),
     ('public._taam_th_member_json(uuid)'), ('public._taam_th_nudge(text)'),
     ('public.taam_ticket_visible(text,uuid)'), ('public.taam_is_banned(uuid)'), ('public.taam_can_manage_ticket_as(text,uuid)'),
-    ('public.taam_guard_ticket_seeable()'), ('public.taam_ticket_hide_log_fn()')),
+    ('public.taam_guard_ticket_seeable()'), ('public.taam_ticket_hide_log_fn()'),
+    ('public._taam_th_rounds_blocked(text[],uuid)'), ('public._taam_th_group_rounds(text[],text)'),
+    ('public.taam_guard_pkg_group_seeable()'), ('public.taam_guard_pkg_topup_seeable()')),
 fn_admin(sig) as (values
     ('public.taam_member_ban_set(uuid,text,date)'), ('public.taam_member_ban_clear(uuid)'), ('public.taam_member_bans_list()'),
     ('public.taam_ticket_access_set(text,uuid,text,text)'), ('public.taam_ticket_access_list(text)'), ('public.taam_ticket_access_counts(text[])'),
@@ -1251,6 +1379,17 @@ select '③ 구매 가드 trg_taam_guard_ticket_seeable (tickets BEFORE INSERT O
                             and t.tgfoid = to_regprocedure('public.taam_guard_ticket_seeable()'))
              and 'trg_taam_guard_ticket_round_open' < 'trg_taam_guard_ticket_seeable' collate "C"
              and 'trg_taam_guard_ticket_seeable' < 'trg_taam_guard_ticket_tier' collate "C"
+            then '✅' else '❌' end
+union all
+select '③-b 패키지 입구 가드 — 묶음 등록(ticket_package_orders BEFORE INSERT) · 카드 주문(payment_orders BEFORE INSERT · package_topup) · 켜짐 (수정 2차)',
+       case when exists (select 1 from pg_trigger t
+                          where t.tgname = 'trg_taam_guard_pkg_group_seeable' and t.tgrelid = 'public.ticket_package_orders'::regclass and not t.tgisinternal
+                            and t.tgenabled = 'O' and (t.tgtype & 1) <> 0 and (t.tgtype & 2) <> 0 and (t.tgtype & 4) <> 0
+                            and t.tgfoid = to_regprocedure('public.taam_guard_pkg_group_seeable()'))
+             and exists (select 1 from pg_trigger t
+                          where t.tgname = 'trg_taam_guard_pkg_topup_seeable' and t.tgrelid = 'public.payment_orders'::regclass and not t.tgisinternal
+                            and t.tgenabled = 'O' and (t.tgtype & 1) <> 0 and (t.tgtype & 2) <> 0 and (t.tgtype & 4) <> 0
+                            and t.tgfoid = to_regprocedure('public.taam_guard_pkg_topup_seeable()'))
             then '✅' else '❌' end
 union all
 select '④-a 규칙·도우미·트리거 함수 · taam_ticket_visible · taam_is_banned · taam_can_manage_ticket_as — 로그인·비로그인 세션은 직접 실행 불가',
@@ -1339,6 +1478,12 @@ select '⑰ 파트너 「예약 · 회원 조회」 방문 수 = 같은 셈(taam
                                 ('_taam_pt_row', 'public._taam_pt_row(public.tickets,text)'),
                                 ('taam_partner_reservations', 'public.taam_partner_reservations(text,date,date,text,text)')) x(n, sig)
                               where not exists (select 1 from pg_proc p where p.oid = to_regprocedure(x.sig) and p.prosrc like '%TICKET_HIDE_20261120%')), '') end
+union all
+select '⑱ 대관 게스트 시트 방문 횟수 = 같은 셈(taam_kashikiri_import_teams · 수정 2차)',
+       case when to_regprocedure('public.taam_kashikiri_import_teams(uuid)') is null then '⚠ 함수 없음 — 건너뜀'
+            when (select prosrc from pg_proc where oid = to_regprocedure('public.taam_kashikiri_import_teams(uuid)')) like '%TICKET_HIDE_20261120%' then '✅'
+            else '⚠ 모르는 판이라 손대지 않음(md5 ' || (select md5(prosrc) from pg_proc where oid = to_regprocedure('public.taam_kashikiri_import_teams(uuid)'))
+                 || ') — 게스트 시트의 방문 횟수는 종전 셈(방문 후 반환 = 初訪問)' end
 union all
 select '⑫ 차단 줄 수(정보)', (select count(*)::text from public.ticket_access_lists where access_type = 'block')
 union all

@@ -8942,7 +8942,9 @@ async function _pxPreview(){
       var b2 = document.getElementById('pxPv'); if (!b2 || document.getElementById('pxHideWarn')) return;
       var why = (typeof _TH_WHY === 'object' && _TH_WHY[String(hr.data.why || '')]) || '숨김';
       b2.insertAdjacentHTML('beforeend', '<div id="pxHideWarn" style="color:#9B1C1C;font-weight:700;margin-top:4px;">⚠ 이 회차는 이 회원에게 숨겨져 있습니다(' + _plEsc(why)
-        + ') — 예외를 줘도 앱에서 살 수 없습니다. 숨김을 먼저 풀거나 초대·결제 링크를 쓰세요</div>');
+        + ') — 예외를 줘도 앱에서 살 수 없습니다. 숨김을 먼저 풀거나 초대·결제 링크를 쓰세요 · 회원 알림은 보내지 않습니다</div>');
+      // 🆕 2026-11-21 수정 2차 — 숨긴 회차를 「지금 결제하실 수 있습니다」로 알리지 않는다(조용한 숨김 · D6). 허용하기 때도 다시 본다
+      var nt = document.getElementById('pxNotify'); if (nt) { nt.checked = false; nt.disabled = true; }
     }, function(){});
   } catch (_hc) {}
 }
@@ -8976,7 +8978,17 @@ async function pxGrant(){
     }
     var d = r.data;
     showToast('🔓', '허용했습니다', (d.member_name || '') + ' · ' + label + (d.replaced ? ' · 옛 예외 대체' : ''));
-    if (chk('pxNotify')) { try { await _pxNotifyMember(_px.member.id, t, d); } catch (_ne) { console.warn('[px] 알림 실패', _ne); } }
+    if (chk('pxNotify')) {
+      // 🆕 2026-11-21 수정 2차 — 알림 직전에 숨김을 다시 본다(미리보기 답이 늦게 와 경고가 안 떴을 수 있다). 숨긴 회차면 · 확인을 못 하면 보내지 않는다
+      var hid = 'no';
+      try {
+        var hc = await window.sb.rpc('taam_ticket_hidden_check', { p_ticket_id: String(_px.ticketId), p_user: _px.member.id });
+        if (hc && hc.error) hid = (typeof _thMissing === 'function' && _thMissing(hc.error, 'taam_ticket_hidden_check')) ? 'no' : 'unknown';
+        else if (hc && hc.data && hc.data.hidden === true) hid = 'yes';
+      } catch (_hce) { hid = 'unknown'; }
+      if (hid === 'no') { try { await _pxNotifyMember(_px.member.id, t, d); } catch (_ne) { console.warn('[px] 알림 실패', _ne); } }
+      else showToast('ⓘ', '회원 알림은 보내지 않았습니다', hid === 'yes' ? '이 회원에게 숨긴 회차입니다' : '숨김 여부를 확인하지 못했습니다');
+    }
     var nb = document.getElementById('pxNote'); if (nb) nb.value = '';
     _pxPreview(); pxListLoad();
   } catch (e) {
@@ -20620,7 +20632,7 @@ async function loadDeposit(){
         //   숨긴 뒤에 쌓여 있던 옛 알림이 남아 있을 수 있다(보낼 때는 서버·슈퍼어드민이 거른다). 숨김 답이 아직이면 잠깐 기다린다.
         try {
           if (typeof _thWait === 'function' && nres.data.some(function(n){
-                return /^(ticket_open|ticket_restock|repurchase_released)$/.test(String(n.type || '')) && !shown[n.id] && !_mem[n.id]; })) await _thWait(3000);
+                return /^(ticket_open|ticket_restock|repurchase_released|purchase_exception)$/.test(String(n.type || '')) && !shown[n.id] && !_mem[n.id]; })) await _thWait(3000);
         } catch(_thw){}
         var newOnes = nres.data.filter(function(n){
           if (shown[n.id] || _mem[n.id]) return false;
@@ -42081,6 +42093,7 @@ var _mbState = { q:'', filter:'all', open:null, seg:'list' };
 //     옛 서버(함수 없음)면 종전 표 직접 읽기로 **보기만** 한다. prompt() 로 걸던 옛 흐름(acBanPick · acBan · acUnban)은 지웠다.
 var _acBans = null, _acRules = null;
 var _acBanSrc = '';        // 'rpc' | 'legacy'(옛 서버 — 보기만) | 'err'
+var _acBanLoadErr = false; // 🆕 2026-11-21 수정 2차 — 마지막 읽기가 실패했나(알던 목록을 지키더라도). 화면은 「확인 못 함」을 말한다
 var _acOldOpen = false;    // 「기한 지난 제한」 펼침
 
 // ═══════════════════════════════════════════════════════════════
@@ -42097,7 +42110,17 @@ var _TH_WHY = { ban:'이용 제한', block:'차단 명단', allow_other:'전용 
 var _TH_SQL = '20261120_ticket_hide.sql';
 function _thSuper(){ return (typeof _isSuperAdmin === 'function') && _isSuperAdmin(); }
 function _thUuid(v){ v = String(v == null ? '' : v); return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v) ? v : ''; }
-function _thMissing(err){ return (typeof _tcalRpcMissing === 'function') && _tcalRpcMissing(err); }
+// 「RPC 가 없는 옛 서버」는 함수가 **정말 없을 때만** — PGRST202, 또는 42883·「Could not find the function」이 **그 함수 이름**을 말할 때(fn).
+//   🆕 2026-11-21 수정 2차: 종전엔 _tcalRpcMissing(아무 'does not exist' · 아무 42883 · 'schema cache')을 써서, PGRST002(DB 연결 실패 「…schema cache. Retrying」)나
+//   새 함수 안의 실행 오류까지 「옛 서버」로 읽고 티켓 오픈 알림을 숨긴 회원에게까지 보냈다(계약 §11.6 — 오류면 멈춘다) · 명단·통계 칸도 그 세션 내내 꺼졌다.
+//   fn 없이 부르면(문구 고르기용) PGRST202 만 「없음」이다.
+function _thMissing(err, fn){
+  if(!err) return false;
+  var code = String(err.code || ''), m = String(err.message || '') + ' ' + String(err.details || '') + ' ' + String(err.hint || '');
+  if(code === 'PGRST202') return true;
+  if(fn && (code === '42883' || /could not find the function/i.test(m)) && new RegExp('(^|[^a-z0-9_])' + fn + '\\(').test(m)) return true;
+  return false;
+}
 function _thTodayYmd(){ return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10); }   // KST 'YYYY-MM-DD'
 function _thKst(ts){
   try {
@@ -42126,6 +42149,7 @@ function _thAdminErr(err){
 // 명단·이용 제한이 바뀐 뒤 — 캐시를 버리고, 보이는 화면만 다시 그린다
 function _thAdminChanged(){
   _acBans = null; _tkbLists = null; _tkbAudN = {};
+  try { _tbHid = { key: null, state: '', map: {}, seq: (_tbHid.seq || 0) + 1 }; } catch(_he){}   // 🆕 2026-11-21 수정 2차 — 오픈 알림의 「숨김으로 제외」도 다시 센다
   var vis = function(id){ var e = document.getElementById(id); return !!(e && e.style.display && e.style.display !== 'none'); };
   try {
     var needBans = vis('mbScreen') || vis('memberManageModal') || !!document.getElementById('mlBanTag');
@@ -42245,7 +42269,7 @@ async function _audListsLoad(){
   } catch(e){ a = { error: e }; s = { error: e }; }
   if(my !== _audL.seq || !_audT || String(_audT.id) !== tid) return;   // 그 사이 다른 회차를 열었다
   if(a.error){
-    _audL.data = null; _audL.missing = _thMissing(a.error); _audL.err = _thAdminErr(a.error);
+    _audL.data = null; _audL.missing = _thMissing(a.error, 'taam_ticket_access_list'); _audL.err = _thAdminErr(a.error);
   } else {
     _audL.data = a.data || {}; _audL.missing = false; _audL.err = '';
   }
@@ -42337,15 +42361,28 @@ async function _audListPick(p){
   var inList = function(arr){ return (Array.isArray(arr) ? arr : []).some(function(r){ return String(r.user_id) === String(p.id); }); };
   var cur = inList(d.block) ? 'block' : (inList(d.allow) ? 'allow' : 'none');
   if(cur === type){ showToast('ⓘ', '이미 명단에 있습니다', (p.display_name || '') + ''); return; }
-  if(cur !== 'none'){
-    if(!confirm((p.display_name || '이 회원') + ' 님은 지금 「' + (cur === 'block' ? '차단' : '전용') + '」 명단에 있습니다.\n「' + (type === 'block' ? '차단' : '전용') + '」 명단으로 옮길까요?')) return;
-  } else if(type === 'allow' && !(Array.isArray(d.allow) && d.allow.length)){
-    var st = _audL.stats, vis = (st && typeof st.visible === 'number') ? (parseInt(st.visible, 10) || 0) : null;
-    var others = (vis === null) ? null : Math.max(0, vis - 1);
-    if(!confirm('전용 명단을 만듭니다 — ' + (p.display_name || '이 회원') + ' 님만 이 티켓을 볼 수 있게 됩니다.\n\n'
-        + (others === null ? '이 회원을 뺀 회원 전원' : '이 회원을 뺀 회원 ' + others + '명(지금 이 티켓이 보이는 회원)')
-        + '에게 이 티켓이 숨겨지고 구매가 막힙니다(회원에게 알림은 가지 않습니다).\n\n계속할까요?')) return;
+  var nm = p.display_name || '이 회원', allowN = Array.isArray(d.allow) ? d.allow.length : 0, q = '';
+  // 🆕 2026-11-21 수정 2차 — 옮기기도 두 경고를 같이 본다(종전엔 「옮길까요?」만 물었다):
+  //   ① 마지막(유일한) 전용 회원을 「차단」으로 옮기면 전용 명단이 없어져 이 티켓이 모든 회원에게 열린다
+  //   ② 전용 명단이 비어 있을 때 첫 전용 회원을 넣으면(「차단」에서 옮겨 와도) 나머지 회원 전원에게 숨겨진다
+  if(cur !== 'none') q = nm + ' 님은 지금 「' + (cur === 'block' ? '차단' : '전용') + '」 명단에 있습니다.\n「' + (type === 'block' ? '차단' : '전용') + '」 명단으로 옮길까요?';
+  if(cur === 'allow' && type === 'block' && allowN <= 1) q += '\n\n' + _TH_LAST_ALLOW.replace('빼면', '옮기면');
+  if(type === 'allow' && !allowN){
+    // 첫 전용 회원 — 지금 보이는 수에서 이 회원이 빠지는지는 이 회원이 지금 보이는지에 달렸다(이용 제한·조건으로 이미 안 보이면 빼지 않는다)
+    var st = _audL.stats, vis = (st && typeof st.visible === 'number') ? (parseInt(st.visible, 10) || 0) : null, hc = null;
+    try { hc = await window.sb.rpc('taam_ticket_hidden_check', { p_ticket_id: tid, p_user: String(p.id) }); } catch(_hc){ hc = null; }
+    if(!_audT || String(_audT.id) !== tid) return;
+    var hw = (hc && !hc.error && hc.data && typeof hc.data === 'object') ? hc.data : null;
+    var visNow = hw ? (hw.hidden !== true) : null;                   // null = 모름
+    var stays = hw && hw.hidden === true && (hw.why === 'ban' || hw.why === 'package');   // 넣어도 계속 안 보인다(이용 제한 · 패키지 형제가 우선)
+    var others = (vis === null || visNow === null) ? null : Math.max(0, vis - (visNow ? 1 : 0));
+    q += (q ? '\n\n' : '') + '전용 명단을 만듭니다 — '
+       + (stays ? nm + ' 님은 지금 ' + (hw.why === 'ban' ? '이용 제한 중' : '연계 패키지의 다른 회차가 숨겨진 상태') + '이라 명단에 넣어도 이 티켓이 보이지 않습니다 → 아무 회원도 이 티켓을 볼 수 없게 됩니다.'
+                : nm + ' 님만 이 티켓을 볼 수 있게 됩니다.')
+       + '\n\n' + (others === null ? '이 회원을 뺀 회원 전원(지금 이 티켓이 보이는 회원)' : (visNow ? '이 회원을 뺀 회원 ' : '지금 이 티켓이 보이는 회원 ') + others + '명')
+       + '에게 이 티켓이 숨겨지고 구매가 막힙니다(회원에게 알림은 가지 않습니다).';
   }
+  if(q && !confirm(cur !== 'none' ? q : q + '\n\n계속할까요?')) return;
   _audListSet(String(p.id), type, note, p.display_name || '');
 }
 async function _audListSet(uid, type, note, name){
@@ -42382,12 +42419,32 @@ function _audListsClick(ev){
   var rm = tg.closest('[data-aud-rm]');
   if(rm){
     var uid = _thUuid(rm.getAttribute('data-aud-rm')); if(!uid) return;
-    var d = _audL.data || {}, row = (d.block || []).concat(d.allow || []).filter(function(r){ return String(r.user_id) === uid; })[0];
-    var lastAllow = Array.isArray(d.allow) && d.allow.length === 1 && String(d.allow[0].user_id) === uid;
-    if(!confirm(((row && row.display_name) || '이 회원') + ' 님을 이 티켓의 명단에서 뺄까요?'
-        + (lastAllow ? '\n\n마지막 전용 회원입니다 — 빼면 전용 명단이 없어져 이 티켓이 (차단·이용 제한·조건에 걸리지 않은) 모든 회원에게 다시 보이고 살 수 있게 됩니다.' : ''))) return;
-    _audListSet(uid, 'none', '', (row && row.display_name) || '');
+    _audListRemove(uid);
   }
+}
+// 🆕 2026-11-21 수정 2차 — 빼기도 고르기처럼 **서버를 다시 읽고** 정한다: 지금 어느 명단에 있나 · 마지막 전용 회원인가.
+//   종전엔 모달을 연 때의 명단으로 정해, 다른 어드민이 다른 전용 회원을 뺀 뒤엔 경고 없이 회차가 열렸고,
+//   그 사이 「차단」으로 옮겨진 회원의 낡은 「전용」 줄을 빼면 'none' 이 그 새 차단까지 지웠다.
+async function _audListRemove(uid){
+  if(_audL.busy || !_audT) return;
+  var tid = String(_audT.id), old = _audL.data || {};
+  var oldRow = (old.block || []).concat(old.allow || []).filter(function(r){ return String(r.user_id) === uid; })[0];
+  var oldType = oldRow ? ((old.block || []).indexOf(oldRow) >= 0 ? 'block' : 'allow') : 'none';
+  _audL.busy = true;
+  try { await _audListsLoad(); } catch(_re){}
+  finally { _audL.busy = false; }
+  if(!_audT || String(_audT.id) !== tid) return;
+  if(!_audL.data){ showToast('⚠', '명단을 다시 읽지 못했습니다', '잠시 후 다시 시도하세요'); return; }
+  var d = _audL.data || {};
+  var inL = function(arr){ return (Array.isArray(arr) ? arr : []).filter(function(r){ return String(r.user_id) === uid; })[0]; };
+  var row = inL(d.block) || inL(d.allow), cur = inL(d.block) ? 'block' : (inL(d.allow) ? 'allow' : 'none');
+  var nm = (row && row.display_name) || (oldRow && oldRow.display_name) || '이 회원';
+  if(cur === 'none'){ showToast('ⓘ', '이미 명단에 없습니다', nm); return; }
+  var lastAllow = cur === 'allow' && Array.isArray(d.allow) && d.allow.length === 1;
+  var moved = (oldType !== 'none' && oldType !== cur) ? '\n\n⚠ 화면을 연 뒤 바뀌었습니다 — 지금 「' + (cur === 'block' ? '차단' : '전용') + '」 명단에 있습니다. 빼면 그 ' + (cur === 'block' ? '차단이' : '전용이') + ' 풀립니다.' : '';
+  if(!confirm(nm + ' 님을 이 티켓의 「' + (cur === 'block' ? '차단' : '전용') + '」 명단에서 뺄까요?' + moved
+      + (lastAllow ? '\n\n마지막 전용 회원입니다 — 빼면 전용 명단이 없어져 이 티켓이 (차단·이용 제한·조건에 걸리지 않은) 모든 회원에게 다시 보이고 살 수 있게 됩니다.' : ''))) return;
+  _audListSet(uid, 'none', '', nm);
 }
 window._audListsRender = _audListsRender; window._audListsLoad = _audListsLoad;
 
@@ -42403,7 +42460,7 @@ function _tkbListsLoad(){
   _tkbListsP = Promise.resolve(window.sb.rpc('taam_ticket_access_counts', { p_ticket_ids: null })).then(function(r){
     _tkbListsP = null;
     if(_tkbListsAgain){ _tkbListsAgain = false; setTimeout(_tkbListsLoad, 0); }
-    if(r.error){ if(_thMissing(r.error)) _tkbListsOff = true; return; }
+    if(r.error){ if(_thMissing(r.error, 'taam_ticket_access_counts')) _tkbListsOff = true; return; }   // 일시 오류는 끄지 않는다(다음에 다시 읽는다)
     var d = r.data || {};
     _tkbLists = { counts: (d.counts && typeof d.counts === 'object') ? d.counts : {}, bans: parseInt(d.bans_active, 10) || 0 };
     _tkbPaintLists();
@@ -42458,7 +42515,7 @@ async function _mhLoad(){
   try { r = await window.sb.rpc('taam_member_hidden_tickets', { p_user: uid }); } catch(e){ r = { error: e }; }
   if(my !== _mh.seq || _mh.uid !== uid) return;
   if(r.error || !r.data || typeof r.data !== 'object'){
-    _mh.data = null; _mh.missing = !!(r.error && _thMissing(r.error)); _mh.err = _thAdminErr(r.error || '응답이 올바르지 않습니다');
+    _mh.data = null; _mh.missing = !!(r.error && _thMissing(r.error, 'taam_member_hidden_tickets')); _mh.err = _thAdminErr(r.error || '응답이 올바르지 않습니다');
   } else { _mh.data = r.data; _mh.missing = false; _mh.err = ''; }
   // 🆕 2026-11-21 「최근 변경」이 열려 있으면 그것도 다시 읽는다 — 방금 한 저장·해제가 기록에 보여야 한다(종전엔 옛 기록을 다시 그렸다)
   if(_mh.logOpen && !_mh.err) _mh.log = null;
@@ -42582,15 +42639,15 @@ function _mhFooter(){
 // 숨길 회차 고르기 — 지나지 않은 회차(승인 대기·삭제 신청 제외) · 날짜순 · 매장 이름·날짜로 찾기
 function _mhRoundCands(q){
   q = String(q || '').trim().toLowerCase();
-  var blocked = {};
-  ((_mh.data && _mh.data.lists) || []).forEach(function(x){ if(x.type === 'block') blocked[String(x.ticket_id)] = 1; });
+  var blocked = {}, allowed = {};
+  ((_mh.data && _mh.data.lists) || []).forEach(function(x){ if(x.type === 'block') blocked[String(x.ticket_id)] = 1; else if(x.type === 'allow') allowed[String(x.ticket_id)] = 1; });
   var out = (window.ticketDB || []).filter(function(t){
     if(!t || t.id === null || t.id === undefined) return false;
     if(t.status === 'pending' || t.status === 'deleteRequest') return false;
     if(typeof _isTicketExpired === 'function' && _isTicketExpired(t)) return false;
     return true;
   }).map(function(t){
-    return { t: t, label: (typeof _pxTicketLabel === 'function') ? _pxTicketLabel(t) : (String(t.rest || '') + ' ' + String(t.date || '')), key: (typeof _tkDateKey === 'function') ? _tkDateKey(t) : 0, blocked: !!blocked[String(t.id)] };
+    return { t: t, label: (typeof _pxTicketLabel === 'function') ? _pxTicketLabel(t) : (String(t.rest || '') + ' ' + String(t.date || '')), key: (typeof _tkDateKey === 'function') ? _tkDateKey(t) : 0, blocked: !!blocked[String(t.id)], allowed: !!allowed[String(t.id)] };
   });
   if(q) out = out.filter(function(x){ return x.label.toLowerCase().indexOf(q) >= 0; });
   out.sort(function(a, b){ return (a.key - b.key) || String(a.t.time || '').localeCompare(String(b.t.time || '')); });
@@ -42606,7 +42663,7 @@ function _mhRoundPaint(){
     return '<div class="th-pk-row' + (x.blocked ? ' off' : '') + '" data-mh-act="round-pick" data-tid="' + _escHtml(String(x.t.id)) + '" role="button" style="' + (on ? 'background:#17150f;color:#faf8f3;border-radius:8px;' : '') + '">'
       + _escHtml(x.label)
       + (x.t.status === 'soldout' ? ' <span class="th-tag">매진</span>' : '') + (x.t.status === 'hidden' ? ' <span class="th-tag">숨김(연계 대기)</span>' : '')
-      + (x.blocked ? ' <span class="th-tag red">이미 차단</span>' : '') + '</div>';
+      + (x.blocked ? ' <span class="th-tag red">이미 차단</span>' : '') + (x.allowed ? ' <span class="th-tag">이 회원 전용</span>' : '') + '</div>';
   }).join('');
 }
 function _mhLogHtml(){
@@ -42692,9 +42749,36 @@ async function mhBanSave(){
   } catch(e){ showToast('⚠', '저장 실패', _thAdminErr(e)); }
   finally { _mh.busy = false; var g2 = document.getElementById('mhBanGo'); if(g2 && g2.disabled){ g2.disabled = false; g2.textContent = gl; } }
 }
+// 🆕 2026-11-21 수정 2차 — 한 회차의 명단을 서버에서 새로 읽는다(다른 기기·다른 어드민이 그 사이 바꿨을 수 있다).
+//   → { ok, allow:[uid…], block:[uid…], type(uid) } · 못 읽으면 { ok:false }
+async function _thFreshList(tid){
+  var r;
+  try { r = await window.sb.rpc('taam_ticket_access_list', { p_ticket_id: String(tid) }); } catch(e){ r = { error: e }; }
+  if(!r || r.error || !r.data || typeof r.data !== 'object') return { ok: false };
+  var al = (Array.isArray(r.data.allow) ? r.data.allow : []).map(function(x){ return String(x.user_id); });
+  var bl = (Array.isArray(r.data.block) ? r.data.block : []).map(function(x){ return String(x.user_id); });
+  return { ok: true, allow: al, block: bl,
+           type: function(uid){ uid = String(uid); return bl.indexOf(uid) >= 0 ? 'block' : (al.indexOf(uid) >= 0 ? 'allow' : 'none'); } };
+}
+var _TH_LAST_ALLOW = '⚠ 이 회원은 이 티켓의 마지막 전용 회원입니다 — 빼면 전용 명단이 없어져 이 티켓이 (차단·이용 제한·조건에 걸리지 않은) 모든 회원에게 다시 보이고 살 수 있게 됩니다.';
 async function mhBanClear(){
   if(_mh.busy || !_mh.uid) return;
-  if(!confirm(_mhName() + ' 님의 이용 제한을 해제할까요?\n\n해제하면 티켓이 다시 보입니다(차단·전용 명단은 그대로).')) return;
+  // 🆕 2026-11-21 수정 2차 — 팝업을 연 뒤 다른 어드민이 다시 제한했을 수 있다. 지우기 직전에 서버의 지금 상태를 읽고 그것으로 묻는다
+  //   (종전엔 「기한 지남 · 기록 지우기」 화면에서 누르면 그 사이 새로 건 제한까지 말없이 풀었다)
+  var uid = _mh.uid, fr;
+  _mh.busy = true;
+  try { fr = await window.sb.rpc('taam_member_hidden_tickets', { p_user: uid }); } catch(e){ fr = { error: e }; }
+  _mh.busy = false;
+  if(_mh.uid !== uid) return;
+  if(!fr || fr.error || !fr.data || typeof fr.data !== 'object'){ showToast('⚠', '해제 실패', '지금 상태를 확인하지 못했습니다 — 잠시 뒤 다시 시도해 주세요'); return; }
+  var fb = fr.data.ban || null, shown = (_mh.data && _mh.data.ban) || null;
+  if(!fb){ showToast('ⓘ', '걸린 제한이 없습니다', _mhName() + ' — 이미 해제되었습니다'); _mh.data = fr.data; _mhRender(); return; }
+  var changed = !shown || !!shown.active !== !!fb.active || String(shown.reason || '') !== String(fb.reason || '') || String(shown.until || '') !== String(fb.until || '');
+  var desc = fb.active ? ('지금 제한 중 · ' + (fb.reason || '사유 없음') + ' · ' + (fb.until ? _thYmdDot(fb.until) + ' 까지' : '무기한'))
+                       : ('기한 지난 기록 · ' + (fb.reason || '사유 없음') + ' · ' + _thYmdDot(fb.until) + ' 까지였음');
+  var q = (changed ? '⚠ 화면을 연 뒤 바뀌었습니다.\n\n' : '') + _mhName() + ' 님 — ' + desc + '\n\n'
+        + (fb.active ? '이 이용 제한을 해제할까요?\n해제하면 티켓이 다시 보입니다(차단·전용 명단은 그대로).' : '이 기록을 지울까요?');
+  if(!confirm(q)){ if(changed){ _mh.data = fr.data; _mhRender(); } return; }
   _mh.busy = true;
   try {
     var r = await window.sb.rpc('taam_member_ban_clear', { p_user: _mh.uid });
@@ -42714,7 +42798,18 @@ async function mhListRemove(tid){
   tid = String(tid || '');
   if(_mh.busy || !_mh.uid || !tid) return;
   var row = ((_mh.data && _mh.data.lists) || []).filter(function(x){ return String(x.ticket_id) === tid; })[0];
-  if(!confirm(_mhName() + ' 님을 이 티켓의 명단에서 뺄까요?\n\n' + (row ? _mhRoundLabel(row) + ' · ' + (row.type === 'block' ? '차단' : '전용') : tid))) return;
+  // 🆕 2026-11-21 수정 2차 — 빼기 전에 그 회차 명단을 새로 읽는다: 지금 어느 명단에 있나(다른 어드민이 옮겼을 수 있다) · 마지막 전용 회원인가
+  //   (마지막 전용 회원을 빼면 전용 명단이 없어져 그 회차가 모든 회원에게 열린다 — 공개 대상 모달과 같은 경고)
+  _mh.busy = true;
+  var fl = await _thFreshList(tid);
+  _mh.busy = false;
+  var cur = fl.ok ? fl.type(_mh.uid) : (row ? row.type : 'none');
+  if(fl.ok && cur === 'none'){ showToast('ⓘ', '이미 명단에 없습니다', row ? _mhRoundLabel(row) : ''); _thAdminChanged(); await _mhLoad(); return; }
+  var warn = '';
+  if(cur === 'allow') warn = fl.ok ? (fl.allow.length <= 1 ? '\n\n' + _TH_LAST_ALLOW : '\n\n전용 명단에 다른 회원 ' + (fl.allow.length - 1) + '명이 남습니다.')
+                                   : '\n\n⚠ 전용 명단을 다시 확인하지 못했습니다 — 마지막 전용 회원이면 이 티켓이 모든 회원에게 다시 보이고 살 수 있게 됩니다.';
+  var moved = fl.ok && row && row.type !== cur ? '\n(화면을 연 뒤 바뀌었습니다 — 지금은 「' + (cur === 'block' ? '차단' : '전용') + '」 명단입니다)' : '';
+  if(!confirm(_mhName() + ' 님을 이 티켓의 명단에서 뺄까요?\n\n' + (row ? _mhRoundLabel(row) : tid) + ' · 지금 「' + (cur === 'block' ? '차단' : '전용') + '」' + moved + warn)) return;
   _mh.busy = true;
   try {
     var d = await _mhAccessSet(tid, 'none', null);
@@ -42730,7 +42825,16 @@ async function mhRoundAdd(){
   if(note.length > 200){ showToast('⚠', '메모가 깁니다', '메모는 200자까지입니다'); return; }
   var t = (window.ticketDB || []).filter(function(k){ return String(k.id) === tid; })[0];
   var label = t ? _mhRoundLabel({ ticket_id: tid }) : ('회차 ' + tid);
-  if(!confirm(_mhName() + ' 님에게 이 티켓을 숨깁니다(차단).\n\n' + label + '\n\n회원에게 알림은 가지 않습니다.')) return;
+  // 🆕 2026-11-21 수정 2차 — 그 회원이 이 회차의 전용 회원이면 차단으로 옮기는 것이다. 마지막 전용 회원이면 전용 명단이 없어져 회차가 모든 회원에게 열린다 — 미리 말한다
+  _mh.busy = true;
+  var fl = await _thFreshList(tid);
+  _mh.busy = false;
+  var cur = fl.ok ? fl.type(_mh.uid) : ((((_mh.data && _mh.data.lists) || []).filter(function(x){ return String(x.ticket_id) === tid; })[0] || {}).type || 'none');
+  var extra = '';
+  if(cur === 'block') extra = '\n\n이미 「차단」 명단에 있습니다 — 메모만 바뀝니다.';
+  else if(cur === 'allow') extra = '\n\n이 회원은 지금 이 티켓의 「전용」 명단에 있습니다 — 전용에서 빼고 차단으로 옮깁니다.'
+    + (fl.ok ? (fl.allow.length <= 1 ? '\n' + _TH_LAST_ALLOW.replace('빼면', '옮기면') : '') : '\n⚠ 전용 명단을 다시 확인하지 못했습니다 — 마지막 전용 회원이면 이 티켓이 모든 회원에게 다시 보이고 살 수 있게 됩니다.');
+  if(!confirm(_mhName() + ' 님에게 이 티켓을 숨깁니다(차단).\n\n' + label + extra + '\n\n회원에게 알림은 가지 않습니다.')) return;
   _mh.busy = true;
   var g = document.getElementById('mhRoundGo'); if(g){ g.disabled = true; g.textContent = '저장 중…'; }
   try {
@@ -42761,6 +42865,12 @@ function _mmmHidePaint(){
   var el = document.getElementById('mmmHideState');
   if(!el || typeof _mmmCurrentUser === 'undefined' || !_mmmCurrentUser) return;
   var lb = _thBanLabel(_mmmCurrentUser.id);
+  // 🆕 2026-11-21 수정 2차 — 목록을 못 읽었으면 「없음」이라고 단정하지 않는다(제한 중인 회원이 「없음」으로 보였다)
+  if(lb !== null && _acBanLoadErr){
+    el.textContent = '현재: 확인 못 함 — 이용 제한 목록을 불러오지 못했습니다' + (lb ? ' (마지막으로 읽은 상태: ' + lb + ')' : '');
+    el.style.color = '#9B1C1C';
+    return;
+  }
   el.textContent = '현재: ' + (lb === null ? '확인 중…' : (lb || '이용 제한 없음'));
   el.style.color = lb ? '#9B1C1C' : '#aaa';
 }
@@ -42771,6 +42881,10 @@ function mmmOpenHide(){
 function _mlBanPaint(){
   var el = document.getElementById('mlBanTag'); if(!el) return;
   var uid = el.getAttribute('data-uid'), lb = _thBanLabel(uid);
+  if(lb !== null && _acBanLoadErr){   // 🆕 2026-11-21 수정 2차 — 못 읽은 것을 「제한 없음」(빈 칸)으로 보이지 않는다
+    el.innerHTML = '<span style="display:inline-block;font-size:10.5px;font-weight:800;border-radius:6px;padding:2px 7px;background:#F2EEE7;color:#79736a;">이용 제한 확인 못 함' + (lb ? ' · 마지막으로 읽은 상태: ' + _escHtml(lb) : '') + '</span>';
+    return;
+  }
   el.innerHTML = lb ? '<span style="display:inline-block;font-size:10.5px;font-weight:800;border-radius:6px;padding:2px 7px;background:#F7E4E1;color:#A6382B;">' + _escHtml(lb) + '</span>' : '';
 }
 window.mmmOpenHide = mmmOpenHide; window._mmmHidePaint = _mmmHidePaint; window._mlBanPaint = _mlBanPaint;
@@ -42784,7 +42898,7 @@ async function _tbHiddenFetch(ids){
   try {
     for(var i = 0; i < ids.length; i += 200){
       var r = await window.sb.rpc('taam_ticket_hidden_uids', { p_ticket_ids: ids.slice(i, i + 200) });
-      if(r.error) return { state: _thMissing(r.error) ? 'missing' : 'err', map: {}, msg: String(r.error.message || '') };
+      if(r.error) return { state: _thMissing(r.error, 'taam_ticket_hidden_uids') ? 'missing' : 'err', map: {}, msg: String(r.error.message || '') };
       var d = r.data;
       if(!d || typeof d !== 'object' || !d.hidden || typeof d.hidden !== 'object') return { state: 'err', map: {}, msg: '응답 모양이 다릅니다' };
       Object.keys(d.hidden).forEach(function(tid){
@@ -42813,13 +42927,15 @@ function _tbPlan(tickets, hidMap){
 var _tbHid = { key: null, state: '', map: {}, seq: 0 };
 function _tbHiddenEnsure(){
   var ids = Object.keys(_tbSelectedTicketIds || {}).sort(), key = ids.join('|');
-  if(_tbHid.key === key && _tbHid.state) return;
-  _tbHid = { key: key, state: ids.length ? 'loading' : 'ok', map: {}, seq: (_tbHid.seq || 0) + 1 };
+  // 🆕 2026-11-21 수정 2차: 실패('err')는 오래 붙들지 않는다 — 5초 지난 뒤의 다음 다시 그리기에 다시 묻는다(실패 직후 그리기로 되풀이하지 않게).
+  //   화면을 다시 열거나(openTicketBroadcastScreen) 명단·이용 제한을 바꾸면(_thAdminChanged) 통째로 비운다 — 종전엔 같은 회차면 페이지 내내 첫 답을 썼다.
+  if(_tbHid.key === key && _tbHid.state && !(_tbHid.state === 'err' && Date.now() - (_tbHid.at || 0) > 5000)) return;
+  _tbHid = { key: key, state: ids.length ? 'loading' : 'ok', map: {}, seq: (_tbHid.seq || 0) + 1, at: Date.now() };
   if(!ids.length) return;
   var my = _tbHid.seq;
   _tbHiddenFetch(ids).then(function(res){
     if(my !== _tbHid.seq) return;
-    _tbHid.state = res.state; _tbHid.map = res.map || {};
+    _tbHid.state = res.state; _tbHid.map = res.map || {}; _tbHid.at = Date.now();
     try { tbUpdateSendCount(); } catch(_e){}
   });
 }
@@ -42831,7 +42947,7 @@ async function _acLoadAccess(){
   try{
     var rb = await window.sb.rpc('taam_member_bans_list');
     if(!rb.error && rb.data && Array.isArray(rb.data.rows)){ bans = rb.data.rows; src = 'rpc'; }
-    else if(!rb.error || !_thMissing(rb.error)){ console.warn('[access] 이용제한 조회 실패:', rb.error ? rb.error.message : '응답 모양이 다르다'); bans = []; src = 'err'; }
+    else if(!rb.error || !_thMissing(rb.error, 'taam_member_bans_list')){ console.warn('[access] 이용제한 조회 실패:', rb.error ? rb.error.message : '응답 모양이 다르다'); bans = []; src = 'err'; }
   }catch(e){ bans = []; src = 'err'; }
   if(bans === null){
     // 옛 서버 — 종전 표 직접 읽기(보기만)
@@ -42845,6 +42961,7 @@ async function _acLoadAccess(){
   }
   // 🆕 2026-11-21 이제 열 때마다 다시 읽는다 — 다시 읽기가 실패하면 알던 목록을 지우지 않는다(「제한된 회원이 없습니다」로 비지 않게)
   if(!(src === 'err' && Array.isArray(_acBans) && _acBanSrc !== 'err')){ _acBans = bans; _acBanSrc = src; }
+  _acBanLoadErr = (src === 'err');
   try{
     var r = await window.sb.from('visit_tier_rules')
       .select('restaurant_id, repeat_min, regular_min').order('restaurant_id');
@@ -42901,6 +43018,8 @@ function _acRenderAccess(){
     h += '<div class="th-warn">서버 준비 필요 — ' + _TH_SQL + ' 이 아직 적용되지 않았습니다. 지금은 목록만 보입니다(걸기·해제는 적용 뒤에).</div>';
   } else if(_acBanSrc === 'err'){
     h += '<div class="th-warn" style="background:#FBEBE9;color:#9B1C1C;">이용 제한 목록을 불러오지 못했습니다 — 아래가 비어 보여도 「없음」이 아닐 수 있습니다.</div>';
+  } else if(_acBanLoadErr){   // 🆕 2026-11-21 수정 2차 — 다시 읽기가 실패해 알던 목록을 보여 준다(그 사이 풀리거나 걸린 것이 있을 수 있다)
+    h += '<div class="th-warn" style="background:#FBEBE9;color:#9B1C1C;">이용 제한 목록을 다시 불러오지 못했습니다 — 아래는 마지막으로 읽은 목록입니다(그 사이 바뀌었을 수 있습니다).</div>';
   }
   if(!live.length){
     h += '<div class="tb-empty" style="padding:22px 20px;">제한된 회원이 없습니다.</div>';
@@ -42931,7 +43050,7 @@ function _acRenderAccess(){
     +    '<span class="df">' + base.regular_min + '회 이상</span>'
     +    '<span class="ed" onclick="acEditRule(\'*\')">수정</span></div>'
     +  '<div style="font-size:11px;color:#a69f94;line-height:1.75;margin-top:2px;">'
-    +  '<b style="color:#79736a;">방문 완료로 기록된 것만</b> 셉니다 — 취소 · 노쇼는 방문이 아닙니다.</div>';
+    +  '<b style="color:#79736a;">\'방문 완료\'로 기록된 예약과 슈퍼어드민이 \'방문 후 반환\' 처리한 예약</b>만 셉니다 — 취소 · 노쇼 · 방문 전 반환 · 조기 반환 · 좌석 열기는 방문이 아닙니다.</div>';
 
   h += '<div class="mo-grp">매장별로 다르게 '
     +  (per.length ? '<span style="color:#79736a;">' + per.length + '곳</span>' : '') + '</div>';
@@ -43631,7 +43750,7 @@ function _tkbFillAud(list){
     return window.sb.rpc('taam_ticket_audience_stats', { p_ticket_id: id })
       .then(function(r){
         if(r.error){
-          if(_thMissing(r.error)){ _tkbStatsOff = true; return oldCount(id); }
+          if(_thMissing(r.error, 'taam_ticket_audience_stats')){ _tkbStatsOff = true; return oldCount(id); }   // 일시 오류는 끄지 않는다
           return;
         }
         if(r.data && typeof r.data.visible === 'number') _tkbAudN[id] = parseInt(r.data.visible, 10) || 0;
@@ -43876,7 +43995,7 @@ async function _audCount(){
       return;
     }
     // 통계는 슈퍼어드민만 — 매장 어드민(FORBIDDEN)·옛 서버(함수 없음)는 아래 종전 수로
-    if(rs && rs.error && !_thMissing(rs.error) && !/FORBIDDEN/.test(String(rs.error.message || ''))){
+    if(rs && rs.error && !_thMissing(rs.error, 'taam_ticket_audience_stats') && !/FORBIDDEN/.test(String(rs.error.message || ''))){
       el.innerHTML = '<span class="l">' + _tbEsc(_thAdminErr(rs.error).slice(0, 60)) + '</span>';
       return;
     }
@@ -51158,6 +51277,7 @@ function openTicketBroadcastScreen(preselectId){
   _tbSelectedTicketIds = {};
   _tbExcludedMemberIds = {};
   _tbMemberSearchCache = {};
+  try { _tbHid = { key: null, state: '', map: {}, seq: (_tbHid.seq || 0) + 1 }; } catch(_he){}   // 🆕 2026-11-21 수정 2차 — 숨김 대상은 열 때마다 새로
   document.getElementById('tbTicketSearch').value = '';
   document.getElementById('tbExcludeSearch').value = '';
   document.getElementById('tbTicketResults').style.display = 'none';
@@ -56208,6 +56328,8 @@ function _popShowStory(c){
   }
   _popStIdx = 0;
   var n = list.length;
+  // 🆕 2026-11-21 수정 2차 — 숨김 답이 바뀌면 다시 거르려고 구성·회차를 기억한다(_thAfterChange → _popStoryRefreshHidden)
+  window._popStoryCfg = c; window._popStoryTids = list.map(function(it){ return String(it.t.id); });
 
   var slides = list.map(function(it, i){
     var t = it.t, s = it.s;
@@ -56383,7 +56505,18 @@ function popStoryResume(){
 function popStoryDismiss(){
   var pill = document.getElementById('popStoryPill'); if(pill) pill.remove();
   var el = document.getElementById('popStoryScreen'); if(el) el.remove();
-  window._popStoryAt = null;
+  window._popStoryAt = null; window._popStoryCfg = null; window._popStoryTids = null;
+}
+// 🆕 2026-11-21 수정 2차 — 소개 화면(보는 중이든 「이어보기」로 세워 뒀든)에 이 회원에게 새로 숨겨진 회차의 장이 있으면 다시 거른다.
+//   남는 장이 없으면 조용히 닫는다(「볼 수 있는 자리가 없습니다」 토스트도 안 띄운다 — 숨김을 티 내지 않는다).
+function _popStoryRefreshHidden(){
+  var el = document.getElementById('popStoryScreen'), cfg = window._popStoryCfg;
+  if(!el || !cfg || typeof _thHidden !== 'function') return;
+  if(!(window._popStoryTids || []).some(function(id){ return _thHidden(id); })) return;
+  var parked = el.style.display === 'none';
+  if(!_popStoryList(cfg).length){ popStoryDismiss(); return; }
+  _popShowStory(cfg);
+  if(parked) _popStoryPark();
 }
 window.popStoryResume = popStoryResume;
 window.popStoryDismiss = popStoryDismiss;
@@ -57638,6 +57771,18 @@ function _thPayBusy(){
 }
 // 답이 바뀌었을 때 — 지금 열려 있는 회차 상세가 방금 숨겨진 회차면 조용히 닫는다(결제 중이면 그대로)
 function _thAfterChange(){
+  // 🆕 2026-11-21 수정 2차 — 상세 말고도 회차를 나열하는 겹 화면이 있다
+  //   ① 패키지 시트: 그 패키지의 회차가 새로 숨겨졌으면 조용히 닫는다 — 좌석을 잡거나 결제 중이면 그대로(서버가 거절하고 결제 흐름이 정리한다)
+  try {
+    var pks = document.getElementById('pkSheet');
+    if(pks && pks.style.display && pks.style.display !== 'none' && typeof _pk === 'object' && _pk && _pk.id
+       && !_pk.busy && !_pk.inflight && !_pk.paid && !(_pk.holds || []).length){
+      var pp = (window._tkPkgs || {})[_pk.id];
+      if(((pp && pp.rounds) || []).some(function(id){ return _thHidden(id); }) && typeof pkClose === 'function') pkClose();
+    }
+  } catch(_pe){}
+  //   ② 메인 팝업의 소개(스토리) 화면 — 숨긴 회차의 장을 빼고 다시 만든다(남는 장이 없으면 닫는다)
+  try { if(typeof _popStoryRefreshHidden === 'function') _popStoryRefreshHidden(); } catch(_se){}
   var scr = document.getElementById('pcalDetail');
   if(!scr || scr.style.display === 'none' || !scr.style.display) return;
   if(typeof currentTicket === 'undefined' || !currentTicket || !_thHidden(currentTicket.id)) return;
@@ -57677,7 +57822,8 @@ function _thNotifHidden(n){
   if(!n) return false;
   if(typeof _currentRole !== 'undefined' && _currentRole === 'superadmin') return false;
   var ty = String(n.type || '');
-  if(ty !== 'ticket_open' && ty !== 'ticket_restock' && ty !== 'repurchase_released') return false;
+  // 🆕 2026-11-21 수정 2차: 구매 규정 예외 알림(「예약하실 수 있습니다」 · payload.ticket_product_id · url ?ticket=)도 — 숨긴 회차를 「결제하실 수 있습니다」로 알리지 않는다
+  if(ty !== 'ticket_open' && ty !== 'ticket_restock' && ty !== 'repurchase_released' && ty !== 'purchase_exception') return false;
   var s = window._th; if(!s) return false;
   if(s.all) return true;
   var ids = _thNotifTicketIds(n);
@@ -67037,6 +67183,7 @@ function _pkHoldErr(m){
   return _pkT('seathold.fail', '좌석 확보에 실패했습니다 — 잠시 후 다시 시도해주세요');
 }
 function _pkServerErr(m){
+  if(/TICKET_NOT_AVAILABLE/.test(m)) return _pkT('pkg.unavailable', '지금은 예약할 수 없는 패키지입니다');   // 🆕 2026-11-21 수정 2차 — 묶음 등록을 서버가 거절(숨긴 회차 · 이유는 말하지 않는다)
   if(/PRICE_CHANGED|PRICE_NOT_SET|PACKAGE_CHANGED/.test(m)) return _pkT('pkg.err_changed', '금액이나 구성이 바뀌었습니다 — 다시 확인해 주세요');
   if(/PACKAGE_NOT_ACTIVE|GROUP_CLOSED/.test(m)) return _pkT('pkg.err_closed', '판매가 끝났거나 구성이 바뀐 패키지입니다');
   if(/HOLD_GONE|HOLDS_MISMATCH/.test(m)) return _pkT('pkg.err_hold', '좌석 확보 시간이 지났습니다 — 다시 시도해 주세요');
@@ -77397,8 +77544,14 @@ function _prvRender(){
   if(!_prv.data){ box.textContent = _prv.rest ? '불러오는 중…' : '매장을 고르세요'; return; }
   var rows = _prv.data.filter(_prvPass);
   var n = rows.length, pax = 0, cx = 0, ns = 0, vis = 0, amt = 0;
-  rows.forEach(function(r){ var st = String(r.status || ''); if(st === 'cancelled' || st === 'canceled') cx++; else { pax += parseInt(r.pax, 10) || 0; if(r.kind !== 'manual' && r.kind !== 'settle') amt += parseInt(r.price, 10) || 0; }
-    if(r.visit_status === 'no_show') ns++; if(r.visit_status === 'attended' || st === 'used') vis++; });
+  // 🆕 2026-11-21 수정 2차 — 위 칸도 줄 배지·거름(_prvStatus · _prvPass)과 같은 판정: 방문 후 반환(취소로 남지만 서버가 방문으로 센 줄 visit_counted)은
+  //   「방문」이고 「취소」가 아니며 인원에도 든다(손님이 왔다). 결제 합계는 종전대로(그 돈은 돌려줬다). 취소된 줄의 옛 방문 기록은 방문이 아니다.
+  rows.forEach(function(r){ var st = String(r.status || ''), isCx = (st === 'cancelled' || st === 'canceled');
+    var vc = r.visit_counted === true || (!isCx && (r.visit_status === 'attended' || st === 'used'));
+    if(isCx && !vc) cx++;
+    if(!isCx || vc) pax += parseInt(r.pax, 10) || 0;
+    if(!isCx && r.kind !== 'manual' && r.kind !== 'settle') amt += parseInt(r.price, 10) || 0;
+    if(r.visit_status === 'no_show') ns++; if(vc) vis++; });
   var h = '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">'
     + [['예약', n + '건'], ['인원', pax + '명'], ['방문', vis], ['노쇼', ns], ['취소', cx], ['결제 합계', _prvWon(amt)]].map(function(x){
         return '<div style="flex:1;min-width:84px;background:#F6F5F2;border-radius:12px;padding:10px 12px;"><div style="font-size:10.5px;color:#9a9486;">' + x[0] + '</div><div style="font-size:15px;font-weight:800;color:#1a1a18;margin-top:2px;">' + x[1] + '</div></div>'; }).join('')

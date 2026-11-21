@@ -3,6 +3,8 @@
 #   먼저: 로컬 pg(/tmp 소켓). 실행: bash sql/_test/t_ticket_hide.sh   (DB 이름: TH_DB=… 로 바꿀 수 있다 · 기본 t_ticket_hide · _unk · _brk 도 만든다)
 #   픽스처: fx_ticket_hide_schema.sql(라이브 모양 표 · Supabase 기본 권한) → fx_ticket_hide_live_2026-11-20/*.sql(라이브 pg_get_functiondef 원문 46개 · 2026-11-20 · 파트너 조회 10개는 2026-11-21 읽기 전용으로 받음)
 #   [수정1 …] 표시 검사 = 2026-11-21 수정 1차(카드 폴백 order_id · 홀드 확정 · 비로그인 방문 횟수·전용 명단 탐색 · 승인 대기 id · 파트너 방문 수) — 고치기 전 판(TH_MIG=그 파일)에서 ❌
+#   [수정2 …] 표시 검사 = 2026-11-21 수정 2차(패키지 묶음 등록·카드 주문 입구 가드 · 대관 게스트 시트 방문 횟수) — 수정 1차 판(874b6ee)에서 ❌
+#           D-5 는 따로 만든 DB(${DB}_pkg)에 fx_ticket_hide_live_2026-11-20/pkg/(라이브 원문 — 패키지 함수 8개 · tickets 가드 · 연결)를 더 올린다
 #           → fx_ticket_hide_wiring.sql(라이브 정책·함수 권한·tickets 트리거). 함수 원문이 라이브 md5 와 같은지부터 본다.
 #   세션: 서버 = psql -U postgres(SQL Editor·마이그레이션) · 앱 = psql -U taam_t_authn 뒤 set role(PostgREST 처럼 session_user 가 postgres 가 아니다).
 cd "$(dirname "$0")/../.."
@@ -188,6 +190,7 @@ ok "taam_ticket_visible 이 포장(sql · 정의자 · stable)" "sql/t/s/t" "$(q
 ok "재구매 대상 함수에 숨김 줄이 정확히 한 번 · 나머지 본문은 라이브 그대로" "1/t" "$(q "select (length(prosrc) - length(replace(prosrc, '_taam_ticket_hidden_for(tk.tid, k.user_id)', ''))) / length('_taam_ticket_hidden_for(tk.tid, k.user_id)') || '/' || (md5(regexp_replace(prosrc, E'      and not public\\\\._taam_ticket_hidden_for[^\\n]*\\n', '')) = '7bdbb0c17399441d7c6e1af121e400f5')::text::char(1) from pg_proc where proname = 'taam_repurchase_release_targets'")"
 ok "건드리지 않은 라이브 함수 8개 — md5 그대로" "" "$(BAD=""; for n in _taam_seat_visited_return taam_visit_tier taam_is_banned taam_can_manage_ticket_as can_manage_ticket_access taam_ticket_audience_count user_can_see_ticket ticket_ids_with_allowlist; do w=$(grep -P "^$n\t" $FX/_md5_live.tsv | cut -f2); g=$(q "select md5(prosrc) from pg_proc where pronamespace='public'::regnamespace and proname='$n'"); [ "$g" = "$w" ] || BAD="$BAD $n"; done; echo "$BAD")"
 SNAP1=$(q "select md5(string_agg(p.proname || md5(p.prosrc) || coalesce(p.proacl::text, ''), ',' order by p.proname, p.oid)) from pg_proc p where p.pronamespace='public'::regnamespace")
+ok "[수정2 RULE-3] 첫 실행 — 대관 게스트 시트(taam_kashikiri_import_teams)를 아는 판에서 고침" "1" "$(grep -c '대관 게스트 시트 taam_kashikiri_import_teams — patched' $OUT/run1.txt)"
 ok "두 번째 실행 — 성공 · ❌ 0 · ⚠ 0" "0/0/0" "$(mig $OUT/run2.txt)/$(grep -c '❌' $OUT/run2.txt)/$(grep -c '⚠' $OUT/run2.txt)"
 ok "[수정1 R4-1] 두 번째 실행 — 파트너 조회 셋은 「already」" "3" "$(grep -c -E '파트너 조회 .* — already' $OUT/run2.txt)"
 ok "두 번째 실행 — 「이미」로 지나간다(포장 · 덧댐 · 방문 횟수)" "1/1/1" "$(grep -c 'taam_ticket_visible — 이미 포장' $OUT/run2.txt)/$(grep -c 'taam_repurchase_release_targets — 이미 덧댐' $OUT/run2.txt)/$(grep -c 'taam_visit_count — 이미 방문 후 반환 포함 판' $OUT/run2.txt)"
@@ -361,6 +364,43 @@ O=$(brk "alter table public.member_bans rename to member_bans_x;" $M R_all)
 ok "앞 검사가 고장(표 이름이 바뀜): 구매는 통과 + 경고" "hold/1" "$(val "$O")/$(echo "$O" | grep -c 'WARNING:.*구매 가드 앞 검사 실패')"
 ok "앞 검사가 고장: 제한 회원도 통과한다(여는 쪽 — 구매 전체를 세우지 않는다)" "hold" "$(val "$(brk "alter table public.member_bans rename to member_bans_x;" $BAN R_all)")"
 ok "가드를 지우면(되돌리기) 제한 회원이 다시 홀드를 잡는다 — 막는 것은 이 트리거 하나다" "hold" "$(val "$(brk "drop trigger trg_taam_guard_ticket_seeable on public.tickets;" $BAN R_all)")"
+
+echo "── D-5. [수정2 S1] 패키지 카드 — 제한 전에 잡은 홀드도 묶음 등록 · 카드 주문에서 막힌다(라이브 패키지 함수 · tickets 가드 위)"
+#   따로 만든 DB(${DB}_pkg): 기본 픽스처 + 이 마이그레이션 + pkg/(라이브 원문 — 패키지 등록·주문·확정 · tickets 가드 · 연결)
+DBP=${DB}_pkg
+build $DBP
+psql $H -U postgres -d $DBP -v ON_ERROR_STOP=1 --single-transaction -f $MIG > $OUT/pkg_mig.txt 2>&1 || { echo "❌ D-5 마이그레이션 실패"; FAIL=$((FAIL+1)); }
+for f in $FX/pkg/*.sql; do { echo "set check_function_bodies = off;"; cat "$f"; } | psql $H -U postgres -d $DBP -v ON_ERROR_STOP=1 >/dev/null || { echo "❌ D-5 픽스처 실패 $f"; FAIL=$((FAIL+1)); }; done
+PP_="psql $H -U postgres -d $DBP -At"
+sp(){ # sp <service|uid> "<sql>" — 앱/Edge 세션(커밋)
+  local pre; case "$1" in service) pre="set local role service_role; set local request.jwt.claims = '{\"role\":\"service_role\"}';";; *) pre="set local role authenticated; set local taam.uid = '$1';";; esac
+  val "$(psql $H -U taam_t_authn -d $DBP -At -v VERBOSITY=verbose -c "begin; $pre $2; commit;" 2>&1)"; }
+pkh(){ # pkh <회원> <접미> — 그 회원이 패키지 PKG(G_pk · G_pk2) 홀드 둘(앱 문장 · created_at 을 먼 미래로 함께 보냄)
+  sp $1 "insert into public.tickets(user_id, restaurant_id, ticket_product_id, reservation_date, status, purchase_id, price, party_size, extra_data, created_at) values ('$1','$RB','G_pk','2027.05.03','hold','PAYH-pk$2-a',0,2,'{\"pkg\":\"PKG\"}','2099-01-01'), ('$1','$RB','G_pk2','2027.05.04','hold','PAYH-pk$2-b',0,2,'{\"pkg\":\"PKG\"}','2099-01-01') returning 'ok'"; }
+pks(){ sp $1 "select (public.taam_package_start('PKG', 2, array['PAYH-pk$2-a','PAYH-pk$2-b'], 4000000))->>'group_id'"; }
+ok "픽스처: 패키지 함수 8개 = 라이브 md5" "8" "$($PP_ -c "select count(*) from pg_proc where pronamespace='public'::regnamespace and md5(prosrc) in ('9724918c2178943a9773cbbdb2953413','b2653a875fb4fb8ea8d8fdc4adc017eb','7d748fdae01279799834be5139fb50d6','9d6710283a643ddc431fa402baf6aff9','e939b5c286a4d571e8a488825aed8b53','8c886ab65ca41a645ccf27c2cb6c4ff8','19a792bf98acf1efaf32de2a6edb8739','2cbedfde93f0ec048e26460b771992ac')")"
+# 대조 — 제한 없는 G1: 홀드 → 묶음 → 카드 주문 → 승인(paid) → 카드 확정 = 두 좌석 확정(입구 가드가 정상 흐름을 막지 않는다)
+pkh $G1 1 >/dev/null; GG1=$(pks $G1 1)
+O1=$(sp service "select public.taam_package_order_prepare('$GG1', '$G1')->>'order_id'")
+$PP_ -c "update public.payment_orders set status = 'paid', payment_key = 'pk_t1' where order_id = '$O1'" >/dev/null 2>&1
+ok "대조: 제한 없는 회원 — 묶음 등록 · 카드 주문 · 카드 확정이 그대로 돈다(좌석 둘 확정)" "taampkg/t/active,active" "$(echo "$O1" | cut -c1-7)/$(sp service "select (public.taam_package_confirm_card('$O1'))->>'ok'" | cut -c1)/$($PP_ -c "select string_agg(status, ',' order by purchase_id) from public.tickets where purchase_id like 'PAYH-pk1-%'")"
+# S1 — 제한 전에 홀드만 잡아 두고(먼 미래 시각 · 5분 정리가 못 푼다), 제한 뒤 묶음 등록
+pkh $G3 3 >/dev/null
+$PP_ -c "select public.taam_member_ban_set('$G3', 'S1 시험', null)" >/dev/null
+ok "[수정2 S1] 제한 뒤 새 패키지 홀드는 거절(종전) · 홀드 정리는 못 푼다(먼 미래 시각)" "P0001:TICKET_NOT_AVAILABLE/hold,hold" "$(sp $G3 "insert into public.tickets(user_id, restaurant_id, ticket_product_id, reservation_date, status, purchase_id, price, party_size, extra_data) values ('$G3','$RB','G_pk','2027.05.03','hold','PAYH-pk3-c',0,2,'{\"pkg\":\"PKG\"}') returning 1")/$($PP_ -c "select string_agg(status, ',' order by purchase_id) from public.tickets where purchase_id in ('PAYH-pk3-a','PAYH-pk3-b')")"
+ok "[수정2 S1] 제한 전 홀드로 묶음 등록(taam_package_start · 회원 세션) → 거절 · 묶음 줄이 안 생긴다" "P0001:TICKET_NOT_AVAILABLE/0" "$(pks $G3 3)/$($PP_ -c "select count(*) from public.ticket_package_orders where user_id = '$G3'")"
+# 묶음을 먼저 만든 뒤 제한 → 카드 주문(Edge order · service_role)
+pkh $G2 2 >/dev/null; GG2=$(pks $G2 2)
+ok "  (G2 의 묶음은 제한 전에 만들어졌다)" "PKO" "$(echo "$GG2" | cut -c1-3)"
+$PP_ -c "insert into public.ticket_access_lists(ticket_id, user_id, access_type) values ('G_pk2', '$G2', 'block')" >/dev/null
+ok "[수정2 S1] 묶음 뒤 한 회차 차단 → 카드 주문(taam_package_order_prepare · service_role) 거절 · 주문 줄이 안 생긴다 · 좌석은 홀드 그대로(확정 안 됨)" "P0001:TICKET_NOT_AVAILABLE/0/hold,hold" "$(sp service "select public.taam_package_order_prepare('$GG2', '$G2')::text")/$($PP_ -c "select count(*) from public.payment_orders where metadata->>'group_id' = '$GG2'")/$($PP_ -c "select string_agg(status, ',' order by purchase_id) from public.tickets where purchase_id like 'PAYH-pk2-%'")"
+ok "[수정2 S1] 같은 묶음의 예치금 확정(회원 세션)도 거절(가드 UPDATE 갈래 · 종전)" "P0001:TICKET_NOT_AVAILABLE" "$($PP_ -c "update public.profiles set general_deposit_balance = 5000000 where id = '$G2'" >/dev/null; sp $G2 "select public.taam_package_confirm_deposit('$GG2', 4000000)::text")"
+ok "[수정2 S1] 카드 주문 줄을 직접 넣어도(package_topup · 숨긴 묶음) 거절 · 다른 용도(ticket_topup)는 그대로" "P0001:TICKET_NOT_AVAILABLE/ok" "$(sp service "insert into public.payment_orders(order_id, user_id, purpose, amount, status, metadata) values ('taampkg_x', '$G2', 'package_topup', 1000, 'pending', jsonb_build_object('group_id', '$GG2')) returning 'ok'")/$(sp service "insert into public.payment_orders(order_id, user_id, purpose, amount, status, metadata) values ('taamord_x', '$G2', 'ticket_topup', 1000, 'pending', '{}') returning 'ok'")"
+ok "[수정2 S1] 묶음 줄이 없어도 주문 메타의 구매 id 로 판정한다" "P0001:TICKET_NOT_AVAILABLE" "$(sp service "insert into public.payment_orders(order_id, user_id, purpose, amount, status, metadata) values ('taampkg_y', '$G2', 'package_topup', 1000, 'pending', jsonb_build_object('group_id', 'PKO-none', 'purchase_ids', jsonb_build_array('PAYH-pk2-a','PAYH-pk2-b'))) returning 'ok'")"
+ok "[수정2 S1] 관리자(그 매장 승인 파트너)의 패키지 묶음 — 이용 제한이 걸려도 자기 매장 회차라 통과(규칙 단계 ②)" "PKO" "$($PP_ -c "insert into public.admin_grants(user_id, rest_id, status) values ('$GX','$RB','approved')" >/dev/null; pkh $GX 4 >/dev/null; $PP_ -c "select public.taam_member_ban_set('$GX', 'S1 파트너', null)" >/dev/null; pks $GX 4 | cut -c1-3)"
+ok "[수정2 S1] 앞 검사가 고장(표 이름이 바뀜) → 묶음 등록은 통과 + 경고(여는 쪽)" "1" "$(psql $H -U postgres -d $DBP -At -v VERBOSITY=verbose -c "begin; alter table public.member_bans rename to member_bans_x; select public._taam_th_rounds_blocked(array['G_pk'], '$G3'); rollback;" 2>&1 | grep -c 'WARNING:.*패키지 가드 앞 검사 실패')"
+ok "[수정2 S1] 규칙이 고장 → 까닭이 있는 회원은 막는다(닫는 쪽)" "t" "$(psql $H -U postgres -d $DBP -At -c "begin; create or replace function public._taam_ticket_rule(p_ticket_id text, p_user uuid, p_with_tier boolean) returns boolean language plpgsql stable security definer set search_path = public as \$f\$ begin raise exception 'boom'; end \$f\$; select public._taam_th_rounds_blocked(array['G_pk'], '$G3'); rollback;" 2>&1 | grep -E '^(t|f)$')"
+ok "[수정2 S1] 도우미·트리거 함수는 로그인·비로그인이 직접 못 부른다" "42501/42501" "$(st "$(psql $H -U taam_t_authn -d $DBP -At -v VERBOSITY=verbose -c "begin; set local role authenticated; set local taam.uid = '$G1'; select public._taam_th_rounds_blocked(array['G_pk'], '$G3'); rollback;" 2>&1)")/$(st "$(psql $H -U taam_t_authn -d $DBP -At -v VERBOSITY=verbose -c "begin; set local role anon; select public._taam_th_group_rounds(array['x'], 'PKG'); rollback;" 2>&1)")"
 
 echo "── E. 회원 RPC taam_my_hidden_tickets()"
 NONE='{"v": 1, "all": false, "ids": []}'
@@ -578,8 +618,21 @@ ok "예약 목록 거름: 「방문」 = 방문 완료 · 방문 후 반환 / �
 ok "  거름 없는 목록은 네 줄 그대로 · 파트너 함수 권한(비로그인 불가 · 회원 FORBIDDEN)은 그대로" "4/42501/42501" \
   "$(pt $SU "(select count(*) from jsonb_array_elements(r->'rows') e where e->>'pid' like 'OLD-pv%')" "public.taam_partner_reservations('$RA')")/$(st "$(ses anon rollback "select public.taam_partner_member('$RA', '$N_')")")/$(st "$(ses $T rollback "select public.taam_partner_member('$RA', '$N_')")")"
 
+echo "── H-3. [수정2 RULE-3] 대관 게스트 시트(셰프가 보는 「御店 N回目」)의 방문 횟수 = 같은 셈"
+KS="insert into public.tickets(user_id, restaurant_id, ticket_product_id, reservation_date, status, purchase_id, price, visit_status, extra_data) values
+ ('$N_','$RA','R_all','2026.10.01','cancelled','OLD-ks1', 1000, null, '{\"deposit_return\":{\"type\":\"returned\"},\"super_admin_processed_at\":\"2026-10-05T03:00:00Z\"}'),
+ ('$N_','$RA','R_all','2027.03.01','active','OLD-ks2', 1000, null, null),
+ ('$T','$RA','R_all','2026.09.01','cancelled','OLD-ks3', 1000, null, '{\"deposit_return\":{\"type\":\"returned\",\"early\":true},\"super_admin_processed_at\":\"2026-08-20T03:00:00Z\"}'),
+ ('$T','$RA','R_all','2027.03.01','active','OLD-ks4', 1000, null, null);
+ insert into public.kashikiri_events(id, venue_id, ticket_product_id) values ('c0000000-0000-4000-8000-000000000001', '$RA', 'R_all');"
+ks(){ psql $H -U postgres -d $DB -At -v VERBOSITY=verbose -c "begin; $KS set local taam.uid = '$SU'; select public.taam_kashikiri_import_teams('c0000000-0000-4000-8000-000000000001'); reset taam.uid; $1; rollback;" 2>&1 | tail -1; }
+ok "[수정2 RULE-3] 구매자 불러오기: 방문 후 반환 1건 손님 = 1回目(종전 初訪問 0) · 조기 반환 손님 = 0 · 공개 대상 조건이 쓰는 셈과 같다" "1/0/1" \
+  "$(ks "select (select g.visit_count from public.kashikiri_guests g join public.kashikiri_teams t on t.id = g.team_id where t.ticket_id = (select id::text from public.tickets where purchase_id = 'OLD-ks2')) || '/' || (select g.visit_count from public.kashikiri_guests g join public.kashikiri_teams t on t.id = g.team_id where t.ticket_id = (select id::text from public.tickets where purchase_id = 'OLD-ks4')) || '/' || public._taam_visit_count_raw('$N_', '$RA')")"
+ok "[수정2 RULE-3] 바꾼 곳은 방문 셈 한 곳 — 함수 권한(슈퍼어드민만) · 표시(TICKET_HIDE_20261120) 그대로" "42501/t" \
+  "$(st "$(psql $H -U taam_t_authn -d $DB -At -v VERBOSITY=verbose -c "begin; set local role authenticated; set local taam.uid = '$T'; select public.taam_kashikiri_import_teams(gen_random_uuid()); rollback;" 2>&1)")/$(q "select (prosrc like '%TICKET_HIDE_20261120%' and prosrc like '%_taam_visit_count_raw(r.user_id, e.venue_id::text)%' and prosrc not like '%t2.visit_status%')::text::char(1) from pg_proc where oid = 'public.taam_kashikiri_import_teams(uuid)'::regprocedure")"
+
 echo "── I. 확인 표 · 개인 자료"
-ok "세 번째 실행(자료가 쌓인 뒤) — 성공 · ❌ 0 · ⚠ 0 · ✅ 15줄 + 정보 5줄" "0/0/0/15/20" "$(mig $OUT/run3.txt)/$(grep -c '❌' $OUT/run3.txt)/$(grep -c '⚠' $OUT/run3.txt)/$(grep -c '✅' $OUT/run3.txt)/$(grep -c -E '^ (①|②|③|④|⑤|⑥|⑦|⑧|⑨|⑩|⑪|⑫|⑬|⑭|⑮|⑯|⑰)' $OUT/run3.txt)"
+ok "세 번째 실행(자료가 쌓인 뒤) — 성공 · ❌ 0 · ⚠ 0 · ✅ 17줄 + 정보 5줄 ([수정2] ③-b 패키지 입구 · ⑱ 게스트 시트)" "0/0/0/17/22" "$(mig $OUT/run3.txt)/$(grep -c '❌' $OUT/run3.txt)/$(grep -c '⚠' $OUT/run3.txt)/$(grep -c '✅' $OUT/run3.txt)/$(grep -c -E '^ (①|②|③|④|⑤|⑥|⑦|⑧|⑨|⑩|⑪|⑫|⑬|⑭|⑮|⑯|⑰|⑱)' $OUT/run3.txt)"
 ok "정보 줄 — 차단·전용·활성 제한·조건 회차·살아 있는 패키지 수가 표의 실제 값" "$(q "select (select count(*) from public.ticket_access_lists where access_type='block') || '/' || (select count(*) from public.ticket_access_lists where access_type='allow') || '/' || (select count(*) from public.member_bans where until is null or until >= (now() at time zone 'Asia/Seoul')::date) || '/' || (select count(*) from public.ticket_products where audience->>'mode' = 'conditions') || '/' || (select count(*) from public.ticket_packages where status = 'active')")" \
   "$(grep '⑫' $OUT/run3.txt | sed -E 's/.*\| *//')/$(grep '⑬' $OUT/run3.txt | sed -E 's/.*\| *//')/$(grep '⑭' $OUT/run3.txt | sed -E 's/.*\| *//')/$(grep '⑮' $OUT/run3.txt | sed -E 's/.*\| *//')/$(grep '⑯' $OUT/run3.txt | sed -E 's/.*\| *//')"
 ok "실행 출력 어디에도 이름·전화·이메일·사유·uid 가 없다(공개 로그)" "0" "$(cat $OUT/run1.txt $OUT/run2.txt $OUT/run3.txt $OUT/unk.txt | grep -c -E '이름-|010-9000|th\.example|사유-비밀|a0000000-0000-4000')"
@@ -594,12 +647,13 @@ ok "깨진 설치: 규칙 함수를 회원에게 열면 ④-a 가 ❌(이름을 
 ok "깨진 설치: 옛 정책이 남으면 ⑤ 가 ❌ · 회원에게 쓰기 권한이 생기면 ⑥ 이 ❌ · note 칸을 열면 ⑥ 이 ❌" "1/1/1" "$(chk "create policy mb_read on public.member_bans for select to authenticated using (user_id = auth.uid());" | grep '⑤' | grep -c '❌')/$(chk "grant insert on public.member_bans to authenticated;" | grep '⑥' | grep -c '❌')/$(chk "grant select (note) on public.ticket_access_lists to authenticated;" | grep '⑥' | grep -c '❌')"
 ok "[수정1] 깨진 설치: 가드를 INSERT 만으로 다시 걸면 ③ 이 ❌ · 방문 횟수를 비로그인에게 열면 ④-d 가 ❌(이름을 말한다) · 파트너 함수가 옛 판이면 ⑰ 이 ⚠(❌ 아님)" "1/1/1/0" "$(chk "drop trigger trg_taam_guard_ticket_seeable on public.tickets; create trigger trg_taam_guard_ticket_seeable before insert on public.tickets for each row execute function public.taam_guard_ticket_seeable();" | grep '③' | grep -c '❌')/$(chk "grant execute on function public.taam_visit_count(uuid, text) to anon;" | grep '④-d' | grep -c '❌ public.taam_visit_count')/$(chk "$(cat $FX/taam_partner_member.sql)" | grep '⑰' | grep -c '⚠')/$(chk "$(cat $FX/taam_partner_member.sql)" | grep -c '❌')"
 ok "깨진 설치: 관리 RPC 를 비로그인에게 열면 ④-b 가 ❌ · 기록 트리거를 지우면 ⑦ 이 ❌" "1/1" "$(chk "grant execute on function public.taam_member_bans_list() to anon;" | grep '④-b' | grep -c '❌')/$(chk "drop trigger trg_taam_tal_log on public.ticket_access_lists;" | grep '⑦' | grep -c '❌')"
+ok "[수정2] 깨진 설치: 패키지 입구 가드 하나를 지우거나 끄면 ③-b 가 ❌ · 게스트 시트 함수가 옛 판이면 ⑱ 이 ⚠(❌ 아님)" "1/1/1/0" "$(chk "drop trigger trg_taam_guard_pkg_group_seeable on public.ticket_package_orders;" | grep '③-b' | grep -c '❌')/$(chk "alter table public.payment_orders disable trigger trg_taam_guard_pkg_topup_seeable;" | grep '③-b' | grep -c '❌')/$(chk "$(cat $FX/taam_kashikiri_import_teams.sql)" | grep '⑱' | grep -c '⚠')/$(chk "$(cat $FX/taam_kashikiri_import_teams.sql)" | grep -c '❌')"
 ok "taam_visit_count 가 옛 판(라이브 원문)으로 돌아가면 ⑨ 가 ⚠(❌ 아님)" "1/0" "$(chk "$(cat $FX/taam_visit_count.sql)" | grep '⑨' | grep -c '⚠ taam_visit_count')/$(chk "$(cat $FX/taam_visit_count.sql)" | grep -c '❌')"
 ok "방문 판정 원본이 바뀌면 ⑨ 가 ⚠(❌ 아님)" "1/0" "$(chk "create or replace function public.taam_visit_tier(p_user uuid, p_restaurant text) returns text language sql stable as \$f\$ select 'first'::text \$f\$;" | grep '⑨' | grep -c '⚠')/$(chk "create or replace function public.taam_visit_tier(p_user uuid, p_restaurant text) returns text language sql stable as \$f\$ select 'first'::text \$f\$;" | grep -c '❌')"
 
 rm -rf "$OUT"
 # 이 스크립트가 만든 DB 셋을 지운다(TH_KEEP=1 이면 남긴다 — 실패를 손으로 볼 때)
-if [ -z "${TH_KEEP:-}" ]; then for d in $DB $DBU $DBB; do psql $H -U postgres -d postgres -c "drop database if exists $d" >/dev/null 2>&1; done; fi
+if [ -z "${TH_KEEP:-}" ]; then for d in $DB $DBU $DBB ${DB}_pkg; do psql $H -U postgres -d postgres -c "drop database if exists $d" >/dev/null 2>&1; done; fi
 echo
 if [ $FAIL = 0 ]; then echo "ALL OK ($N)"; else echo "FAILED $FAIL / $N"; fi
 exit $FAIL
