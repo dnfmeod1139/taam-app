@@ -241,6 +241,31 @@ const TOKFRAG = 'access_token=' + ATT_JWT + '&refresh_token=attrt&expires_in=360
   const H7 = await run('/', {}, /^$/, 9000, recPreset('old-webview'), { noPayNav: true, orders: { status: 'pending', metadata: { ticket_id: '1789' } }, hook: async pg => pg.evaluate(() => ({ pop: !!document.getElementById('pnInterruptPop'), rec: localStorage.getItem('taam_paynav_trip') })) });
   ok('RECREATE⑨ 결제 내비게이션이 없는 앱(1.03)·웹 = 아무 일도 안 한다(1단계의 대기 시트가 맡는다)', H7.x && !H7.x.pop && !first(H7.ev, /payment_orders READ/), JSON.stringify(H7.x));
 
+  // ⑩ INTEG — 출시 후보 통합(2026-11-21): 1단계 「결제 완료 복귀 기억」(taam_tossret_pend · 15분 · 로그인 없는 마무리의 「다시 확인」·「처리 중」)이
+  //    _tossPayPending() 을 참으로 두는 동안에도, 승인이 돌고 있지 않으면 푸시 탭·App Link 는 곧 옮긴다(기억은 sessionStorage — 옮긴 페이지가 이어 확인).
+  //    통합 전 판(9022927)에서는 ❌ — 푸시는 3분 기다리다 버려졌고 App Link 는 「지금은 열 수 없어요」였다
+  const PUSHL = 'PushNotifications:pushNotificationActionPerformed';
+  const pendHook = (url, kind) => async (pg, rec) => {
+    await pg.evaluate(a => { _tossRetPendSet({ pk: a.pk, oid: a.oid, amt: 400000, rt: '', n: 3 }); window._tossConfirmRunning = false; window._tossReturnPendingAt = 0; try { document.activeElement && document.activeElement.blur(); } catch (e) {} }, { pk: PK, oid: OID });
+    const st = await pg.evaluate(() => ({ pend: !!_tossRetPendGet(), payPending: _tossPayPending() }));
+    rec('fire');
+    if (kind === 'push') await pg.evaluate(a => { ((window.__capL || {})[a.k] || []).forEach(cb => cb({ actionId: 'tap', notification: { data: { url: a.u } } })); }, { k: PUSHL, u: url });
+    else await pg.evaluate(u => { ((window.__capL || {})['App:appUrlOpen'] || []).forEach(cb => cb({ url: u })); }, 'https://taam-app.vercel.app' + url);
+    await pg.waitForTimeout(2000);
+    return st;
+  };
+  const I1 = await run('/', {}, /ticket=888/, 2500, '', { hook: pendHook('/?ticket=888', 'push') });
+  const f1 = first(I1.ev, /^fire/), n1 = first(I1.ev, /^NAV/);
+  ok('INTEG① (전제) 복귀 기억이 남아 _tossPayPending() 이 참', !!(I1.x && I1.x.pend && I1.x.payPending), JSON.stringify(I1.x));
+  ok('INTEG② 그 동안 누른 푸시 — 승인이 돌지 않으면 곧 옮긴다(3분 기다리다 버리지 않는다)', !!f1 && !!n1 && n1.t - f1.t < 1500, n1 && f1 ? (n1.t - f1.t) + 'ms 뒤' : '이동 없음');
+  const I2 = await run('/', {}, /ticket=901/, 2500, '', { hook: pendHook('/?ticket=901', 'link') });
+  ok('INTEG③ 그 동안 받은 App Link(?ticket=) — 연다', !!first(I2.ev, /^NAV/), first(I2.ev, /^NAV/) ? 'NAV' : '이동 없음');
+  const I3 = await run('/', {}, /ticket=902/, 2500, '', { hook: async pg => {
+    await pg.evaluate(() => { window._tossConfirmRunning = true; try { document.activeElement && document.activeElement.blur(); } catch (e) {} });
+    await pg.evaluate(u => { ((window.__capL || {})['App:appUrlOpen'] || []).forEach(cb => cb({ url: u })); }, 'https://taam-app.vercel.app/?ticket=902');
+    await pg.waitForTimeout(1500); return null; } });
+  ok('INTEG④ (통제) 승인이 도는 중이면 App Link 를 열지 않는다', !first(I3.ev, /^NAV/));
+
   // ③ error.html?pay=1
   const ctx = await br.newContext({ viewport: { width: 390, height: 844 } }); const pg = await ctx.newPage();
   await pg.route('**/*', r => r.request().url().startsWith(BASE) ? r.continue() : r.abort());

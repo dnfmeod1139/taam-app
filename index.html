@@ -12248,7 +12248,8 @@ function _taamRouteAppLink(u){
     var q = _taamSafeAppQuery(raw, TAAM_APPLINK_KEYS);
     if (!q) return false;
     var _pend = false, _busy = '';
-    try { _pend = (typeof _tossPayPending === 'function') && _tossPayPending(); } catch(_pe){ _pend = true; }
+    // 🔧 2026-11-21(출시 후보 통합) 푸시 탭(_npOpenPushUrl)과 같은 기준 — 1단계의 「결제 완료 복귀 기억」(15분)만 남았을 때는 열어도 된다(다시 그려진 페이지가 이어 확인한다)
+    try { _pend = !!window._tossConfirmRunning || ((typeof _npReturnStarting === 'function') ? _npReturnStarting() : ((typeof _tossPayPending === 'function') && _tossPayPending())); } catch(_pe){ _pend = true; }
     try { _busy = (typeof _taamBusyNow === 'function') ? (_taamBusyNow() || '') : ''; } catch(_be){ _busy = ''; }
     var inv = new URLSearchParams(q).get('invite');
     if (inv) {
@@ -13347,6 +13348,16 @@ function _vpGapPx(){
     if (!gnb || getComputedStyle(gnb).display === 'none') return 0;
     return window.innerHeight - gnb.getBoundingClientRect().bottom;
   } catch(_e){ return 0; }
+}
+// 🆕 2026-11-21(출시 후보 통합) 결제 복귀 직후 「승인 요청이 곧 나간다」 — 1단계가 _tossPayPending 에 더한 결제 완료 복귀 기억(15분)·마무리 화면은 빼고 본다.
+//   푸시 탭(_npOpenPushUrl)·App Link(_taamRouteAppLink)가 쓴다 — 그 기억은 sessionStorage 라 페이지를 옮겨도 다시 그려진 페이지가 같은 결제를 이어 확인한다.
+//   (2단계가 이 둘을 만든 때의 _tossPayPending 과 같은 기준 · 승인이 도는 중(_tossConfirmRunning)은 부르는 쪽이 따로 본다)
+function _npReturnStarting(){
+  try {
+    if (window._tossReturnPendingAt && Date.now() - window._tossReturnPendingAt < 30000) return true;
+    var q = String(location.search || '') + String(location.hash || '');
+    return /paymentKey|authKey|customerKey/i.test(q);
+  } catch(_e){ return true; }
 }
 function _tossPayPending(){
   try {
@@ -78922,13 +78933,17 @@ window._npBindUser = _npBindUser;
 //   좌석 홀드가 풀렸다(처음 신고와 같은 증상). 그래서 결제 복귀가 도는 동안(_tossPayPending)에는 옮기지 않고,
 //   승인이 돌았다 끝난 뒤(또는 승인 없이 30초 창이 지난 뒤) 옮긴다. 3분이 지나도 안 끝나면 옮기지 않는다(결제가 먼저다).
 //   0.1초마다 본다 — 승인(토스 승인 + 서버 확정)은 네트워크 왕복이라 그보다 길다. 혹시 못 보고 지나쳐도 30초 창 뒤에 옮긴다(결제는 안전).
+//   🔧 2026-11-21(출시 후보 통합 — 1단계 S1R3-SPLIT-01 과 맞물림) _tossPayPending() 을 그대로 쓰지 않는다 — 1단계가 거기에 「결제 완료 복귀 기억」
+//     (taam_tossret_pend · 최대 15분 · 로그인 없는 마무리가 「다시 확인」·「처리 중」에 머무는 동안)과 마무리 화면(tossRetOverlay)을 더해, 앱 안에서
+//     그 기억이 남으면 승인이 돌지 않는데도 푸시 탭이 3분 기다리다 버려졌다. 그 기억은 sessionStorage 라 옮긴 뒤 다시 그려진 페이지가 같은 결제를
+//     이어 확인한다(_tossHandleReturn · 3번까지) — 그래서 여기서는 「승인이 도는 중」과 「복귀 직후 승인 요청이 곧 나간다(30초 창 · 주소의 결제키)」만 기다린다(_npReturnStarting — _tossPayPending 옆).
 function _npOpenPushUrl(href){
   var t0 = Date.now(), sawRun = false;
   (function tick(){
     var wait = false;
     try {
       if (window._tossConfirmRunning) { sawRun = true; wait = true; }
-      else if (!sawRun && typeof _tossPayPending === 'function' && _tossPayPending()) wait = true;
+      else if (!sawRun && _npReturnStarting()) wait = true;
     } catch(_e){ wait = true; }
     if (wait) {
       if (Date.now() - t0 > 180000) { console.warn('[native-push] 결제 확인이 끝나지 않아 푸시 이동을 그만둠'); return; }
