@@ -16,6 +16,10 @@
 #        — 다시 만들어진 앱(프로세스 복원 · 최근 앱)이 처음 연 링크를 appUrlOpen 으로 또 받지 않게
 #        (2026-11-16 적대 리뷰 S2-BUILD-2: 크롬 「TAAM 앱 열기」로 시작된 task 는 다시 만들어질 때마다
 #         옛 ?toss_pay=success&paymentKey=… 를 또 받아 결제 확인이 엉뚱하게 다시 돌았다)
+#      + super.onCreate **뒤에** TaamPayNavPlugin.restorePaymentPage(this, getBridge(), savedInstanceState)
+#        · onSaveInstanceState 에서 TaamPayNavPlugin.savePaymentPage(getBridge(), outState)
+#        — 결제 도중(카카오톡·카드 앱에 가 있는 동안) 안드로이드가 앱을 내렸다 다시 만들면 Capacitor 는 언제나 앱 첫 화면을 새로 열어
+#          앱 안 결제 페이지(결제를 끝낼 유일한 곳)가 사라졌다 — 그 기록을 남겼다 되살린다(2026-11-16 적대 리뷰 3차 S2R3-AND-RECREATE)
 #   ③ MainActivity 에 앱 복귀 스킴 playtaam:// intent-filter
 #      (토스 card.appScheme — ISP/페이북 앱이 결제 뒤 이 스킴으로 앱을 다시 부른다)
 #   ④ MainActivity 에 푸시 탭 action OPEN_TAAM intent-filter (+ DEFAULT)
@@ -46,6 +50,9 @@ RETURN_SCHEME = 'playtaam'
 PUSH_ACTION = 'OPEN_TAAM'   # supabase/functions/send-push/index.ts 의 android.notification.click_action 과 같은 글자
 REGISTER_LINE = 'registerPlugin(TaamPayNavPlugin.class);'
 RESET_LINE = 'TaamPayNavPlugin.resetStaleLaunchIntent(this, savedInstanceState);'
+RESTORE_LINE = 'TaamPayNavPlugin.restorePaymentPage(this, getBridge(), savedInstanceState);'
+SAVE_LINE = 'TaamPayNavPlugin.savePaymentPage(getBridge(), outState);'
+LINES = (REGISTER_LINE, RESET_LINE, RESTORE_LINE, SAVE_LINE)
 
 
 def fail(msg):
@@ -82,10 +89,10 @@ def copy_plugin(main_path):
 
 def patch_main_activity(main_path):
     src = open(main_path, encoding='utf-8').read()
-    if REGISTER_LINE in src and RESET_LINE in src:
+    if all(x in src for x in LINES):
         print('ℹ️  MainActivity — 이미 등록됨')
         return
-    if REGISTER_LINE in src or RESET_LINE in src:
+    if any(x in src for x in LINES):
         fail('MainActivity 에 결제 내비게이션이 반쯤만 들어가 있습니다(옛 스크립트?) — android/ 를 새로 만드세요:\n' + src)
     # cap add 가 만드는 그대로의 모양(빈 클래스)만 고친다. 누가 손댄 MainActivity 면
     # 어디에 넣어야 할지 모르니 멈춘다(엉뚱한 곳에 넣어 빌드를 깨는 것보다 낫다).
@@ -103,6 +110,15 @@ def patch_main_activity(main_path):
         '        ' + RESET_LINE + '\n'
         '        ' + REGISTER_LINE + '\n'
         '        super.onCreate(savedInstanceState);\n'
+        '        // ⚠ 결제 도중 다시 만들어졌으면(프로세스·렌더러를 내림 · 「활동 유지 안함」) 브리지가 막 만든 WebView 에 앱 안 결제 페이지를 되살린다\n'
+        '        ' + RESTORE_LINE + '\n'
+        '    }\n'
+        '\n'
+        '    @Override\n'
+        '    public void onSaveInstanceState(Bundle outState) {\n'
+        '        super.onSaveInstanceState(outState);\n'
+        '        // 결제 페이지(카카오페이·카드사 …)에 있으면 그 기록을 남긴다 — 위 onCreate 가 되살린다\n'
+        '        ' + SAVE_LINE + '\n'
         '    }\n'
         '}'
     )
@@ -112,7 +128,7 @@ def patch_main_activity(main_path):
         if 'import android.os.Bundle;' not in src:
             fail('MainActivity 에 import 를 넣지 못했습니다')
     open(main_path, 'w', encoding='utf-8').write(src)
-    print('✅ MainActivity — registerPlugin(TaamPayNavPlugin.class) 추가')
+    print('✅ MainActivity — registerPlugin(TaamPayNavPlugin.class) · 결제 페이지 저장·복원 추가')
 
 
 def patch_manifest():
@@ -178,7 +194,11 @@ def main():
     i_reg = act.find(REGISTER_LINE)
     i_rst = act.find(RESET_LINE)
     i_sup = act.find('super.onCreate(')
-    ok = (i_reg >= 0 and i_sup > i_reg and 0 <= i_rst < i_sup
+    i_res = act.find(RESTORE_LINE)
+    i_ssv = act.find('super.onSaveInstanceState(outState);')
+    i_sav = act.find(SAVE_LINE)
+    ok = (i_reg >= 0 and i_sup > i_reg and 0 <= i_rst < i_sup and i_res > i_sup and 0 <= i_ssv < i_sav
+          and all(act.count(x) == 1 for x in LINES)
           and os.path.exists(os.path.join(os.path.dirname(main_path), 'TaamPayNavPlugin.java'))
           and ('android:scheme="%s"' % RETURN_SCHEME) in open(MANIFEST, encoding='utf-8').read()
           and open(MANIFEST, encoding='utf-8').read().count('android:name="%s"' % PUSH_ACTION) == 1)

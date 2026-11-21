@@ -100,14 +100,14 @@ chk = step('결제 내비게이션 포함 확인 (APK')
 ok('codemagic: 「결제 내비게이션 포함 확인 (APK …)」 스텝이 있다', chk is not None)
 
 
-def fake_apk(base, manifest_text, classes):
+def fake_apk(base, manifest_text, classes, extra=('savePaymentPage', 'restorePaymentPage')):
     shutil.rmtree(os.path.join(base, 'android'), ignore_errors=True)
     apkd = os.path.join(base, 'android/app/build/outputs/apk/release')
     mmd = os.path.join(base, 'android/app/build/intermediates/merged_manifest/release')
     os.makedirs(apkd)
     os.makedirs(mmd)
     with zipfile.ZipFile(os.path.join(apkd, 'app-release.apk'), 'w') as z:
-        z.writestr('classes.dex', ('dex\n035\0' + '\0'.join(classes) + '\0resetStaleLaunchIntent\0').encode())
+        z.writestr('classes.dex', ('dex\n035\0' + '\0'.join(classes) + '\0resetStaleLaunchIntent\0' + '\0'.join(extra) + '\0').encode())
         z.writestr('assets/capacitor.plugins.json', '[{"pkg":"@capacitor/app","classpath":"com.capacitorjs.plugins.app.AppPlugin"}]')
         z.writestr('assets/capacitor.config.json', '{"plugins":{"App":{"disableBackButtonHandler": true}}}')
     open(os.path.join(mmd, 'AndroidManifest.xml'), 'w', encoding='utf-8').write(manifest_text)
@@ -134,6 +134,9 @@ if chk:
         fake_apk(t, src, CLS[:2] + CLS[3:])
         c, o = run(chk, t)
         ok('APK 확인: 권한 거름 클래스(PayChromeClient)가 빠지면 실패', c != 0 and 'PayChromeClient; 없음' in o)
+        fake_apk(t, src, CLS, extra=('savePaymentPage',))
+        c, o = run(chk, t)
+        ok('APK 확인: 결제 페이지 되살림(restorePaymentPage)이 빠지면 실패 — S2R3-AND-RECREATE', c != 0 and '❌ restorePaymentPage 없음' in o)
     finally:
         shutil.rmtree(t, ignore_errors=True)
 print('──────── 실패 %d' % fails)

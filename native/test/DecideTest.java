@@ -147,6 +147,29 @@ public class DecideTest {
     ok("하위 프레임: http(s) · about · data · blob = 막지 않음", !TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("https://x.example"), false, false, false)
         && !TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("about:blank"), false, false, false) && !TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("data:text/html,x"), false, false, false)
         && !TaamPayNavPlugin.blocksFrameAppLaunch(Uri.parse("blob:https://x/1"), false, false, false) && !TaamPayNavPlugin.blocksFrameAppLaunch(null, false, false, false));
+    // 결제 복귀 주소 실패 → 결제키를 실은 오류 화면 (2026-11-20 적대 리뷰 4차 · S2R3-IOS-1 과 같은 처리) — 옛 판(cfda4d5)엔 함수가 없다(리플렉션 · ❌)
+    java.lang.reflect.Method rem = null;
+    try { rem = TaamPayNavPlugin.class.getDeclaredMethod("returnErrorUrl", Uri.class, boolean.class, Set.class, String.class); rem.setAccessible(true); } catch (NoSuchMethodException e) { }
+    Set<String> srv = new HashSet<>(Arrays.asList("taam-app.vercel.app"));
+    String ERR = "https://localhost/error.html";
+    ok("복귀 실패: 함수 있음(returnErrorUrl)", rem != null);
+    if (rem != null) {
+      String r1 = (String) rem.invoke(null, Uri.parse("https://taam-app.vercel.app/?toss_pay=success&paymentKey=tgen_1&orderId=taamtkt_1&amount=100#access_token=x"), true, srv, ERR);
+      ok("복귀 실패: successUrl → error.html?pay=1&ret=<인코딩 · 조각 버림>", (ERR + "?pay=1&ret=" + Uri.encode("https://taam-app.vercel.app/?toss_pay=success&paymentKey=tgen_1&orderId=taamtkt_1&amount=100")).equals(r1));
+      ok("복귀 실패: 카드 등록 복귀(toss_billing) · 토스가 붙인 message(%인코딩·+)", rem.invoke(null, Uri.parse("https://taam-app.vercel.app/?toss_billing=fail&code=X&message=%EC%B7%A8%EC%86%8C+됨"), true, srv, ERR) == null
+          && rem.invoke(null, Uri.parse("https://taam-app.vercel.app/?toss_billing=fail&code=X&message=%EC%B7%A8%EC%86%8C+%EB%90%A8"), true, srv, ERR) != null);
+      ok("복귀 실패: 결제 복귀가 아닌 앱 주소 · /pay/ · http · 다른 호스트 · localhost · 하위 프레임 · 쿼리 없음 = null(종전)",
+         rem.invoke(null, Uri.parse("https://taam-app.vercel.app/?ticket=1"), true, srv, ERR) == null
+         && rem.invoke(null, Uri.parse("https://taam-app.vercel.app/pay/?toss_pay=success"), true, srv, ERR) == null
+         && rem.invoke(null, Uri.parse("http://taam-app.vercel.app/?toss_pay=success"), true, srv, ERR) == null
+         && rem.invoke(null, Uri.parse("https://evil.example/?toss_pay=success"), true, srv, ERR) == null
+         && rem.invoke(null, Uri.parse("https://localhost/?toss_pay=success"), true, srv, ERR) == null
+         && rem.invoke(null, Uri.parse("https://taam-app.vercel.app/?toss_pay=success"), false, srv, ERR) == null
+         && rem.invoke(null, Uri.parse("https://taam-app.vercel.app/"), true, srv, ERR) == null
+         && rem.invoke(null, Uri.parse("https://taam-app.vercel.app/?xtoss_pay=success"), true, srv, ERR) == null);
+      ok("복귀 실패: 쿼리에 따옴표·꺾쇠(%가 아닌 날 글자)가 있으면 null — error.html 이 그대로 다시 열 모양만",
+         rem.invoke(null, Uri.parse("https://taam-app.vercel.app/?toss_pay=success&x=\"><b>"), true, srv, ERR) == null);
+    }
     System.out.println((fails == 0 ? "✅ 전부 통과 " : "❌ 실패 " + fails + " / ") + n + "건");
     System.exit(fails == 0 ? 0 : 1);
   }

@@ -95,6 +95,16 @@ s = open(sys.argv[1], encoding='utf-8').read()
 r, a, b = s.find('TaamPayNavPlugin.resetStaleLaunchIntent(this, savedInstanceState);'), s.find('registerPlugin(TaamPayNavPlugin.class);'), s.find('super.onCreate(')
 sys.exit(0 if 0 <= r < a < b and s.count('resetStaleLaunchIntent(') == 1 else 1)
 PY2
+python3 - "$MA" <<'PY3' && ok "android: 결제 페이지 저장(onSaveInstanceState · super 뒤) · 되살림(super.onCreate 뒤) — S2R3-AND-RECREATE" || ng "android: 결제 페이지 저장·되살림 줄"
+import re, sys
+s = open(sys.argv[1], encoding='utf-8').read()
+sup, res = s.find('super.onCreate('), s.find('TaamPayNavPlugin.restorePaymentPage(this, getBridge(), savedInstanceState);')
+m = re.search(r'public void onSaveInstanceState\(Bundle outState\) \{\s*super\.onSaveInstanceState\(outState\);[^}]*TaamPayNavPlugin\.savePaymentPage\(getBridge\(\), outState\);\s*\}', s)
+sys.exit(0 if 0 <= sup < res and m and s.count('restorePaymentPage(') == 1 and s.count('savePaymentPage(') == 1 else 1)
+PY3
+H2="$TMP/h2"; mkandroid "$H2"
+printf 'package com.playtaam.app;\n\nimport android.os.Bundle;\nimport com.getcapacitor.BridgeActivity;\n\npublic class MainActivity extends BridgeActivity {\n    @Override\n    protected void onCreate(Bundle savedInstanceState) {\n        TaamPayNavPlugin.resetStaleLaunchIntent(this, savedInstanceState);\n        registerPlugin(TaamPayNavPlugin.class);\n        super.onCreate(savedInstanceState);\n    }\n}\n' > "$H2/android/app/src/main/java/com/playtaam/app/MainActivity.java"
+if (cd "$H2" && TAAM_ROOT=. python3 "$ROOT/scripts/android_paynav.py" >/dev/null 2>&1); then ng "android: 저장·되살림이 빠진 옛 판 MainActivity 를 통과시킴"; else ok "android: 저장·되살림이 빠진 옛 판 MainActivity 는 실패(새로 만들어야)"; fi
 H="$TMP/h"; mkandroid "$H"
 printf 'package com.playtaam.app;\n\nimport android.os.Bundle;\nimport com.getcapacitor.BridgeActivity;\n\npublic class MainActivity extends BridgeActivity {\n    @Override\n    protected void onCreate(Bundle savedInstanceState) {\n        registerPlugin(TaamPayNavPlugin.class);\n        super.onCreate(savedInstanceState);\n    }\n}\n' > "$H/android/app/src/main/java/com/playtaam/app/MainActivity.java"
 if (cd "$H" && TAAM_ROOT=. python3 "$ROOT/scripts/android_paynav.py" >/dev/null 2>&1); then ng "android: 옛 스크립트로 반쯤 고친 MainActivity 를 통과시킴"; else ok "android: 옛 스크립트로 반쯤 고친 MainActivity 는 실패(새로 만들어야)"; fi

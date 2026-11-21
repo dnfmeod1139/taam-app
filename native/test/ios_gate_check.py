@@ -59,6 +59,21 @@ allows = body('static func allows(isMainFrame: Bool, scheme: String, host: Strin
 ok('판정: 메인 프레임이 아니면 거절 · 스킴·호스트 소문자 비교', 'guard isMainFrame else { return false }' in allows and 'allowed.contains { $0.scheme == s && $0.host == h }' in allows
    and 'scheme.lowercased()' in allows and 'host.lowercased()' in allows)
 ok('Swift 키워드 protocol 은 백틱(`protocol`)으로', '.protocol' not in src.replace('.`protocol`', ''))
+# 2026-11-20 적대 리뷰 4차 S2R3-IOS-2 — 문지기는 "bridge" 메시지 핸들러만 막는다. Capacitor 의 두 번째 통로 prompt()(CapacitorCookies.get · set —
+#   대화상자 없이 앱 호스트 쿠키를 읽고 아무 도메인에 HttpOnly 쿠키까지 쓰고, action 이 없으면 as! String 으로 앱이 죽는다)는 uiDelegate 가 받는다.
+ui = src[src.find('extension TaamWebViewProxy: WKUIDelegate'):]
+pr = ''
+i = ui.find('runJavaScriptTextInputPanelWithPrompt prompt: String')
+if i >= 0:
+    j = ui.find('{', i); d = 0
+    for k in range(j, len(ui)):
+        d += (ui[k] == '{') - (ui[k] == '}')
+        if d == 0:
+            pr = ui[j + 1:k]; break
+ok('두 번째 통로(prompt): 프록시가 CapacitorCookies 프롬프트를 어느 출처든 버린다(completionHandler(nil)) · 평범한 prompt 는 Capacitor 로',
+   0 <= pr.find('TaamPayNavPlugin.isCookieBridgePrompt(prompt)') < pr.find('completionHandler(nil)') < pr.find('t.webView(webView, runJavaScriptTextInputPanelWithPrompt: prompt'))
+icb = body('static func isCookieBridgePrompt(_ prompt: String) -> Bool') or ''
+ok('두 번째 통로(prompt): 판정 = JSON 객체 · type 문자열 · "CapacitorCookies." 로 시작', 'type.hasPrefix("CapacitorCookies.")' in icb and 'as? [String: Any]' in icb)
 
 
 # ② 판정 규칙 — allows() 와 같은 식을 실제 출처 모양에 (server.url · iosScheme https → capacitor://localhost)

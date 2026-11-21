@@ -68,6 +68,33 @@ package com.playtaam.app;
 //        앱을 띄운다).
 //      · 앱 스킴 실행 인텐트도 intent:// 와 똑같이 정리한다(BROWSABLE · component · selector · 플래그) — 웹에서 부를 수 없게
 //        BROWSABLE 을 뺀 다른 앱의 화면에 닿지 않게(S2R2-AND-B3 · 크롬은 외부 프로토콜에 언제나 BROWSABLE 을 붙인다).
+//      · 하위 프레임(iframe)이 연 intent:// 의 browser_fallback_url 은 앱 최상위 화면에 띄우지 않는다 — 크롬은 그 프레임 안에만 연다
+//        (InterceptNavigationDelegateImpl.handleSubframeExternalProtocol). 결제 페이지 안의 광고·분석·3-D Secure iframe 이나
+//        sandbox iframe 이 제스처 없이 아무 사이트를 주소창 없는 최상위 화면에 띄우고 그 사이트가 「결제 페이지」 대접을 받던 것
+//        (2026-11-16 적대 리뷰 3차 S2R3-AND-FRAMEFB). 사용자가 누른 하위 프레임이면 Play 스토어로(앱 설치), 아니면 아무것도 안 한다.
+//        Capacitor 의 shouldOverrideLoad(Uri) 는 프레임을 모르므로 PayWebViewClient 가 같은 호출 안에서 프레임·제스처를 적어 넘긴다.
+//        하위 프레임이 「결제 중」인지는 커밋된 화면으로만 본다 — 토스로 막 보낸 30초 창에는 아직 앱 화면이 커밋돼 있고, 그때의
+//        하위 프레임은 앱 화면의 iframe 이다.
+//  10) 결제 도중 앱이 다시 만들어질 때(안드로이드가 프로세스·렌더러를 내림 · 「활동 유지 안함」) — 앱 안 결제 페이지를 되살린다.
+//      카카오톡·카드 앱에 가 있는 동안 TAAM 이 내려가면 Capacitor 는 언제나 앱 첫 화면(appUrl)을 새로 열었다(Bridge.loadWebView ·
+//      WebView 상태 저장·복원 없음). 결제를 끝낼 수 있는 유일한 곳(카카오 → 토스 → successUrl 을 잇는 앱 안 결제 페이지)이
+//      사라져 승인이 안 되고 홀드만 풀렸다 — 처음 신고의 증상이 말없이 돌아왔다(2026-11-16 적대 리뷰 3차 S2R3-AND-RECREATE).
+//      · MainActivity.onSaveInstanceState → savePaymentPage: 지금 화면이 결제 페이지면 WebView.saveState(뒤로 기록) + 시각
+//      · MainActivity.onCreate(super 뒤) → restorePaymentPage: 15분 안의 기록이면 Capacitor 가 막 시작한 앱 주소 이동을 멈추고
+//        (stopLoading — 남아 있으면 NavigationControllerImpl::LoadIfNecessary 가 되살린 기록 대신 그 이동을 연다) restoreState.
+//        되살리지 못하면 앱 첫 화면을 다시 연다(종전).
+//      · 렌더러가 내려가면(onRenderProcessGone — Capacitor 는 false = 앱 종료) 결제 페이지일 때만 true + 액티비티를 다시 만든다.
+//        시스템이 내린 것(didCrash=false)이면 그 순간 기록을 들고 가 되살리고, 렌더러가 죽은 것이면 되살리지 않는다(같은 페이지가
+//        또 죽는다). 1분 안에 또 내려가면 종전대로(앱 종료) — 되풀이 고리를 막는다.
+//      ⚠ 이것만 믿지 않는다 — Capacitor 는 브리지를 만들 때마다 세션 쿠키를 지우고(CapacitorCookies.load) 프로세스가 죽으면
+//        쿠키도 없다. 되살린 결제 페이지가 이어지지 못하면 index.html(결제 중단 안내 — 「다시 결제」)이 받는다.
+//  11) CapacitorCookies 의 JS 인터페이스(CapacitorCookiesAndroidInterface)를 뗀다 — addJavascriptInterface 라 모든 프레임·출처가
+//      부르고 setCookie(아무 도메인, 아무 쿠키)를 쓸 수 있었다. 결제 흐름을 앱 안에 붙잡으면서 카카오·카드사와 거기서 이어진 사이트가
+//      닿게 됐다(iOS S2R3-IOS-2 와 같은 구멍). TAAM 은 CapacitorCookies 를 켜지 않는다 — native-bridge.js 는 그 인터페이스가 없으면
+//      건너뛴다(typeof 검사).
+//  12) 결제 복귀 주소(앱 주소 ?toss_pay= · ?toss_billing=) 자체가 실패하면 error.html?pay=1&ret=<그 주소> — 오류 화면의 첫 버튼
+//      「결제 확인 다시 시도」가 그 주소를 다시 연다(결제키를 버리지 않는다 · iOS S2R3-IOS-1 과 같은 처리). 종전엔 「다시 시도」가
+//      앱 첫 화면으로 가 승인 요청이 영영 안 나갔다. 서비스워커가 앱 화면을 받으면 여기까지 오지 않는다.
 //
 // 결과: 카카오톡에서 결제를 마치고 앱으로 돌아오면 WebView 는 카카오 결제 페이지에
 //   그대로 있고, 그 페이지가 토스 → successUrl(앱 주소)로 이어 간다. 승인은 로그인된
@@ -93,11 +120,14 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.webkit.CookieManager;
 import android.webkit.GeolocationPermissions;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebBackForwardList;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -207,17 +237,40 @@ public class TaamPayNavPlugin extends Plugin {
     // 클라이언트를 단 뒤다).
     private PayChromeClient chromeClient;
     private boolean chromeInstalled = false;
+    // 지금 판단 중인 이동의 프레임·제스처 — PayWebViewClient 가 super.shouldOverrideUrlLoading 직전에 적고 끝나면 지운다(머리말 9).
+    //   같은 UI 스레드 · 같은 호출 안이라 경주가 없다. -1 = 모름(다른 WebViewClient · 옛 경로) → 종전처럼 메인 프레임 · 제스처 있음으로 본다.
+    private int navFrame = -1; //   1 메인 프레임 · 0 하위 프레임
+    private boolean navGesture = true;
+    // 앱 주소 호스트(server.url · appUrl) — errorPath(localhost) 는 뺀다(머리말 12 · 결제 복귀 주소를 가르는 데 쓴다)
+    private final Set<String> serverHosts = new HashSet<String>();
+    private boolean cookieBridgeDropped = false;
+
+    // ── 결제 도중 다시 만들어질 때 (머리말 10) ──
+    static final String STATE_KEY = "taam.paynav.webview";
+    static final String STATE_AT = "taam.paynav.at";
+    static final long RESTORE_MAX_AGE_MS = 15 * 60 * 1000L; //  토스 인증 창(약 10분) + 여유
+    static final int STATE_MAX_BYTES = 256 * 1024; //            Bundle 은 다른 상태와 합쳐 1MB 를 넘으면 앱이 죽는다(TransactionTooLarge)
+    static final long RENDER_RECOVER_GUARD_MS = 60 * 1000L; //   1분 안에 또 내려가면 종전대로(되풀이 고리 막기)
+    // 렌더러가 내려간 순간의 결제 페이지 기록 — 같은 프로세스에서 다시 만들어진 액티비티가 가져간다(UI 스레드만 만진다)
+    private static Bundle goneState = null;
+    private static long goneAt = 0;
+    private static long lastRenderRecover = 0;
+    // 렌더러가 내려가 액티비티를 다시 만드는 중(벽시계) — 그동안의 저장은 죽은 WebView 를 읽지 않는다(들고 간 기록만 · 없으면 남기지 않는다)
+    private static long renderGoneAt = 0;
 
     @Override
     public void load() {
         try {
-            addHostOf(appHosts, bridge.getAppUrl());
-            addHostOf(appHosts, bridge.getServerUrl());
-            String internal = bridge.getHost(); // server.hostname (기본 localhost) — errorPath 화면
-            if (internal != null && internal.length() > 0) appHosts.add(internal.toLowerCase(Locale.ROOT));
+            appHosts.addAll(hostsOf(bridge));
+            addHostOf(serverHosts, bridge.getAppUrl());
+            addHostOf(serverHosts, bridge.getServerUrl());
         } catch (Exception e) {
             Logger.warn(TAG, "앱 호스트를 읽지 못함: " + e.getMessage());
         }
+
+        // CapacitorCookies 의 JS 인터페이스를 뗀다(머리말 11) — 첫 페이지(loadWebView)보다 먼저라 어느 페이지에도 안 보인다.
+        //   WebView 가 아직 없으면(테스트 스텁) handleOnStart 가 다시 한다 — 뗀 것은 다음 페이지부터 반영된다.
+        dropCookieBridge();
 
         // 결제 페이지의 오류 화면 — errorPath(앱 오류 화면)로 갈아 끼우지 않는 WebViewClient (머리말 6)
         //   Bridge 생성자 안(registerAllPlugins → load)이라 바로 뒤 loadWebView() 가 이 클라이언트를 WebView 에 단다.
@@ -305,6 +358,7 @@ public class TaamPayNavPlugin extends Plugin {
             }
         }
         if (!chromeInstalled) installChromeClient();
+        if (!cookieBridgeDropped) dropCookieBridge();
         try {
             syncBack(bridge.getWebView()); // 이미 떠 있는 페이지 기준으로 뒤로 버튼을 맞춘다
         } catch (Exception e) {
@@ -344,6 +398,22 @@ public class TaamPayNavPlugin extends Plugin {
         }
     }
 
+    /** CapacitorCookiesAndroidInterface 를 뗀다(머리말 11) — 한 번 뗐으면 다시 만지지 않는다. 실패하면 종전 그대로. */
+    private void dropCookieBridge() {
+        try {
+            WebView wv = bridge.getWebView();
+            if (wv == null) return; // 다음 시작 때 다시
+            wv.removeJavascriptInterface(COOKIE_BRIDGE_NAME);
+            cookieBridgeDropped = true;
+        } catch (Exception e) {
+            cookieBridgeDropped = true;
+            Logger.warn(TAG, "쿠키 JS 인터페이스를 떼지 못함 — 종전대로: " + e.getMessage());
+        }
+    }
+
+    /** Capacitor CapacitorCookies.load() 가 다는 JS 인터페이스 이름 (8.6.2 · plugin/CapacitorCookies.java) */
+    static final String COOKIE_BRIDGE_NAME = "CapacitorCookiesAndroidInterface";
+
     // ═══ 이동 가로채기 ═══
 
     @Override
@@ -353,6 +423,9 @@ public class TaamPayNavPlugin extends Plugin {
             boolean pending = started > 0 && (now() - started) < PAY_START_WINDOW_MS;
             String cur = currentUrl();
             boolean inPay = pending || isPaymentPage(cur, appHosts);
+            // 하위 프레임인지 · 사용자가 눌렀는지 — PayWebViewClient 가 같은 호출 안에서 적어 둔다(머리말 9 · 모르면 종전대로 메인 프레임)
+            boolean subFrame = navFrame == 0;
+            boolean gesture = navFrame < 0 || navGesture;
             int d = decide(url, cur, appHosts, pending);
             if (isAppUrl(url, appHosts)) payStartAt = 0; // successUrl · failUrl — 결제 흐름이 앱으로 돌아온다
             switch (d) {
@@ -362,7 +435,8 @@ public class TaamPayNavPlugin extends Plugin {
                     return Boolean.FALSE;
                 }
                 case LAUNCH_INTENT:
-                    launchIntentUri(url.toString(), inPay);
+                    // 하위 프레임의 「결제 중」은 커밋된 화면으로만 — 30초 창에 커밋된 것은 아직 앱 화면이다
+                    launchIntentUri(url.toString(), subFrame ? isPaymentPage(cur, appHosts) : inPay, !subFrame, gesture);
                     return Boolean.TRUE;
                 case LAUNCH_SCHEME:
                     launchScheme(url);
@@ -493,13 +567,29 @@ public class TaamPayNavPlugin extends Plugin {
     boolean blocksFrameAppLaunch(WebResourceRequest request) {
         try {
             if (request == null) return false;
-            long started = payStartAt;
-            boolean pending = started > 0 && (now() - started) < PAY_START_WINDOW_MS;
-            boolean inPay = pending || isPaymentPage(currentUrl(), appHosts);
+            // 하위 프레임의 「결제 중」은 커밋된 화면으로만 본다(머리말 9) — 토스로 막 보낸 30초 창에는 아직 앱 화면이 커밋돼 있고,
+            //   그때 묻는 하위 프레임은 앱 화면의 iframe 이다(토스 페이지의 iframe 은 토스가 커밋된 뒤에야 생긴다 · S2R3-AND-FRAMEFB D1).
+            boolean inPay = isPaymentPage(currentUrl(), appHosts);
             return blocksFrameAppLaunch(request.getUrl(), request.isForMainFrame(), request.hasGesture(), inPay);
         } catch (Exception e) {
             return false; // 모르면 종전 동작
         }
+    }
+
+    /** PayWebViewClient 가 super.shouldOverrideUrlLoading 직전에 — 이 이동의 프레임·제스처(머리말 9) */
+    void beginNav(WebResourceRequest request) {
+        try {
+            navFrame = request == null ? -1 : (request.isForMainFrame() ? 1 : 0);
+            navGesture = request == null || request.hasGesture();
+        } catch (Exception e) {
+            navFrame = -1;
+            navGesture = true;
+        }
+    }
+
+    void endNav() {
+        navFrame = -1;
+        navGesture = true;
     }
 
     static boolean hostIn(String host, String[] suffixes) {
@@ -521,6 +611,17 @@ public class TaamPayNavPlugin extends Plugin {
         } catch (Exception e) {
             // 무시 — 못 읽으면 그 호스트만 빠진다
         }
+    }
+
+    /** 앱 자신의 호스트 — appUrl · server.url · server.hostname(errorPath 화면 · 기본 localhost). load() 와 정적 저장·복원이 같이 쓴다. */
+    static Set<String> hostsOf(Bridge b) {
+        Set<String> out = new HashSet<String>();
+        if (b == null) return out;
+        addHostOf(out, b.getAppUrl());
+        addHostOf(out, b.getServerUrl());
+        String internal = b.getHost();
+        if (internal != null && internal.length() > 0) out.add(internal.toLowerCase(Locale.ROOT));
+        return out;
     }
 
     /** 패키지 이름으로 쓸 수 있는 글자만 (스토어 주소에 그대로 붙인다). */
@@ -562,7 +663,7 @@ public class TaamPayNavPlugin extends Plugin {
 
     // ═══ 실행 ═══
 
-    private void launchIntentUri(String url, boolean inPayment) {
+    private void launchIntentUri(String url, boolean inPayment, boolean mainFrame, boolean gesture) {
         Intent intent;
         try {
             intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
@@ -584,8 +685,10 @@ public class TaamPayNavPlugin extends Plugin {
         // 앱이 없다 — 페이지가 준 대체 주소가 있으면 그쪽, 없으면 스토어
         //   대체 주소는 결제 중일 때만 앱 안에 연다. 앱 화면에서 온 것은 크롬으로 — 앱 최상위 화면을 남의 사이트로
         //   갈아 끼우지 않는다(머리말 9 · S2R2-AND-B2). loadUrl 은 shouldOverrideUrlLoading 을 지나지 않는다.
+        //   하위 프레임이 준 대체 주소는 어디에도 띄우지 않는다(크롬은 그 프레임 안에만 연다 · 머리말 9 · S2R3-AND-FRAMEFB) —
+        //   사용자가 눌렀으면 아래 스토어 경로(앱 설치), 아니면 아무것도 안 한다.
         String fallback = intent.getStringExtra("browser_fallback_url");
-        if (fallback != null) {
+        if (fallback != null && mainFrame) {
             Uri fb = Uri.parse(fallback);
             String fs = lower(fb.getScheme());
             if ("http".equals(fs) || "https".equals(fs)) {
@@ -599,6 +702,10 @@ public class TaamPayNavPlugin extends Plugin {
                 }
                 return;
             }
+        }
+        if (!mainFrame && !gesture) {
+            Logger.warn(TAG, "사용자 동작 없는 하위 프레임 — 앱이 없어도 대체 주소·스토어를 열지 않음 · " + intent.getScheme());
+            return;
         }
         String pkg = intent.getPackage();
         if (pkg == null) pkg = selPkg;
@@ -735,6 +842,36 @@ public class TaamPayNavPlugin extends Plugin {
     }
 
     /**
+     * 결제 복귀 주소(앱 주소 「/」 + ?toss_pay= · ?toss_billing=)의 메인 프레임 실패면 error.html?pay=1&ret=<그 주소> (머리말 12).
+     * 오류 화면의 「결제 확인 다시 시도」가 그 주소를 다시 연다 — 결제키(paymentKey · authKey)를 버리지 않는다. 조각(#…)은 버린다.
+     * 그 밖은 null(= 종전 · Capacitor 가 error.html).
+     */
+    static String returnErrorUrl(Uri url, boolean mainFrame, Set<String> serverHosts, String errorUrl) {
+        if (!mainFrame || url == null || errorUrl == null || errorUrl.length() == 0) return null;
+        if (!"https".equals(lower(url.getScheme()))) return null;
+        String h = lower(url.getHost());
+        if (h == null || !serverHosts.contains(h)) return null;
+        String path = url.getEncodedPath();
+        if (path != null && path.length() > 0 && !path.equals("/")) return null;
+        String q = url.getEncodedQuery();
+        if (q == null || !SAFE_QUERY.matcher(q).matches() || !RETURN_KEY.matcher(q).find()) return null;
+        String ret = "https://" + h + "/?" + q;
+        return errorUrl + "?pay=1&ret=" + Uri.encode(ret);
+    }
+
+    /** 결제 복귀 쿼리 — toss_pay= · toss_billing= 가 있고 URL 쿼리에 쓰는 글자만(error.html 이 같은 모양만 다시 연다) */
+    static final java.util.regex.Pattern SAFE_QUERY = java.util.regex.Pattern.compile("[A-Za-z0-9_.~%&=+-]*");
+    static final java.util.regex.Pattern RETURN_KEY = java.util.regex.Pattern.compile("(?:^|&)toss_(?:pay|billing)=");
+
+    String returnErrorUrl(WebResourceRequest request) {
+        try {
+            return request == null ? null : returnErrorUrl(request.getUrl(), request.isForMainFrame(), serverHosts, bridge.getErrorUrl());
+        } catch (Exception e) {
+            return null; // 모르면 종전 동작
+        }
+    }
+
+    /**
      * Capacitor 의 BridgeWebViewClient 를 그대로 이어받는다 — 바꾸는 것은 결제 페이지 메인 프레임 오류 하나:
      * errorPath(앱 오류 화면)로 갈아 끼우지 않고 WebView 가 보여 주는 오류 화면(또는 서버의 오류 페이지)을 둔다.
      * 페이지 리스너(onReceivedError · onReceivedHttpError)는 종전처럼 부른다.
@@ -757,13 +894,25 @@ public class TaamPayNavPlugin extends Plugin {
                 Logger.warn(TAG, "사용자 동작 없는 하위 프레임의 앱 실행을 막음 — " + request.getUrl().getScheme());
                 return true;
             }
-            return super.shouldOverrideUrlLoading(view, request);
+            // Capacitor 의 shouldOverrideLoad(Uri) 는 프레임을 모른다 — 같은 호출 안에서 적어 두고 끝나면 지운다(머리말 9)
+            plugin.beginNav(request);
+            try {
+                return super.shouldOverrideUrlLoading(view, request);
+            } finally {
+                plugin.endNav();
+            }
         }
 
         @Override
         public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
             if (plugin.keepsOwnErrorPage(request)) {
                 dispatchError(view, false);
+                return;
+            }
+            String ret = plugin.returnErrorUrl(request);
+            if (ret != null) {
+                dispatchError(view, false);
+                view.loadUrl(ret);
                 return;
             }
             super.onReceivedError(view, request, error);
@@ -775,7 +924,26 @@ public class TaamPayNavPlugin extends Plugin {
                 dispatchError(view, true);
                 return;
             }
+            String ret = plugin.returnErrorUrl(request);
+            if (ret != null) {
+                dispatchError(view, true);
+                view.loadUrl(ret);
+                return;
+            }
             super.onReceivedHttpError(view, request, errorResponse);
+        }
+
+        /** 렌더러가 내려갔다 — 리스너가 다루지 않았으면 결제 페이지일 때만 플러그인이 받는다(머리말 10). 그 밖은 종전(false = 앱 종료). */
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            boolean handled;
+            try {
+                handled = super.onRenderProcessGone(view, detail);
+            } catch (Exception e) {
+                handled = false;
+            }
+            if (handled) return true;
+            return plugin.recoverRenderGone(view, detail);
         }
 
         /** 종전처럼 페이지 리스너에 알린다 — Bridge.getWebViewListeners() 는 패키지 전용이라 리플렉션(실패해도 알림만 빠진다). */
@@ -841,6 +1009,183 @@ public class TaamPayNavPlugin extends Plugin {
             }
             super.onPermissionRequest(request);
         }
+    }
+
+    // ═══ 결제 도중 앱이 다시 만들어질 때 — 앱 안 결제 페이지를 되살린다 (머리말 10) ═══
+
+    /**
+     * MainActivity.onSaveInstanceState(super 뒤)에서 부른다 — 지금 화면이 결제 페이지면 WebView 의 뒤로 기록을 남긴다.
+     * 렌더러가 막 내려가 액티비티를 다시 만드는 중이면 그때 들고 간 기록을 쓴다(죽은 렌더러의 WebView 는 다시 만지지 않는다).
+     * 예외는 삼킨다 — 실패하면 종전(앱 첫 화면).
+     */
+    public static void savePaymentPage(Bridge bridge, Bundle outState) {
+        try {
+            if (bridge == null || outState == null) return;
+            if (goneState != null && wallNow() - goneAt > RESTORE_MAX_AGE_MS) {
+                goneState = null; // 다시 만들지 못한 채 오래 지났다 — 버린다
+                goneAt = 0;
+            }
+            if (goneState != null) {
+                outState.putBundle(STATE_KEY, goneState);
+                outState.putLong(STATE_AT, goneAt);
+                return;
+            }
+            // 렌더러가 죽어(didCrash) 다시 만드는 중 — 그 페이지는 되살리지 않는다(죽은 WebView 의 기록을 남기면 또 죽는 페이지를 되살린다)
+            if (renderGoneAt > 0 && Math.abs(wallNow() - renderGoneAt) < RENDER_RECOVER_GUARD_MS) return;
+            WebView wv = bridge.getWebView();
+            if (wv == null || !isPaymentPage(wv.getUrl(), hostsOf(bridge))) return;
+            Bundle inner = new Bundle();
+            if (wv.saveState(inner) == null) return;
+            int size = stateBytes(inner);
+            if (size > STATE_MAX_BYTES) {
+                Logger.warn(TAG, "결제 페이지 기록이 너무 커 남기지 않음 — " + size + "바이트");
+                return;
+            }
+            outState.putBundle(STATE_KEY, inner);
+            outState.putLong(STATE_AT, wallNow());
+        } catch (Exception e) {
+            Logger.warn(TAG, "결제 페이지 기록을 남기지 못함 — 종전대로: " + e.getMessage());
+        }
+    }
+
+    /**
+     * MainActivity.onCreate 에서 super.onCreate **뒤에** 부른다(Capacitor 가 WebView 를 만들고 앱 주소를 막 열기 시작한 때).
+     * 15분 안의 결제 페이지 기록이 있으면 그 이동을 멈추고 기록을 되살린다 — 결제 페이지(카카오 등)가 다시 떠 결제가 이어진다.
+     * 되살리지 못하면 앱 첫 화면을 다시 연다(종전).
+     */
+    public static void restorePaymentPage(Activity activity, Bridge bridge, Bundle savedInstanceState) {
+        WebView wv = null;
+        boolean stopped = false;
+        try {
+            Bundle state = null;
+            long at = 0;
+            boolean afterGone = renderGoneAt > 0;
+            renderGoneAt = 0;
+            if (goneState != null) { //                    같은 프로세스 — 렌더러가 내려가 다시 만든 액티비티
+                state = goneState;
+                at = goneAt;
+                goneState = null;
+                goneAt = 0;
+            } else if (afterGone) { //                     렌더러가 죽어 다시 만든 액티비티 — 되살리지 않는다(index.html 이 결제 중단을 알린다)
+                return;
+            } else if (savedInstanceState != null) { //    프로세스 복원 · 「활동 유지 안함」
+                state = savedInstanceState.getBundle(STATE_KEY);
+                at = savedInstanceState.getLong(STATE_AT, 0L);
+            }
+            if (state == null || bridge == null) return;
+            long age = wallNow() - at;
+            if (at <= 0 || age < -60000L || age > RESTORE_MAX_AGE_MS) {
+                Logger.debug(TAG, "오래된 결제 페이지 기록 — 되살리지 않음(" + (age / 1000) + "초)");
+                return;
+            }
+            wv = bridge.getWebView();
+            if (wv == null) return;
+            // Capacitor(Bridge.loadWebView)가 막 연 앱 주소 이동을 멈춘다 — 남아 있으면 restoreState 뒤
+            //   NavigationControllerImpl::LoadIfNecessary 가 되살린 기록 대신 그 대기 이동부터 연다.
+            wv.stopLoading();
+            stopped = true;
+            WebBackForwardList restored = wv.restoreState(state);
+            if (restored == null) {
+                Logger.warn(TAG, "결제 페이지를 되살리지 못함 — 앱 첫 화면");
+                wv.loadUrl(bridge.getAppUrl());
+                return;
+            }
+            Logger.debug(TAG, "다시 만들어짐 — 앱 안 결제 페이지를 되살림(" + restored.getSize() + "개 기록)");
+        } catch (Exception e) {
+            Logger.warn(TAG, "결제 페이지를 되살리다 실패 — 앱 첫 화면: " + e.getMessage());
+            try {
+                if (stopped && wv != null && bridge != null) wv.loadUrl(bridge.getAppUrl());
+            } catch (Exception e2) {
+                // 무시
+            }
+        }
+    }
+
+    /**
+     * 렌더러가 내려갔다(머리말 10). 결제 페이지(또는 토스로 막 보낸 30초 창)일 때만 true 를 돌려 앱을 살리고 액티비티를 다시 만든다.
+     *   · 시스템이 내렸다(didCrash=false) — 그 순간의 뒤로 기록을 들고 가 다시 만든 액티비티가 되살린다
+     *   · 렌더러가 죽었다(didCrash=true) — 같은 페이지가 또 죽을 수 있어 되살리지 않는다(앱 첫 화면 · index.html 이 결제 중단을 알린다)
+     *   · 1분 안에 또 내려갔다 — false(종전 · 앱 종료). 되풀이 고리를 막는다.
+     * 앱 화면이면 false — Capacitor 그대로(종전).
+     */
+    boolean recoverRenderGone(WebView view, RenderProcessGoneDetail detail) {
+        try {
+            if (view == null || view != bridge.getWebView()) return false;
+            String cur = view.getUrl();
+            long started = payStartAt;
+            long t = now();
+            boolean pending = started > 0 && (t - started) < PAY_START_WINDOW_MS;
+            boolean pay = isPaymentPage(cur, appHosts);
+            if (!pay && !pending) return false;
+            if (lastRenderRecover > 0 && t - lastRenderRecover < RENDER_RECOVER_GUARD_MS) {
+                Logger.warn(TAG, "렌더러가 또 내려감 — 종전대로(앱 종료)");
+                return false;
+            }
+            final Activity a = getActivity();
+            if (a == null) return false;
+            lastRenderRecover = t;
+            boolean crashed = false;
+            try {
+                crashed = detail != null && detail.didCrash();
+            } catch (Throwable x) {
+                crashed = false;
+            }
+            goneState = null;
+            goneAt = 0;
+            renderGoneAt = wallNow();
+            if (!crashed && pay) {
+                try {
+                    Bundle inner = new Bundle();
+                    if (view.saveState(inner) != null && stateBytes(inner) <= STATE_MAX_BYTES) {
+                        goneState = inner;
+                        goneAt = wallNow();
+                    }
+                } catch (Exception e) {
+                    goneState = null;
+                }
+            }
+            Logger.warn(TAG, "결제 중 렌더러가 내려감(" + (crashed ? "죽음" : "시스템") + ") — 액티비티를 다시 만든다" + (goneState != null ? " · 결제 페이지를 되살린다" : ""));
+            postRecreate(a);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 액티비티를 다시 만든다 — 렌더러 콜백 밖(다음 메인 루프)에서. 테스트(LifecycleTest)가 바꿔 끼운다. */
+    void postRecreate(final Activity a) {
+        new Handler(Looper.getMainLooper()).post(
+            new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        a.recreate();
+                    } catch (Exception e) {
+                        Logger.warn(TAG, "액티비티를 다시 만들지 못함: " + e.getMessage());
+                    }
+                }
+            }
+        );
+    }
+
+    /** 저장할 기록의 크기 어림 — 바이트 배열은 길이, 그 밖은 작게 센다(Parcel 없이 · 테스트에서도 돈다). */
+    static int stateBytes(Bundle b) {
+        if (b == null) return 0;
+        int n = 0;
+        for (String k : b.keySet()) {
+            Object v = b.get(k);
+            n += 16 + (k == null ? 0 : k.length() * 2);
+            if (v instanceof byte[]) n += ((byte[]) v).length;
+            else if (v instanceof String) n += ((String) v).length() * 2;
+            else if (v instanceof Bundle) n += stateBytes((Bundle) v);
+            else n += 16;
+        }
+        return n;
+    }
+
+    /** 벽시계 — 저장한 기록의 나이(프로세스가 바뀌어도 이어지는 시계). */
+    static long wallNow() {
+        return System.currentTimeMillis();
     }
 
     // ═══ 다시 만들어진 앱이 처음 연 링크를 또 받지 않게 (머리말 7) ═══

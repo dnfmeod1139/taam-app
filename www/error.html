@@ -18,6 +18,8 @@
   <h1 id="t">TAAM 에 연결할 수 없습니다</h1>
   <p id="m">인터넷 연결을 확인한 뒤 다시 시도해 주세요.<br>Wi-Fi·데이터가 켜져 있는데도 계속 이 화면이면, 기기 날짜·시간이 맞는지도 확인해 주세요.
   <small>Could not reach TAAM. Check your connection and try again.</small></p>
+  <!-- 🆕 2026-11-20 결제 복귀 주소(결제 완료 화면) 자체가 끊긴 경우 — 앱(1.04)이 ?pay=1&ret=<그 주소> 로 띄운다. 그 주소에 결제키가 있다 -->
+  <button id="rk" style="display:none">결제 확인 다시 시도 · Retry payment check</button>
   <button id="rt" onclick="location.replace('https://taam-app.vercel.app/?r=' + Date.now())">다시 시도 · Retry</button>
   <!-- 🆕 2026-11-16 결제 도중(카카오페이·카드사 페이지 · 결제 완료 화면) 연결이 끊긴 경우 — 이전 화면으로 돌아가 결제를 이어 간다.
        「다시 시도」는 앱 첫 화면으로 가서 진행 중이던 결제 정보를 잃는다. 기록이 있을 때만 보인다. -->
@@ -28,10 +30,33 @@
 <script>
   // ES5 만 — 오래된 WebView 에서도 이 화면은 떠야 한다
   try { if (window.history && history.length > 1) { document.getElementById('bk').style.display = 'block'; document.getElementById('bn').style.display = 'block'; } } catch(e){}
+  // 🆕 2026-11-20(적대 리뷰 4차 S2R3-IOS-1) 결제 복귀 주소(https://taam-app.vercel.app/?toss_pay=… · ?toss_billing=…)를 불러오다 끊겼다 —
+  //   앱(1.04 TaamPayNav)이 그 주소를 ret 에 실어 ?pay=1&ret= 로 띄운다. 첫 버튼이 그 주소를 다시 연다(결제키 · 승인 요청이 이어진다).
+  //   종전엔 「다시 시도」가 앱 첫 화면(/?r=)으로 가 결제키를 버렸고 승인 요청이 영영 안 나갔다.
+  //   ret 은 그 모양(앱 주소 루트 + toss_pay= · toss_billing= · URL 쿼리 글자만 · 조각 없음)일 때만 쓴다 — 다른 주소로는 가지 않는다.
+  var retMode = false;
+  try {
+    var rm = /[?&]ret=([^&#]*)/.exec(location.search || ''), ret = '';
+    if (rm) { try { ret = decodeURIComponent(rm[1]); } catch(e){ ret = ''; } }
+    if (/[?&]pay=1(&|$)/.test(location.search || '') && /^https:\/\/taam-app\.vercel\.app\/\?[A-Za-z0-9_.~%&=+\-]*$/.test(ret) && /[?&]toss_(pay|billing)=/.test(ret)) {
+      retMode = true;
+      var rk = document.getElementById('rk'), rt2 = document.getElementById('rt');
+      document.getElementById('t').textContent = '결제 확인을 마치지 못했습니다';
+      document.getElementById('m').innerHTML = '결제 완료 화면을 불러오다 연결이 끊겼습니다. 결제는 아직 확인되지 않았을 수 있습니다.<br>「결제 확인 다시 시도」를 눌러 주세요.'
+        + '<small>The connection dropped while confirming your payment. Tap Retry payment check.</small>';
+      rk.style.display = 'block';
+      rk.onclick = function(){ location.replace(ret); };
+      rt2.className = 'g'; rt2.textContent = 'TAAM 첫 화면으로 · Home';
+      document.getElementById('bk').style.display = 'none';
+      var bn2 = document.getElementById('bn');
+      bn2.style.display = 'block';
+      bn2.innerHTML = '첫 화면으로 가면 결제가 확인되지 않아 다시 결제해야 할 수 있습니다.<br>Going home may leave the payment unconfirmed.';
+    }
+  } catch(e){}
   // 🆕 2026-11-16(적대 리뷰 3차 S2-IOS-R2-1) 결제 페이지(카카오페이·카드사·토스) 연결이 끊겨 앱(iOS 1.04 TaamPayNav)이 ?pay=1 로 띄웠다 —
   //   「이전 화면으로」가 결제를 이어 가는 길이므로 첫 버튼으로 올리고, 「다시 시도」(앱 첫 화면 — 진행 중인 결제를 잃는다)는 아래로.
   try {
-    if (/[?&]pay=1(&|$)/.test(location.search || '') && window.history && history.length > 1) {
+    if (!retMode && /[?&]pay=1(&|$)/.test(location.search || '') && window.history && history.length > 1) {
       var bk = document.getElementById('bk'), rt = document.getElementById('rt');
       document.getElementById('t').textContent = '결제 페이지에 연결할 수 없습니다';
       document.getElementById('m').innerHTML = '연결이 잠시 끊겼습니다. 결제는 아직 끝나지 않았을 수 있습니다.<br>「이전 화면으로」를 눌러 결제를 이어 가 주세요.'

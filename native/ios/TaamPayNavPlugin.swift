@@ -41,6 +41,16 @@
 //         WebKit 은 그것을 102 로 알리고 Capacitor 는 무엇이든 error.html 로 바꿨다(결제 앱을 열 때마다 오류 화면).
 //       결제 페이지(앱이 아닌 http(s))의 실패는 error.html?pay=1 — 「이전 화면으로 · 결제 계속」을 첫 버튼으로 둔 같은 화면.
 //         그 화면에서 뒤로는 결제 흐름 표시 덕에 앱 안에 머문다. 앱 화면의 실패는 종전대로(Capacitor 의 error.html).
+//       결제 복귀 주소(앱 주소 + ?toss_pay= · ?toss_billing=) 자체가 실패하면 error.html?pay=1&ret=<그 주소> — 오류 화면의 첫 버튼
+//         「결제 확인 다시 시도」가 그 주소를 다시 연다(결제키를 버리지 않는다).
+//         ⚠ 2026-11-20 적대 리뷰 4차(S2R3-IOS-1): 성공 복귀 주소는 앱 호스트라 결제 실패로 보지 않고 Capacitor 의 error.html 로 갔고,
+//           그 화면의 첫 버튼 「다시 시도」(앱 첫 화면 /?r=…)가 paymentKey·orderId·amount 를 버려 승인 요청이 영영 안 나갔다 — 카카오톡에서
+//           돌아온 직후 연결이 한 번 끊기면 처음 신고의 증상이 말없이 돌아왔다. 문서가 커밋된 뒤 끊긴 것(index.html 이 주소에서 결제키를
+//           지운 뒤 · didFail)도 같은 주소로 — 실패 주소를 모르면 막 앱 안으로 보낸 복귀 주소(10분 · 다른 앱 이동을 보면 잊는다)를 쓴다.
+//   · CapacitorCookies 프롬프트 거름 — prompt('{"type":"CapacitorCookies.get|set",…}') 는 Capacitor 가 대화상자 없이 쿠키를 읽고 쓰는
+//       통로다(WebViewDelegationHandler.runJavaScriptTextInputPanelWithPrompt — 프레임·출처·켜짐을 보지 않고 아무 도메인에 HttpOnly 까지 ·
+//       action 이 없으면 as! String 으로 앱이 죽는다). TAAM 은 CapacitorCookies 를 켜지 않으므로 어느 출처든 버린다(브리지 문지기와 같은
+//       구멍 · 2026-11-20 적대 리뷰 4차 S2R3-IOS-2). 평범한 prompt() 대화상자는 Capacitor 그대로.
 //   · 웹 권한 — 카메라·마이크(getUserMedia) · 기기 방향·움직임은 앱 출처와 토스(tosspayments.com — 1.03 에도 앱 안)만
 //       Capacitor 그대로(허용), 그 밖의 출처는 거절한다. Capacitor 는 출처를 보지 않고 .grant 한다
 //       (WebViewDelegationHandler requestMediaCapturePermissionFor) — 안드로이드 S2R2-AND-B1 과 같은 구멍.
@@ -112,6 +122,11 @@ public class TaamPayNavPlugin: CAPPlugin, CAPBridgedPlugin {
     private var lastCommittedURL: URL?
     /// WKWebView 의 navigationDelegate · uiDelegate 는 weak — 플러그인이 쥔다
     private var webViewProxy: TaamWebViewProxy?
+    /// 막 앱 안으로 보낸 결제 복귀 주소(앱 주소 + ?toss_pay= · ?toss_billing=)와 그 시각 — 실패 주소를 모를 때 오류 화면에 싣는다(머리말)
+    private var lastReturnURL: URL?
+    private var lastReturnAt: Date?
+    /// 그 복귀 주소를 쓸 수 있는 시간 — 토스 결제키 승인 창(약 10분)
+    static let returnKeepSeconds: TimeInterval = 600
 
     override public func load() {
         installBridgeGate()
@@ -159,7 +174,8 @@ public class TaamPayNavPlugin: CAPPlugin, CAPBridgedPlugin {
         guard let url = navigationAction.request.url,
               let scheme = url.scheme?.lowercased() else { return nil }
         // 앱 화면 · 앱 오류 화면(capacitor://localhost/error.html) — 언제나 기본 정책(앱 안). 결제 흐름 표시가 켜져 있어도
-        // 오류 화면을 앱 스킴처럼 밖으로 열지 않는다.
+        // 오류 화면을 앱 스킴처럼 밖으로 열지 않는다. 결제 복귀 주소는 기억해 둔다(실패하면 오류 화면에 싣는다 · 머리말) — 메인 프레임 이동만.
+        if navigationAction.targetFrame?.isMainFrame == true { noteAppNavigation(url) }
         if isAppURL(url) { return nil }
         let currentURL: URL? = bridge?.webView?.url
         // 결제 중 = 지금 화면이 결제 페이지 · 또는 결제 흐름 표시가 켜져 있고 지금 화면이 앱 화면이 아님(오류 화면 위의 뒤로 — 머리말)
@@ -223,10 +239,55 @@ public class TaamPayNavPlugin: CAPPlugin, CAPBridgedPlugin {
 
     // ═══ TaamWebViewProxy 가 부른다 ═══
 
+    /// 앱 주소로 가는 이동 — 결제 복귀 주소면 기억하고, 다른 앱 화면 이동이면 잊는다. 오류 화면(capacitor://localhost) 이동은 그대로 둔다
+    /// (실패한 복귀 주소를 오류 화면에 실어 가는 중이다).
+    private func noteAppNavigation(_ url: URL) {
+        guard isAppURL(url) else { return }
+        if let ret = TaamPayNavPlugin.cleanReturnURL(url, serverHost: bridge?.config.serverURL.host) {
+            lastReturnURL = ret
+            lastReturnAt = Date()
+        } else if isAppPage(url) {
+            lastReturnURL = nil
+            lastReturnAt = nil
+        }
+    }
+
+    /// 오류 화면에 실을 결제 복귀 주소 — 실패한 주소가 복귀 주소면 그것, 실패 주소를 모르거나 앱 주소인데 결제키가 지워진 모양이면
+    /// 막 보낸 복귀 주소(10분 안). 그 밖(결제 페이지 · 다른 앱 화면)은 nil.
+    func returnURLToKeep(_ failing: URL?) -> URL? {
+        let serverHost = bridge?.config.serverURL.host
+        if let f = failing {
+            if let r = TaamPayNavPlugin.cleanReturnURL(f, serverHost: serverHost) { return r }
+            if !isAppPage(f) { return nil }
+        }
+        guard let r = lastReturnURL, let at = lastReturnAt, Date().timeIntervalSince(at) < TaamPayNavPlugin.returnKeepSeconds else { return nil }
+        return r
+    }
+
+    /// 결제 복귀 주소의 깨끗한 꼴 — https · server.url 호스트 · 경로 「/」 · 쿼리에 toss_pay= 또는 toss_billing= · URL 쿼리 글자만 · 조각(#…) 버림.
+    /// error.html 도 같은 모양만 다시 연다.
+    static func cleanReturnURL(_ url: URL, serverHost: String?) -> URL? {
+        guard url.scheme?.lowercased() == "https", let h = url.host?.lowercased(), let sh = serverHost?.lowercased(), h == sh else { return nil }
+        let path = url.path
+        guard path.isEmpty || path == "/" else { return nil }
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false), let q = comps.percentEncodedQuery, !q.isEmpty else { return nil }
+        let safe = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.~%&=+-")
+        guard q.unicodeScalars.allSatisfy({ safe.contains($0) }) else { return nil }
+        guard q.hasPrefix("toss_pay=") || q.hasPrefix("toss_billing=") || q.contains("&toss_pay=") || q.contains("&toss_billing=") else { return nil }
+        comps.fragment = nil
+        comps.path = "/"
+        return comps.url
+    }
+
     /// 메인 프레임이 커밋됐다 — 앱 화면이면 결제 흐름이 끝났다(successUrl · failUrl · 뒤로)
     func noteCommitted(_ url: URL?) {
         lastCommittedURL = url
         if isAppPage(url) { inPayFlow = false }
+        // 결제 페이지가 새로 커밋됐다 — 앞서 기억한 복귀 주소는 지난 결제의 것이다(새 결제의 실패에 싣지 않는다)
+        if isPaymentPage(url) {
+            lastReturnURL = nil
+            lastReturnAt = nil
+        }
     }
 
     /// 메인 프레임 이동 실패 — true 면 여기서 끝냈다(Capacitor 의 errorPath 를 부르지 않는다). 머리말 「이동 실패 다루기」.
@@ -237,6 +298,15 @@ public class TaamPayNavPlugin: CAPPlugin, CAPBridgedPlugin {
             return true
         }
         let failing = TaamPayNavPlugin.failingURL(of: ns)
+        // 결제 복귀 주소(successUrl · failUrl · 카드 등록 복귀)가 실패했다 — 결제키를 실어 「결제 확인 다시 시도」로 (머리말)
+        if let ret = returnURLToKeep(failing), let errorURL = bridge?.config.errorPathURL {
+            var comps = URLComponents(url: errorURL, resolvingAgainstBaseURL: false)
+            let enc = ret.absoluteString.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+            comps?.percentEncodedQuery = "pay=1&ret=" + enc
+            webView.load(URLRequest(url: comps?.url ?? errorURL))
+            CAPLog.print("⚡️  TaamPayNav: 결제 복귀 주소 연결 실패 — 결제 확인 다시 시도 화면", ns.domain, String(ns.code))
+            return true
+        }
         let payFailure: Bool
         if let f = failing {
             payFailure = isPaymentPage(f)
@@ -262,6 +332,14 @@ public class TaamPayNavPlugin: CAPPlugin, CAPBridgedPlugin {
             return true
         }
         return (s == "https" || s == "http") && TaamPayNavPlugin.hostIn(h, TaamPayNavPlugin.permissionHosts)
+    }
+
+    /// Capacitor 가 대화상자 없이 쿠키 통로로 쓰는 프롬프트인가 — JSON 객체 + type 이 "CapacitorCookies." 로 시작(Capacitor 와 같은 해석)
+    static func isCookieBridgePrompt(_ prompt: String) -> Bool {
+        guard let data = prompt.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)) as? [String: Any],
+              let type = obj["type"] as? String else { return false }
+        return type.hasPrefix("CapacitorCookies.")
     }
 
     /// 실패가 아니라 취소다 — 다른 이동이 앞섰다(-999) · 정책이 막았다(102: 앱 스킴으로 가는 3xx · 다운로드)
@@ -351,10 +429,11 @@ final class TaamBridgeGate: NSObject, WKScriptMessageHandler {
 
 // ═══════════════════════════════════════════════════════════════
 // WebView 델리게이트 프록시 (2026-11-16 적대 리뷰 3차 S2-IOS-R2-1 — 위 머리말)
-//   Capacitor 의 WebViewDelegationHandler 대신 navigationDelegate · uiDelegate 로 달린다. 직접 다루는 것은 다섯뿐:
+//   Capacitor 의 WebViewDelegationHandler 대신 navigationDelegate · uiDelegate 로 달린다. 직접 다루는 것은 여섯뿐:
 //     · didCommit — 결제 흐름 표시를 끈다(앱 화면) · Capacitor 가 구현하면 그대로 부른다
 //     · didFailProvisionalNavigation · didFail — 취소 오류 무시 · 결제 페이지 오류 화면(error.html?pay=1) · 나머지는 Capacitor 그대로
 //     · requestMediaCapturePermissionFor · requestDeviceOrientationAndMotionPermissionFor — 앱 밖 출처는 거절 · 나머지는 Capacitor 그대로
+//     · runJavaScriptTextInputPanelWithPrompt — CapacitorCookies 프롬프트는 버림 · 나머지(평범한 prompt 대화상자)는 Capacitor 그대로
 //   그 밖의 델리게이트 메서드(정책 결정 · 시작 · 완료 · 인증 · 프로세스 종료 · 알림창 · 확인창 …)는 전부 forwardingTarget 으로
 //   Capacitor 핸들러에 그대로 간다. WebKit 은 델리게이트를 달 때 responds(to:) 로 무엇을 부를지 정하므로, Capacitor 핸들러가 하는
 //   것은 이 프록시도 한다고 답한다. 시그니처는 Capacitor 8.6.2 WebViewDelegationHandler 와 같은 글자다.
@@ -408,9 +487,24 @@ extension TaamWebViewProxy: WKNavigationDelegate {
     }
 }
 
-// MARK: - WKUIDelegate — 권한 둘만 직접 · 알림창 등은 forwardingTarget
+// MARK: - WKUIDelegate — 권한 둘 · CapacitorCookies 프롬프트만 직접 · 알림창 등은 forwardingTarget
 
 extension TaamWebViewProxy: WKUIDelegate {
+
+    /// CapacitorCookies.get · set 프롬프트는 어느 출처든 버린다(머리말 · S2R3-IOS-2) — 평범한 prompt() 는 Capacitor 그대로(대화상자)
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        if TaamPayNavPlugin.isCookieBridgePrompt(prompt) {
+            CAPLog.print("⚡️  TaamPayNav: CapacitorCookies 프롬프트를 버림 —", frame.securityOrigin.`protocol` + "://" + frame.securityOrigin.host)
+            completionHandler(nil)
+            return
+        }
+        guard let t = target else {
+            completionHandler(nil)
+            return
+        }
+        t.webView(webView, runJavaScriptTextInputPanelWithPrompt: prompt, defaultText: defaultText, initiatedByFrame: frame, completionHandler: completionHandler)
+    }
 
     func webView(
         _ webView: WKWebView,

@@ -6,9 +6,14 @@ package com.getcapacitor;
 import android.content.Intent;
 import android.os.Bundle;
 import androidx.appcompat.app.AppCompatActivity;
+//   getBridge · onSaveInstanceState 는 실제(BridgeActivity.java:61·66)와 같은 시그니처 — 테스트가 bridge 를 꽂는다(실제로는 load() 가 만든다).
 public class BridgeActivity extends AppCompatActivity {
   public java.util.List<Class<? extends Plugin>> registered = new java.util.ArrayList<>();
   public Intent seenIntent;
+  protected Bridge bridge;
+  public Bundle savedSeen;
   @Override protected void onCreate(Bundle savedInstanceState) { seenIntent = getIntent(); }
+  public Bridge getBridge() { return this.bridge; }
+  @Override public void onSaveInstanceState(Bundle outState) { savedSeen = outState; } // 실제: super(창 상태) + bridge.saveInstanceState(마지막 플러그인 호출)
   public void registerPlugin(Class<? extends Plugin> plugin) { if (registered == null) registered = new java.util.ArrayList<>(); registered.add(plugin); }
 }

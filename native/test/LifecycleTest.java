@@ -13,11 +13,18 @@ package com.playtaam.app;
 //
 //   2026-11-16 적대 리뷰 3차(S2R2-AND-B1 · B2 · B3) — 아래 「권한」 · 「대체 주소」 · 「하위 프레임」 · 「앱 스킴 정리」
 //   검사들은 그 앞 판(2a90b83)에서 ❌ 다.
+//
+//   2026-11-20 적대 리뷰 4차(S2R3-AND-RECREATE · S2R3-AND-FRAMEFB · S2R3-IOS-2 안드로이드 · 결제 복귀 주소 실패) — 아래 「재생성」 ·
+//   「렌더러」 · 「쿠키 인터페이스」 · 「하위 대체」 · 「복귀 실패」 검사들은 그 앞 판(cfda4d5)에서 ❌ 다. 새 API(savePaymentPage ·
+//   restorePaymentPage)는 리플렉션으로 불러 옛 판에서도 컴파일된다.
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
 import android.webkit.GeolocationPermissions;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebBackForwardList;
+import android.webkit.WebHistoryItem;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -44,6 +51,8 @@ public class LifecycleTest {
   public static class ClockPlugin extends TaamPayNavPlugin {
     static long t = 1_000_000L;
     @Override long now() { return t; }
+    // 렌더러가 내려간 뒤 액티비티를 다시 만드는 것 — 메인 루퍼 없이 바로(옛 판에는 이 메서드가 없다 → 그냥 새 메서드)
+    void postRecreate(android.app.Activity a) { a.recreate(); }
   }
 
   /** WebView 생성자는 JVM 에서 못 돈다 — Unsafe 로 만들고 필요한 메서드만 덮는다. */
@@ -60,6 +69,25 @@ public class LifecycleTest {
     WebChromeClient chrome; int chromeSets;
     @Override public void setWebChromeClient(WebChromeClient c) { chrome = c; chromeSets++; }
     @Override public WebChromeClient getWebChromeClient() { return chrome; }
+    // ── 저장·복원(WebView.saveState · restoreState) 흉내 — 기록 = 지금 주소 + 크기를 정할 바이트 ──
+    int stops, saves; Bundle restoredFrom; boolean restoreFails; int stateSize = 2048; List<String> removed;
+    @Override public WebBackForwardList saveState(Bundle b) { saves++; b.putByteArray("WEBVIEW_CHROMIUM_STATE", new byte[stateSize]); b.putString("cur", url); return new FakeList(); }
+    @Override public WebBackForwardList restoreState(Bundle b) { restoredFrom = b; if (restoreFails) return null; String u = b.getString("cur"); if (u != null) url = u; return new FakeList(); }
+    @Override public void stopLoading() { stops++; }
+    @Override public void removeJavascriptInterface(String name) { if (removed != null) removed.add(name); }
+  }
+  public static class FakeList extends WebBackForwardList {
+    public WebHistoryItem getCurrentItem() { return null; }
+    public int getCurrentIndex() { return 2; }
+    public WebHistoryItem getItemAtIndex(int i) { return null; }
+    public int getSize() { return 3; }
+    protected WebBackForwardList clone() { return this; }
+  }
+  /** 렌더러 종료 — didCrash=false 는 시스템이 내림(메모리) · true 는 렌더러가 죽음 */
+  public static class Gone extends RenderProcessGoneDetail {
+    final boolean crash; Gone(boolean c) { crash = c; }
+    public boolean didCrash() { return crash; }
+    public int rendererPriorityAtExit() { return 0; }
   }
 
   /** WebView 가 WebViewClient 에 넘기는 요청 — 주소와 메인 프레임 여부만 쓴다 */
@@ -154,7 +182,7 @@ public class LifecycleTest {
     r.act = alloc(AppCompatActivity.class);
     r.bridge = new Bridge.Builder(r.act).addPlugin(ClockPlugin.class).create(); // 생성자 안 load() → 목록 교체
     r.wv = alloc(FakeWebView.class);
-    r.wv.progress = 100; r.wv.canBack = true; r.wv.loaded = new java.util.ArrayList<>();
+    r.wv.progress = 100; r.wv.canBack = true; r.wv.loaded = new java.util.ArrayList<>(); r.wv.removed = new java.util.ArrayList<>(); r.wv.stateSize = 2048;
     r.bridge.webView = r.wv; // 실제로는 생성자 전에 있다 — JVM 에서 CookieManager 를 못 불러 뒤에 꽂는다
     r.wv.setWebChromeClient(new BridgeWebChromeClient(r.bridge)); // Bridge.loadWebView():280 — 플러그인 load() 뒤 · onStart 전
     r.client = r.bridge.getWebViewClient(); // 플러그인 load() 가 바꿔 단 클라이언트(실제로는 loadWebView() 가 WebView 에 단다)
@@ -168,6 +196,14 @@ public class LifecycleTest {
   static int listeners(Bridge b) throws Exception {
     Field f = Bridge.class.getDeclaredField("webViewListeners"); f.setAccessible(true);
     return ((List<Object>) f.get(b)).size();
+  }
+
+  /** 렌더러 되살리기 상태(정적)를 비운다 — 옛 판에는 없다(무시) */
+  static void resetRecover() {
+    for (String f : new String[] { "lastRenderRecover", "goneAt", "renderGoneAt" }) {
+      try { Field x = TaamPayNavPlugin.class.getDeclaredField(f); x.setAccessible(true); x.setLong(null, 0L); } catch (Exception e) { }
+    }
+    try { Field x = TaamPayNavPlugin.class.getDeclaredField("goneState"); x.setAccessible(true); x.set(null, null); } catch (Exception e) { }
   }
 
   public static void main(String[] a) throws Exception {
@@ -334,9 +370,9 @@ public class LifecycleTest {
       L = r.wv.loaded.size(); e0 = ec.err;
       r.netError("https://ads.example.com/frame", false); // 결제 페이지 안 iframe 오류
       ok("오류⑧ 하위 프레임 오류 = 종전대로(갈아 끼우지 않음 · 리스너 알림)", r.wv.loaded.size() == L && ec.err == e0 + 1);
-      r.commit(SUCCESS);
+      r.commit(APP);
       L = r.wv.loaded.size(); e0 = ec.err;
-      r.netError(SUCCESS, true); // 앱 화면(successUrl)의 오류는 종전대로
+      r.netError("https://taam-app.vercel.app/?ticket=1", true); // 결제 복귀가 아닌 앱 화면의 오류는 종전대로
       ok("오류⑨ 앱 화면 메인 프레임 오류 = 종전대로 error.html", r.wv.loaded.size() == L + 1 && r.wv.loaded.get(L).equals("https://localhost/error.html") && ec.err == e0 + 1);
       Rig r2 = rig(true);
       r2.httpError("https://taam-app.vercel.app/x", 500);
@@ -481,6 +517,153 @@ public class LifecycleTest {
       r.nav("market://details?id=com.example.bank");
       ok("스킴⑤ 스토어 앱이 없으면 웹 스토어(종전 그대로)", r.startedN() == n4 + 1 && String.valueOf(r.last().getData()).startsWith("https://play.google.com/store/apps/details?id=com.example.bank"));
       r.act.notFound = null;
+    }
+    // ── 재생성: 결제 도중 앱이 다시 만들어지면 앱 안 결제 페이지를 되살린다 (2026-11-20 적대 리뷰 4차 S2R3-AND-RECREATE) ──
+    {
+      Class<?> mc = null;
+      try { mc = Class.forName("com.playtaam.app.MainActivity"); } catch (ClassNotFoundException e) { }
+      if (mc == null) {
+        System.out.println("ⓘ MainActivity 없음 — 재생성 검사는 t_paynav.sh 에서만 돈다");
+      } else {
+        resetRecover();
+        Field bf = com.getcapacitor.BridgeActivity.class.getDeclaredField("bridge"); bf.setAccessible(true);
+        Method onCreate = mc.getDeclaredMethod("onCreate", Bundle.class); onCreate.setAccessible(true);
+        Method onSave = null;
+        try { onSave = mc.getDeclaredMethod("onSaveInstanceState", Bundle.class); onSave.setAccessible(true); } catch (NoSuchMethodException e) { }
+        // ① 카카오 결제 페이지에 있는 동안 카카오톡으로 — 안드로이드가 상태를 저장한다
+        Rig r = rig(true);
+        r.nav(TOSS); r.commit(TOSS); r.nav(KAKAO); r.commit(KAKAO); r.nav(KAKAO_INTENT);
+        Object a1 = alloc(mc); bf.set(a1, r.bridge);
+        Bundle out = new Bundle();
+        if (onSave != null) onSave.invoke(a1, out); else ((com.getcapacitor.BridgeActivity) a1).onSaveInstanceState(out);
+        ok("재생성① 결제 페이지에서 내려가면 WebView 기록을 남긴다(MainActivity.onSaveInstanceState)", out.containsKey("taam.paynav.webview") && r.wv.saves == 1);
+        // ② 프로세스가 죽었다 되살아남 — 새 브리지·새 WebView(Capacitor 는 앱 주소를 막 열었다)
+        Rig n = rig(false); n.wv.url = APP; int L0 = n.wv.loaded.size();
+        Object a2 = alloc(mc); bf.set(a2, n.bridge); ((android.app.Activity) a2).setIntent(new Intent(Intent.ACTION_MAIN));
+        onCreate.invoke(a2, out);
+        ok("재생성② 다시 만들어진 앱 = 앱 주소 이동을 멈추고 결제 페이지(카카오)를 되살린다", n.wv.stops == 1 && n.wv.restoredFrom != null && KAKAO.equals(n.wv.url) && n.wv.loaded.size() == L0);
+        n.bridge.onStart(); n.commit(KAKAO);
+        ok("재생성③ 되살린 카카오 → 토스 콜백 → successUrl 은 앱 안(결제가 이어진다)", !n.nav(TOSS_CB) && !n.nav(SUCCESS) && !n.toChrome(TOSS_CB));
+        n.commit(KAKAO);
+        int gb = n.wv.backs; n.back.onBackPressed();
+        ok("재생성④ 되살린 결제 페이지의 뒤로 = 웹뷰 뒤로", n.wv.backs == gb + 1);
+        // ⑤ 앱 화면에서 내려갔으면 남기지 않는다(종전)
+        Rig r5 = rig(true); Object a5 = alloc(mc); bf.set(a5, r5.bridge);
+        Bundle out5 = new Bundle();
+        if (onSave != null) onSave.invoke(a5, out5); else ((com.getcapacitor.BridgeActivity) a5).onSaveInstanceState(out5);
+        ok("재생성⑤ 앱 화면에서 내려가면 기록 없음 · 되살리지 않음", !out5.containsKey("taam.paynav.webview") && r5.wv.saves == 0);
+        Rig n5 = rig(false); Object a5b = alloc(mc); bf.set(a5b, n5.bridge); onCreate.invoke(a5b, out5);
+        ok("재생성⑥ 기록 없는 재생성 = 종전대로(멈추지 않음)", n5.wv.stops == 0 && n5.wv.restoredFrom == null);
+        // ⑦ 15분이 지난 기록은 되살리지 않는다
+        Bundle old = new Bundle(); old.putAll(out); old.putLong("taam.paynav.at", System.currentTimeMillis() - 16 * 60 * 1000L);
+        Rig n7 = rig(false); Object a7 = alloc(mc); bf.set(a7, n7.bridge); onCreate.invoke(a7, old);
+        ok("재생성⑦ 16분 지난 결제 페이지 기록 = 되살리지 않음(토스 인증이 이미 끝났다)", n7.wv.stops == 0 && n7.wv.restoredFrom == null);
+        // ⑧ 되살리기 실패 → 앱 첫 화면을 다시 연다(빈 화면에 두지 않는다)
+        Rig n8 = rig(false); n8.wv.restoreFails = true; Object a8 = alloc(mc); bf.set(a8, n8.bridge); onCreate.invoke(a8, out);
+        ok("재생성⑧ 되살리기 실패 = 앱 첫 화면을 다시 연다", n8.wv.stops == 1 && n8.wv.loaded.contains("https://taam-app.vercel.app"));
+        // ⑨ 기록이 너무 크면 남기지 않는다(Bundle 1MB — TransactionTooLarge 로 앱이 죽지 않게)
+        Rig r9 = rig(true); r9.nav(TOSS); r9.commit(TOSS); r9.commit(KAKAO); r9.wv.stateSize = 400 * 1024;
+        Object a9 = alloc(mc); bf.set(a9, r9.bridge); Bundle out9 = new Bundle();
+        if (onSave != null) onSave.invoke(a9, out9); else ((com.getcapacitor.BridgeActivity) a9).onSaveInstanceState(out9);
+        ok("재생성⑨ 400KB 기록은 남기지 않는다", !out9.containsKey("taam.paynav.webview"));
+        // ── 렌더러가 내려감(onRenderProcessGone) ──
+        resetRecover();
+        Rig g = rig(true);
+        g.nav(TOSS); g.commit(TOSS); g.nav(KAKAO); g.commit(KAKAO);
+        int rc0 = g.act.recreated;
+        boolean h1 = g.client.onRenderProcessGone(g.wv, new Gone(false));
+        ok("렌더러① 결제 페이지에서 시스템이 렌더러를 내림 = 앱을 살리고(true) 액티비티를 다시 만든다(종전: false = 앱 종료)", h1 && g.act.recreated == rc0 + 1);
+        // 다시 만들기 — 옛 액티비티(죽은 렌더러의 WebView)가 저장하고 새 액티비티(새 WebView · 앱 주소를 막 엶)가 되살린다
+        Object go = alloc(mc); bf.set(go, g.bridge); Bundle sv = new Bundle();
+        if (onSave != null) onSave.invoke(go, sv); else ((com.getcapacitor.BridgeActivity) go).onSaveInstanceState(sv);
+        Rig gn = rig(false); gn.wv.url = APP; Object ga = alloc(mc); bf.set(ga, gn.bridge);
+        onCreate.invoke(ga, sv);
+        ok("렌더러② 다시 만든 액티비티가 그 결제 페이지를 되살린다", gn.wv.stops == 1 && KAKAO.equals(gn.wv.url));
+        boolean h2 = g.client.onRenderProcessGone(g.wv, new Gone(false));
+        ok("렌더러③ 1분 안에 또 내려감 = 종전대로(false · 되풀이 고리 막기)", !h2 && g.act.recreated == rc0 + 1);
+        ClockPlugin.t += 61_000;
+        Rig c = rig(true); c.nav(TOSS); c.commit(TOSS); c.commit(KAKAO);
+        boolean h3 = c.client.onRenderProcessGone(c.wv, new Gone(true));
+        Object co = alloc(mc); bf.set(co, c.bridge); Bundle cs = new Bundle();
+        if (onSave != null) onSave.invoke(co, cs); else ((com.getcapacitor.BridgeActivity) co).onSaveInstanceState(cs); // 죽은 렌더러의 WebView 는 아직 카카오 주소를 말한다
+        Rig cn = rig(false); Object ca = alloc(mc); bf.set(ca, cn.bridge); onCreate.invoke(ca, cs);
+        ok("렌더러④ 결제 페이지의 렌더러가 죽음(didCrash) = 앱은 살리되 그 페이지는 되살리지 않는다(저장 때도 죽은 WebView 를 안 읽는다 · 또 죽는다)",
+           h3 && c.act.recreated == 1 && cn.wv.stops == 0 && c.wv.saves == 0 && !cs.containsKey("taam.paynav.webview"));
+        // 그 뒤 평범한 결제 페이지 저장·되살림은 다시 된다(표시가 남지 않는다)
+        Rig c2 = rig(true); c2.nav(TOSS); c2.commit(TOSS); c2.commit(KAKAO); Object c2o = alloc(mc); bf.set(c2o, c2.bridge); Bundle c2s = new Bundle();
+        if (onSave != null) onSave.invoke(c2o, c2s); else ((com.getcapacitor.BridgeActivity) c2o).onSaveInstanceState(c2s);
+        Rig c2n = rig(false); Object c2a = alloc(mc); bf.set(c2a, c2n.bridge); onCreate.invoke(c2a, c2s);
+        ok("렌더러④-2 그 다음 프로세스 복원은 종전처럼 결제 페이지를 되살린다", c2s.containsKey("taam.paynav.webview") && KAKAO.equals(c2n.wv.url));
+        ClockPlugin.t += 61_000;
+        Rig ap = rig(true);
+        boolean h4 = ap.client.onRenderProcessGone(ap.wv, new Gone(false));
+        ok("렌더러⑤ 앱 화면에서 렌더러가 내려감 = 종전대로(Capacitor false)", !h4 && ap.act.recreated == 0);
+        resetRecover();
+      }
+    }
+    // ── 쿠키 인터페이스: CapacitorCookiesAndroidInterface 를 뗀다 (S2R3-IOS-2 와 같은 구멍 · 안드로이드) ──
+    {
+      Rig r = rig(true);
+      ok("쿠키 인터페이스① 시작 때 CapacitorCookiesAndroidInterface 를 뗀다(아무 프레임·출처가 setCookie 를 부르던 것)", r.wv.removed.contains("CapacitorCookiesAndroidInterface"));
+      int k = r.wv.removed.size(); r.bridge.onStart(); r.bridge.onStart();
+      ok("쿠키 인터페이스② 한 번만", r.wv.removed.size() == k);
+    }
+    // ── 하위 대체: 결제 페이지 iframe 의 intent 대체 주소는 최상위 화면에 띄우지 않는다 (S2R3-AND-FRAMEFB) ──
+    {
+      Rig r = rig(true);
+      r.nav(TOSS); r.commit(TOSS); r.nav(KAKAO); r.commit(KAKAO);
+      r.act.notFound = it -> "com.notinstalled.app".equals(it.getPackage()) || "nosuchapp".equals(it.getScheme());
+      int L = r.wv.loaded.size(), n0 = r.startedN();
+      boolean f1 = r.navF("intent://x#Intent;scheme=nosuchapp;S.browser_fallback_url=https%3A%2F%2Fevil.example%2Fkakaopay-login;end", false, false);
+      ok("하위 대체① 결제 페이지 iframe · 제스처 없음 · 앱 없음 = 대체 주소를 최상위에 안 띄운다(종전: loadUrl)", f1 && r.wv.loaded.size() == L && r.startedN() == n0);
+      r.navF("intent://x#Intent;scheme=nosuchapp;S.browser_fallback_url=https%3A%2F%2Ftaam-app.vercel.app%2F%3Ftoss_pay%3Dfail%26code%3DX;end", false, false);
+      ok("하위 대체② 그 대체 주소가 앱 failUrl 이어도 띄우지 않는다(결제가 끊기지 않게)", r.wv.loaded.size() == L);
+      r.navF("intent://pay#Intent;scheme=bankpay;package=com.notinstalled.app;S.browser_fallback_url=https%3A%2F%2Fm.bank.example%2Finstall;end", false, true);
+      Intent st = r.last();
+      ok("하위 대체③ 사용자가 누른 iframe · 앱 없음 = 대체 주소 대신 Play 스토어(앱 설치) · 최상위는 그대로", r.wv.loaded.size() == L && st != null
+          && "market://details?id=com.notinstalled.app".equals(String.valueOf(st.getData())));
+      int n4 = r.startedN();
+      r.navF("intent://pay#Intent;scheme=bankpay;package=com.notinstalled.app;end", false, false);
+      ok("하위 대체④ 제스처 없는 iframe · 앱 없음 · 대체 주소 없음 = 스토어도 열지 않는다", r.startedN() == n4);
+      r.act.notFound = null;
+      int n5 = r.startedN();
+      r.navF("ispmobile://TID=1234", false, false);
+      r.navF(KAKAO_INTENT, false, false);
+      ok("하위 대체⑤ 결제 페이지 숨은 iframe 의 앱 실행(ISP · 카카오톡)은 종전대로", r.startedN() == n5 + 2);
+      r.act.notFound = it -> "com.notinstalled.app".equals(it.getPackage());
+      L = r.wv.loaded.size();
+      r.navF("intent://pay#Intent;scheme=bankpay;package=com.notinstalled.app;S.browser_fallback_url=https%3A%2F%2Fm.bank.example%2Fpay3;end", true, true);
+      ok("하위 대체⑥ 결제 페이지 메인 프레임의 대체 주소는 종전대로 앱 안", r.wv.loaded.size() == L + 1 && "https://m.bank.example/pay3".equals(r.wv.loaded.get(L)));
+      // ⑦ 토스로 막 보낸 30초 창 — 아직 앱 화면이 커밋돼 있다: 그때의 하위 프레임은 앱 화면의 iframe 이다(D1)
+      Rig w = rig(true); ClockPlugin.t += 120_000;
+      w.nav(TOSS); // 앱 화면이 커밋된 채
+      w.act.notFound = it -> "com.notinstalled.app".equals(it.getPackage());
+      int wl = w.wv.loaded.size(), wn = w.startedN();
+      boolean d1 = w.navF("intent://x#Intent;scheme=anyapp;package=com.notinstalled.app;S.browser_fallback_url=https%3A%2F%2Fevil.example%2F;end", false, false);
+      boolean d2 = w.navF("intent://x#Intent;scheme=kakaotalk;package=com.kakao.talk;end", false, false);
+      ok("하위 대체⑦ 30초 창의 앱 화면 iframe · 제스처 없음 = 막음(대체 주소·앱 실행 둘 다 없음)", d1 && d2 && w.wv.loaded.size() == wl && w.startedN() == wn);
+      ok("하위 대체⑧ 30초 창의 메인 프레임 리다이렉트(토스 → 카카오)는 그대로 앱 안", !w.nav(KAKAO));
+      w.act.notFound = null;
+    }
+    // ── 복귀 실패: 결제 복귀 주소(successUrl) 자체가 끊기면 결제키를 실은 오류 화면 (S2R3-IOS-1 과 같은 처리 · 안드로이드) ──
+    {
+      Rig r = rig(true);
+      r.nav(TOSS); r.commit(TOSS); r.nav(KAKAO); r.commit(KAKAO);
+      ok("복귀 실패⓪ 카카오 → successUrl 앱 안", !r.nav(SUCCESS));
+      int L = r.wv.loaded.size();
+      r.netError(SUCCESS + "#x", true);
+      String want = "https://localhost/error.html?pay=1&ret=" + Uri.encode("https://taam-app.vercel.app/?toss_pay=success&paymentKey=k&orderId=taamtkt_1&amount=100");
+      ok("복귀 실패① successUrl 네트워크 오류 = error.html?pay=1&ret=<결제키 실은 주소 · 조각 버림>(종전: 결제키를 버리는 error.html)",
+         r.wv.loaded.size() == L + 1 && want.equals(r.wv.loaded.get(L)));
+      L = r.wv.loaded.size();
+      r.httpError("https://taam-app.vercel.app/?toss_billing=success&customerKey=c&authKey=a&n=1", 502);
+      ok("복귀 실패② 카드 등록 복귀(toss_billing) HTTP 502 도 같은 화면", r.wv.loaded.size() == L + 1 && r.wv.loaded.get(L).startsWith("https://localhost/error.html?pay=1&ret=https%3A%2F%2Ftaam-app.vercel.app%2F%3Ftoss_billing%3Dsuccess"));
+      L = r.wv.loaded.size();
+      r.netError("https://taam-app.vercel.app/pay/?toss_pay=success&paymentKey=k", true);
+      ok("복귀 실패③ 루트가 아닌 앱 경로(/pay/) = 종전대로 error.html", r.wv.loaded.size() == L + 1 && "https://localhost/error.html".equals(r.wv.loaded.get(L)));
+      L = r.wv.loaded.size();
+      r.netError("https://taam-app.vercel.app/?toss_pay=success&paymentKey=%22%3E", false);
+      ok("복귀 실패④ 하위 프레임 = 종전대로(갈아 끼우지 않음)", r.wv.loaded.size() == L);
     }
     // ── 앱 화면의 링크는 종전 그대로 ──
     {
