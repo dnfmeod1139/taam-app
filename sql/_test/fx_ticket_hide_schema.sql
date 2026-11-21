@@ -24,19 +24,21 @@ create or replace function auth.uid() returns uuid language sql stable as $$ sel
 create table public.profiles (
   id uuid primary key, display_name text, phone text, email text, role text default 'member',
   membership_tier text, membership_expires_at timestamptz, guest_expires_at timestamptz,
-  deleted_at timestamptz, notif_prefs jsonb not null default '{}'::jsonb, is_test boolean not null default false);
+  deleted_at timestamptz, notif_prefs jsonb not null default '{}'::jsonb, is_test boolean not null default false,
+  created_at timestamptz default now());
 create table public.restaurants (id uuid primary key, name text, guest_seat_allowed boolean not null default false, repurchase_day int default 0);
 create table public.ticket_products (
   id text primary key, rest_id uuid, rest_name text, status text not null default 'active', date text, time text, total_pax int,
   uploader_rest_id uuid, created_at timestamptz default now(), updated_at timestamptz default now(),
   min_tier text, auto_soldout boolean not null default false, sale_state text, sale_open_at text, audience jsonb,
   guest_open boolean not null default false, guest_open_reason text, guest_price int, guest_seat_qty int not null default 0,
-  repurchase_open boolean not null default false, approved_by uuid, approved_at timestamptz, review_note text);
+  repurchase_open boolean not null default false, approved_by uuid, approved_at timestamptz, review_note text, ticket_type text);
 create table public.tickets (
   id uuid primary key default gen_random_uuid(), user_id uuid not null, restaurant_id text not null, restaurant_name text,
   reservation_date text, party_size int default 2, status text not null default 'active', purchase_id text, price int not null default 0,
   created_at timestamptz default now(), ticket_product_id text, ticket_type text, visit_time text, extra_data jsonb,
-  visit_status text, visit_marked_at timestamptz, visit_marked_by uuid, buyer_name text, buyer_phone text);
+  visit_status text, visit_marked_at timestamptz, visit_marked_by uuid, buyer_name text, buyer_phone text,
+  cancelled_at timestamptz, used_at timestamptz);
 create index on public.tickets (user_id);
 create index on public.tickets (ticket_product_id);
 create table public.ticket_access_lists (
@@ -58,7 +60,15 @@ create table public.admin_grants (
   id uuid primary key default gen_random_uuid(), user_id uuid not null, rest_id text, venue_id text, status text not null default 'pending');
 create table public.reservation_requests (
   id uuid primary key default gen_random_uuid(), user_id uuid, status text default 'pending', venue_id text, visit_status text);
-create table public.kashikiri_charges (id uuid primary key default gen_random_uuid(), link_invite boolean, status text);
+create table public.kashikiri_charges (id uuid primary key default gen_random_uuid(), link_invite boolean, status text, refund_krw bigint);
+-- 2026-11-21 수정 1차: 카드 확정 폴백의 주문 표 · 파트너 조회(taam_partner_member · _reservations · _taam_pt_row)가 읽는 표
+create table public.payment_orders (
+  order_id text primary key, user_id uuid, purpose text, amount bigint, currency text, status text default 'pending', metadata jsonb, created_at timestamptz default now());
+create table public.reservation_invites (
+  id uuid primary key default gen_random_uuid(), invitee_user_id uuid, restaurant_id text, status text, visit_date text, visit_time text,
+  pax int, total_amount int, created_at timestamptz default now(), paid_at timestamptz, cancelled_at timestamptz);
+create table public.deposit_transactions (
+  id uuid primary key default gen_random_uuid(), user_id uuid, amount bigint, change_type text, metadata jsonb, created_at timestamptz default now());
 create table public.ticket_packages (
   id text primary key, title text not null, status text not null default 'active' check (status in ('active', 'unlinked')),
   rounds text[] not null default '{}', created_at timestamptz not null default now(), updated_at timestamptz not null default now());

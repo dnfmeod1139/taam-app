@@ -28,25 +28,40 @@
 --            (taam_visit_count 는 아는 판 md5 9536e965… 일 때만 교체 · 호출자 검사는 그대로 · 함수로 부르는 곳은 taam_visit_tier 뿐 — 라이브 확인).
 --      · 연계(패키지): 살아 있는 패키지의 한 회차가 숨겨진 회원에게는 그 패키지의 다른 회차도 숨긴다(_taam_ticket_hide_why 'package') —
 --        패키지는 통째로만 살 수 있고, 남은 회차를 보여 주면 패키지 카드에 숨긴 회차가 적힌다.
---   E. 구매 가드 trg_taam_guard_ticket_seeable (tickets BEFORE INSERT) — 새 회원 구매 행(purchase_id 가 PAY 로 시작: 회원 세션의 PAYH- 홀드 ·
---      Edge 카드 확정 폴백의 PAYH-/PAYC-)이 그 **행 주인**에게 숨긴 회차면 거절: SQLSTATE P0001 · 메시지 TICKET_NOT_AVAILABLE(그 한 단어 — 이유를 안 알린다).
---      운영 행(INV-/INVH-/LINK-/MAN-/KSK-)·UPDATE(홀드 확정·취소·출석)는 보지 않는다 — 어드민이 그 회원을 위해 하는 일은 명시적 예외다.
+--   E. 구매 가드 trg_taam_guard_ticket_seeable (tickets BEFORE INSERT OR UPDATE OF status) — 새 회원 구매 행이 그 **행 주인**에게 숨긴 회차면 거절:
+--      SQLSTATE P0001 · 메시지 TICKET_NOT_AVAILABLE(그 한 단어 — 이유를 안 알린다).
+--      회원 구매 행 = purchase_id 가 PAY 로 시작(대소문자 무관 · 회원 세션의 PAYH- 홀드 · Edge 카드 확정 폴백의 PAYH-/PAYC-)
+--        + 🆕 수정 1차: 서버(로그인 없음)가 넣는 행 중 extra_data.order_id 가 **그 회원의 티켓 카드 주문**(payment_orders purpose ticket_topup)인 행 —
+--          purchase_id 가 무엇이든(카드 확정 폴백은 회원이 toss-order 에 보낸 홀드 id 를 그대로 purchase_id 로 쓴다 — INV-·KSK-·접두어 없음으로 비켜 가던 길).
+--      🆕 수정 1차: 회원 구매 행(PAY)이 **홀드에서 확정으로** 바뀔 때(UPDATE)도 본다 — 홀드의 created_at 은 회원이 쓸 수 있어(미래 시각·1분마다 새로)
+--        5분 정리가 그 홀드를 안 풀므로, 제한·차단 뒤에도 몇 시간·며칠 뒤 확정할 수 있었다. 예치금 확정은 한 트랜잭션이라 통째로 롤백,
+--        카드(toss-confirm·billing-charge)는 UPDATE 실패 → INSERT 폴백도 거절 → 기존 seat_lost(예치금 환원·카드 취소).
+--        패키지 카드 확정(서버 · taam.pkg_confirm)은 보지 않는다 — Edge 가 이 거절을 「애매」로 읽어 카드 돈이 확인 대기로 묶인다(묶음 20분 상한이 따로 있다).
+--      운영 행(INV-/INVH-/LINK-/MAN-/KSK-)·그 밖의 UPDATE(취소·출석·인원·시간)는 보지 않는다 — 어드민이 그 회원을 위해 하는 일은 명시적 예외다.
 --      싼 앞 검사(색인 3번)로 「숨길 까닭」이 하나도 없으면 규칙 함수를 부르지 않는다. 앞 검사가 고장 나면 통과(구매 전체를 세우지 않는다),
 --      까닭이 있는데 규칙 함수가 고장 나면 막는다(숨김을 건 회원·회차만 영향).
 --   F. 회원 RPC taam_my_hidden_tickets() → {"v":1,"all":bool,"ids":[…]} — 로그인한 본인 것만. 사유·누가·언제는 주지 않는다.
+--      승인 대기(pending) 회차는 싣지 않는다(수정 1차 — 그 회차를 못 읽는 회원·파트너에게 id 를 주면 미승인 업로드가 있다는 것이 샌다).
 --   G. 관리 RPC(슈퍼어드민 · SQL Editor · service_role — _taam_fee_caller_ok): 이용 제한 설정·해제·목록 · 명단 설정·목록·건수 ·
 --      공개 대상 통계 · 회원별 숨긴 티켓 · 회차별 숨김 대상 uid(오픈 알림 제외용) · 한 건 확인.
 --   H. 재구매 해제 알림 대상(taam_repurchase_release_targets)에서 숨긴 회원을 뺀다(본문 md5 7bdbb0c17399441d7c6e1af121e400f5 일 때만 한 줄 덧댐).
+--   H-2. 🆕 수정 1차 — 파트너 「예약 · 회원 조회」의 방문 수도 같은 셈(운영자 답 ④ 「같은 수를 보여 주는 곳이 있으면 거기에도 똑같이」):
+--      taam_partner_member 의 stats.visits = _taam_visit_count_raw · cancels 는 방문으로 센 줄을 뺀다 ·
+--      _taam_pt_row 에 visit_counted(방문으로 센 줄) · taam_partner_reservations 의 「방문」 거름 = 같은 판정, 「취소」 거름은 그 줄을 뺀다.
+--      셋 다 아는 판(md5)일 때만 정확히 한 곳씩 바꾼다 — 모르는 판이면 손대지 않고 ⚠ (화면은 종전 셈).
 --   I. 표 권한: ticket_access_lists · member_bans 는 **어느 로그인 세션도 직접 못 쓴다**(슈퍼어드민도 RPC 로만) ·
 --      회원은 자기 **전용(allow) 줄의 네 칸만** 읽는다(옛 앱의 폴백용) · 차단 줄·사유·메모·누가·언제는 API 로 안 읽힌다 ·
 --      변경은 전부 ticket_hide_log 에 누가·언제(트리거가 적는다 — 앱이 보낸 값은 안 믿는다).
 --
 -- 지키는 것
 --   · 아무 제한도 없는 회원이 보는 것·사는 것은 하나도 안 바뀐다(가드는 까닭이 없으면 규칙 함수를 부르지도 않는다).
---   · 이미 가진 좌석(확정·취소·환불·출석)은 그대로 — UPDATE 는 보지 않는다. 제한 전에 잡은 홀드는 그 5분 안에 확정된다.
+--   · 이미 가진 좌석(확정·취소·환불·출석)은 그대로 — 홀드 → 확정 말고는 UPDATE 를 보지 않는다.
+--     제한 전에 잡은 홀드는 확정되지 않는다(확정 순간 다시 본다 · 수정 1차 — 종전 「5분 안에 확정된다」는 지켜지지 않는 약속이었다).
 --   · taam_visit_tier · taam_is_banned · taam_can_manage_ticket_as · can_manage_ticket_access ·
 --     taam_ticket_audience_count · user_can_see_ticket · ticket_ids_with_allowlist 본문은 건드리지 않는다. Edge 변경 없음.
---     taam_visit_count 는 셈(방문 후 반환 포함)만 _taam_visit_count_raw 로 옮긴다(호출자 검사 그대로 · 아는 판일 때만).
+--     taam_visit_count 는 셈(방문 후 반환 포함)을 _taam_visit_count_raw 로 옮기고, 호출자 검사의 NULL 구멍(비로그인이 auth.uid() null 로
+--     검사를 비켜 남의 방문 횟수를 읽던 것 — 라이브부터)을 닫는다(아는 판일 때만). 권한도 거둔다 — 비로그인은 taam_visit_count ·
+--     taam_visit_tier · user_can_see_ticket · can_manage_ticket_access 를 못 부른다(앱·Edge 가 부르지 않는다 · 정의자 함수 안에서만).
 --   · 배포 순서: 이 SQL → 앱. 옛 앱 + 이 SQL: 숨긴 회차가 옛 화면에 보여도 홀드 INSERT 가 결제 전에 거절된다(돈이 안 움직인다) ·
 --     옛 슈퍼어드민 화면의 직접 쓰기(이용 제한 prompt · 숨겨진 명단 모달)는 permission denied 로 드러나게 실패한다.
 --
@@ -55,6 +70,7 @@
 --   옛 정책으로:        sql/ticket_access_lists.sql 의 "tal select/insert/delete" · sql/ticket_audience.sql 의 mb_read/mb_write 를 다시 만들고
 --                       grant all on public.ticket_access_lists, public.member_bans to authenticated;
 --   옛 규칙 본문으로:   sql/_test/fx_ticket_hide_live_2026-11-20/taam_ticket_visible.sql · taam_repurchase_release_targets.sql · taam_visit_count.sql (라이브 원문)
+--                       파트너 조회 셋도 같은 폴더(taam_partner_member.sql · taam_partner_reservations.sql · _taam_pt_row.sql)
 -- ============================================================================
 
 -- ── 0. 잠금 — 구매 트랜잭션과 같은 순서(tickets → ticket_products)로 먼저 잡는다 ──────────────────
@@ -81,7 +97,7 @@ begin
   foreach r in array array[
       'public.ticket_products', 'public.tickets', 'public.profiles', 'public.admin_grants',
       'public.ticket_access_lists', 'public.member_bans', 'public.visit_tier_rules',
-      'public.ticket_packages', 'public.ticket_package_rounds', 'public.reservation_requests'] loop
+      'public.ticket_packages', 'public.ticket_package_rounds', 'public.reservation_requests', 'public.payment_orders'] loop
     if to_regclass(r) is null then v_miss := v_miss || ('표 ' || r); end if;
   end loop;
   for c in
@@ -94,7 +110,8 @@ begin
       ('tickets','extra_data'), ('tickets','reservation_date'),
       ('member_bans','until'), ('member_bans','banned_by'), ('ticket_access_lists','added_by'), ('ticket_access_lists','added_at'),
       ('ticket_packages','status'), ('ticket_package_rounds','package_id'), ('admin_grants','status'),
-      ('reservation_requests','venue_id'), ('reservation_requests','visit_status')) as x(t, c)
+      ('reservation_requests','venue_id'), ('reservation_requests','visit_status'),
+      ('payment_orders','order_id'), ('payment_orders','user_id'), ('payment_orders','purpose')) as x(t, c)
      where not exists (select 1 from information_schema.columns k
                         where k.table_schema = 'public' and k.table_name = x.t and k.column_name = x.c)
   loop
@@ -149,6 +166,22 @@ create index if not exists idx_tp_audience_conditions on public.ticket_products 
 --      방문 후 반환은 티켓을 cancelled 로 쓰므로 ① 에 안 걸린다 · 한 행은 한 번만 센다(①·② 를 OR 로)
 --   ③ 예약 요청(reservation_requests)의 방문 완료 — 종전 그대로
 --   보는 칸은 전부 회원이 못 쓰는 칸이다(visit_status · deposit_return · super_admin_processed_at · reservation_date — 가드가 지킨다).
+--   한 줄 판정(①·②)은 _taam_ticket_visited 하나 — 파트너 조회(H-2)의 방문 수·「방문」 거름도 같은 함수를 쓴다(수정 1차).
+create or replace function public._taam_ticket_visited(p_status text, p_visit_status text, p_extra jsonb, p_resdate text)
+returns boolean language plpgsql stable security definer set search_path = public as $$
+begin
+  return coalesce(
+       (p_visit_status = 'attended' and coalesce(p_status, '') not in ('cancelled', 'canceled'))
+    or (jsonb_typeof(p_extra) = 'object'
+        and jsonb_typeof(p_extra -> 'deposit_return') = 'object'
+        and coalesce(p_extra -> 'deposit_return' ->> 'type', '') = 'returned'
+        and coalesce(p_extra -> 'deposit_return' ->> 'early', '') <> 'true'
+        and coalesce(public._taam_seat_visited_return(p_extra, p_resdate, p_visit_status), false)),
+    false);
+exception when others then
+  return false;
+end $$;
+
 create or replace function public._taam_visit_count_raw(p_user uuid, p_restaurant text)
 returns int language plpgsql stable security definer set search_path = public as $$
 declare v_n int;
@@ -158,12 +191,7 @@ begin
     (select count(*) from public.tickets t
       where t.user_id = p_user
         and t.restaurant_id = p_restaurant
-        and (   (t.visit_status = 'attended' and coalesce(t.status, '') not in ('cancelled', 'canceled'))
-             or (jsonb_typeof(t.extra_data) = 'object'
-                 and jsonb_typeof(t.extra_data -> 'deposit_return') = 'object'
-                 and coalesce(t.extra_data -> 'deposit_return' ->> 'type', '') = 'returned'
-                 and coalesce(t.extra_data -> 'deposit_return' ->> 'early', '') <> 'true'
-                 and coalesce(public._taam_seat_visited_return(t.extra_data, t.reservation_date, t.visit_status), false))))
+        and public._taam_ticket_visited(t.status, t.visit_status, t.extra_data, t.reservation_date))
   + (select count(*) from public.reservation_requests r
       where r.user_id = p_user
         and r.venue_id = p_restaurant
@@ -320,7 +348,9 @@ $fn$;
 end $vis$;
 
 -- ── D-2. taam_visit_count = 셈 한 곳(_taam_visit_count_raw)을 부른다 — 아는 판(md5 9536e965…)일 때만 ──────────
---   2026-11-20 운영 결정(방문 후 반환 = 방문)을 라이브 방문 횟수에도 똑같이. 호출자 검사는 라이브 그대로 둔다.
+--   2026-11-20 운영 결정(방문 후 반환 = 방문)을 라이브 방문 횟수에도 똑같이.
+--   호출자 검사(수정 1차): 라이브 판은 `not (p_user = auth.uid() or …)` 가 비로그인(auth.uid() null)에서 NULL 이 되어 검사를 건너뛰었다 —
+--   공개 키만으로 남의 방문 횟수·등급을 읽었다. 이제 로그인이 없으면 서버(SQL Editor · service_role — _taam_fee_caller_ok)만 통과.
 --   함수로 부르는 곳은 taam_visit_tier 하나뿐(라이브 확인 · taam_kashikiri_import_teams · trg_reservation_visit_status 는
 --   profiles.taam_visit_count **칸** 이름이 같을 뿐 이 함수를 부르지 않는다). 권한(proacl)은 create or replace 가 그대로 둔다.
 do $vc$
@@ -342,12 +372,15 @@ begin
   execute $fn$
 create or replace function public.taam_visit_count(p_user uuid, p_restaurant text)
 returns integer language plpgsql stable security definer set search_path = public as $w$
+declare v_uid uuid;
 begin
-  -- 남의 방문 횟수를 아무나 못 본다(라이브 그대로).
-  if not (
-       p_user = auth.uid()
-    or public.taam_can_mark_visit(p_restaurant)
-  ) then
+  -- 남의 방문 횟수를 아무나 못 본다. 로그인이 없으면 서버만(비로그인 · 공개 키) — NULL 이 검사를 비켜 가지 않게 coalesce.
+  begin v_uid := auth.uid(); exception when others then v_uid := null; end;
+  if v_uid is null then
+    if not coalesce(public._taam_fee_caller_ok(), false) then
+      raise exception '조회 권한이 없습니다' using errcode = '42501';
+    end if;
+  elsif not coalesce(p_user = v_uid or public.taam_can_mark_visit(p_restaurant), false) then
     raise exception '조회 권한이 없습니다' using errcode = '42501';
   end if;
   -- TICKET_HIDE_20261120: 셈은 한 곳 — 방문 완료(취소 아님) + 방문 후 반환 + 예약 요청 방문 완료
@@ -361,12 +394,41 @@ end $vc$;
 -- ── E. 구매 가드 ────────────────────────────────────────────────────────────────
 create or replace function public.taam_guard_ticket_seeable()
 returns trigger language plpgsql security definer set search_path = public as $$
-declare v_tid text; v_reason boolean := false; v_ok boolean := false;
+declare v_tid text; v_reason boolean := false; v_ok boolean := false; v_member boolean := false; v_uid uuid; v_oid text;
 begin
-  -- ① 새 회원 구매 행만(PAYH- 홀드 · PAYC- 카드 확정 폴백). 운영 행(INV-/INVH-/LINK-/MAN-/KSK-)·접두어 없는 옛 행은 보지 않는다
-  if coalesce(new.purchase_id, '') not like 'PAY%' then return new; end if;
-  -- ② 죽은 행
-  if lower(coalesce(new.status, '')) in ('cancelled', 'canceled', 'expired') then return new; end if;
+  begin v_uid := auth.uid(); exception when others then v_uid := null; end;
+  if TG_OP = 'UPDATE' then
+    -- ①-U 회원 구매 행(PAY)이 홀드에서 살아 있는 상태로 바뀌는 확정만. 취소·출석·인원·시간 같은 그 밖의 갱신은 보지 않는다(이미 가진 좌석)
+    if lower(coalesce(old.status, '')) <> 'hold' then return new; end if;
+    if lower(coalesce(new.status, '')) in ('hold', 'cancelled', 'canceled', 'expired', 'failed') then return new; end if;
+    if upper(left(coalesce(new.purchase_id, ''), 3)) <> 'PAY' then return new; end if;
+    -- 패키지 카드 확정(서버 · 묶음 확정 함수 안)은 보지 않는다 — Edge(toss-package-pay)가 이 거절을 「애매」로 읽어 카드 돈이 확인 대기로 묶인다.
+    --   패키지 홀드는 INSERT 때 이미 막혔고(숨긴 회원은 못 잡는다) 묶음은 20분 상한이 따로 있다. 회원 세션의 예치금 확정은 본다(통째로 롤백).
+    if v_uid is null and coalesce(current_setting('taam.pkg_confirm', true), '') <> '' then return new; end if;
+  else
+    -- ① 새 회원 구매 행 — purchase_id 가 PAY 로 시작(대소문자 무관: PAYH- 홀드 · PAYC- 카드 확정 폴백)
+    v_member := upper(left(coalesce(new.purchase_id, ''), 3)) = 'PAY';
+    --   + 서버(로그인 없음)가 넣는 행 중 extra_data.order_id 가 **이 행 주인의 티켓 카드 주문**인 행 — purchase_id 가 무엇이든.
+    --     카드 확정 폴백(toss-confirm · toss-billing-charge)은 회원이 toss-order 에 보낸 홀드 id 를 그대로 purchase_id 로 쓴다
+    --     (INV-zz · KSK-1 · 접두어 없음으로 이 가드와 접두어로 가르는 다른 가드를 비켜 가던 길 · 수정 1차).
+    --     주문 표를 못 읽으면 회원 구매로 보지 않는다(앞 검사와 같은 방향 — 구매 전체를 세우지 않는다).
+    if not v_member and v_uid is null and new.user_id is not null and jsonb_typeof(new.extra_data) = 'object' then
+      v_oid := nullif(btrim(coalesce(new.extra_data->>'order_id', '')), '');
+      if v_oid is not null then
+        begin
+          v_member := exists (select 1 from public.payment_orders o
+                               where o.order_id = v_oid and o.purpose = 'ticket_topup' and o.user_id = new.user_id);
+        exception when others then
+          raise warning '[ticket_hide] 구매 가드 주문 확인 실패 — 통과시킨다: % %', sqlstate, sqlerrm;
+          v_member := false;
+        end;
+      end if;
+    end if;
+    -- 운영 행(INV-/INVH-/LINK-/MAN-/KSK-)·접두어 없는 옛 행(카드 주문에 묶이지 않은 것)은 보지 않는다
+    if not v_member then return new; end if;
+    -- ② 죽은 행
+    if lower(coalesce(new.status, '')) in ('cancelled', 'canceled', 'expired') then return new; end if;
+  end if;
   -- ③ 주인·회차가 없으면 이 가드 몫이 아니다
   v_tid := coalesce(new.ticket_product_id::text, '');
   if new.user_id is null or v_tid = '' then return new; end if;
@@ -404,9 +466,10 @@ begin
 end $$;
 
 -- 이름 순서: …_insert(소유권) · …_package · …_rest_pin(회차 있음) · …_round_open  <  …_seeable  <  …_tier · …_unique · trg_taam_repurchase_guard
+--   UPDATE OF status — 홀드 → 확정(수정 1차). 함수가 첫 줄에서 그 밖의 갱신을 돌려보낸다.
 drop trigger if exists trg_taam_guard_ticket_seeable on public.tickets;
 create trigger trg_taam_guard_ticket_seeable
-  before insert on public.tickets
+  before insert or update of status on public.tickets
   for each row execute function public.taam_guard_ticket_seeable();
 
 -- ── F. 회원 RPC — 내게 숨겨진 회차 ─────────────────────────────────────────────────────
@@ -434,14 +497,17 @@ begin
   end if;
 
   -- 후보(숨길 까닭이 있을 수 있는 회차)만 규칙에 넣고, 숨겨진 회차의 살아 있는 패키지 형제를 더한다.
-  --   = 전 회차에 _taam_ticket_hidden_for 를 돌린 답과 같다(지난 회차 포함 — 날짜로 거르지 않는다).
+  --   = 승인 대기가 아닌 전 회차에 _taam_ticket_hidden_for 를 돌린 답과 같다(지난 회차 포함 — 날짜로 거르지 않는다).
+  --   승인 대기(pending) 회차는 싣지 않는다 — 회원·남의 매장 파트너는 그 회차를 못 읽는다(RLS taam_tp_visible). id 를 주면 미승인 업로드가
+  --   있다는 것·언제 올렸는지가 샌다(수정 1차). 회원 화면은 승인 대기 회차를 원래 안 보이므로 답이 잃는 것은 없다.
   with cand as (
     select tp.id
       from public.ticket_products tp
-     where v_ban                                                   -- 제한 중인 승인 파트너: 전 회차(자기 매장 것만 통과)
-        or tp.audience->>'mode' = 'conditions'
-        or exists (select 1 from public.ticket_access_lists l
-                    where l.ticket_id = tp.id and (l.access_type = 'allow' or l.user_id = u))
+     where lower(coalesce(tp.status, '')) <> 'pending'
+       and (v_ban                                                  -- 제한 중인 승인 파트너: 전 회차(자기 매장 것만 통과)
+            or tp.audience->>'mode' = 'conditions'
+            or exists (select 1 from public.ticket_access_lists l
+                        where l.ticket_id = tp.id and (l.access_type = 'allow' or l.user_id = u)))
   ),
   direct as materialized (
     select c.id from cand c where public._taam_ticket_rule_why(c.id, u, false) is not null
@@ -452,7 +518,7 @@ begin
       join public.ticket_package_rounds me on me.ticket_product_id = d.id
       join public.ticket_packages pk on pk.id = me.package_id and pk.status = 'active'
       join public.ticket_package_rounds s on s.package_id = me.package_id and s.ticket_product_id <> d.id
-      join public.ticket_products stp on stp.id = s.ticket_product_id
+      join public.ticket_products stp on stp.id = s.ticket_product_id and lower(coalesce(stp.status, '')) <> 'pending'
   )
   select coalesce(array_agg(x.id order by x.id), '{}'::text[]) into v_ids
     from (select id from direct union select id from sib) x;
@@ -954,6 +1020,56 @@ begin
   raise notice '[ticket_hide] taam_repurchase_release_targets — 덧댐';
 end $rep$;
 
+-- ── H-2. 파트너 「예약 · 회원 조회」의 방문 수 = 같은 셈 — 아는 판(md5)일 때만 정확히 한 곳씩 (수정 1차) ─────────────
+--   운영자 답 ④(2026-11-20): 방문 후 반환 = 방문 1회 — 「앱이 같은 수를 보여 주는 곳이 있으면 거기에도 똑같이」.
+--   회원 팝업의 「방문 N」(taam_partner_member stats.visits)은 attended 또는 status used 를 세고 방문 후 반환(취소로 남는다)을 안 셌다 —
+--   공개 대상 방문 조건이 숨기고 막는 근거와 어드민이 보는 수가 달랐다. 이제 같은 한 줄 판정(_taam_ticket_visited · 셈은 _taam_visit_count_raw).
+--   방문 후 반환 줄은 「취소」 수·거름에서 빠지고 「방문」으로 간다(한 줄이 둘에 세지지 않게) · 줄에는 visit_counted 표시(앱 배지).
+create or replace function pg_temp._th_patch(p_sig text, p_md5 text, p_old text[], p_new text[])
+returns text language plpgsql as $$
+declare v_oid oid := to_regprocedure(p_sig); v_src text; v_def text; i int; v_n int;
+begin
+  if v_oid is null then return 'missing'; end if;
+  select p.prosrc into v_src from pg_proc p where p.oid = v_oid;
+  if v_src like '%TICKET_HIDE_20261120%' then return 'already'; end if;
+  if md5(v_src) <> p_md5 then return 'unknown:' || md5(v_src); end if;
+  v_def := pg_get_functiondef(v_oid);
+  for i in 1 .. cardinality(p_old) loop
+    v_n := (length(v_def) - length(replace(v_def, p_old[i], ''))) / length(p_old[i]);
+    if v_n <> 1 then return 'anchor' || i || ':' || v_n; end if;
+    v_def := replace(v_def, p_old[i], p_new[i]);
+  end loop;
+  execute v_def;
+  return 'patched';
+end $$;
+
+do $pt$
+declare r text; v_vis text := 'public._taam_ticket_visited(t.status, t.visit_status, t.extra_data, t.reservation_date)';
+begin
+  r := pg_temp._th_patch('public._taam_pt_row(public.tickets,text)', '815d9149895579ef5f4badd641b7dae8',
+    array['''used_at'', t.used_at, ''visit_marked_at'', t.visit_marked_at,' || E'\n'],
+    array['''used_at'', t.used_at, ''visit_marked_at'', t.visit_marked_at,' || E'\n'
+          || '    ''visit_counted'', case when ' || v_vis || ' then true end,   -- TICKET_HIDE_20261120: 방문으로 센 줄(방문 후 반환 포함 · 공개 대상 조건과 같은 판정)' || E'\n']);
+  raise notice '[ticket_hide] 파트너 조회 _taam_pt_row — %', r;
+
+  r := pg_temp._th_patch('public.taam_partner_member(text,uuid)', '4c309568b3007bd399b45fb84b313d2a',
+    array['''visits'', (select count(*) from public.tickets t where t.user_id = p_uid and t.restaurant_id::text = p_rest and (t.visit_status = ''attended'' or lower(coalesce(t.status, '''')) = ''used'')),',
+          '''cancels'', (select count(*) from public.tickets t where t.user_id = p_uid and t.restaurant_id::text = p_rest and lower(coalesce(t.status, '''')) in (''cancelled'', ''canceled'')),'],
+    array['''visits'', public._taam_visit_count_raw(p_uid, p_rest),   -- TICKET_HIDE_20261120: 공개 대상 방문 조건과 같은 셈(방문 후 반환 = 방문)',
+          '''cancels'', (select count(*) from public.tickets t where t.user_id = p_uid and t.restaurant_id::text = p_rest and lower(coalesce(t.status, '''')) in (''cancelled'', ''canceled'')'
+          || E'\n' || '                    and not ' || v_vis || '),']);
+  raise notice '[ticket_hide] 파트너 조회 taam_partner_member — %', r;
+
+  r := pg_temp._th_patch('public.taam_partner_reservations(text,date,date,text,text)', '1f4572318dfb5a6278985c41480d3a5e',
+    array['(p_status = ''cancelled'' and lower(coalesce(t.status, '''')) in (''cancelled'', ''canceled'')) or',
+          '(p_status = ''visited'' and (t.visit_status = ''attended'' or lower(coalesce(t.status, '''')) = ''used'')))'],
+    array['(p_status = ''cancelled'' and lower(coalesce(t.status, '''')) in (''cancelled'', ''canceled'')'
+          || E'\n' || '               and not ' || v_vis || ') or   -- TICKET_HIDE_20261120: 방문 후 반환은 「방문」',
+          '(p_status = ''visited'' and ' || v_vis || '))']);
+  raise notice '[ticket_hide] 파트너 조회 taam_partner_reservations — %', r;
+end $pt$;
+drop function pg_temp._th_patch(text, text, text[], text[]);
+
 -- ── I. 정책 · 권한 ──────────────────────────────────────────────────────────────
 
 -- 명단: 로그인 세션은 읽기만 — 슈퍼어드민은 전부, 회원은 자기 전용(allow) 줄만(옛 앱이 「내게 열린 전용 회차」를 이것으로 안다).
@@ -995,6 +1111,7 @@ revoke all on sequence public.ticket_hide_log_id_seq from public, anon, authenti
 -- 함수 권한 — Supabase 는 새 함수에 anon·authenticated 실행 권한을 기본으로 준다. 전부 명시해서 거둔다.
 -- (1) 규칙·도우미·트리거 함수: 어느 로그인 세션도 직접 못 부른다(남의 uid 로 묻는 길). 정의자 함수 안에서만 돈다.
 revoke all on function
+  public._taam_ticket_visited(text, text, jsonb, text),
   public._taam_visit_count_raw(uuid, text),
   public._taam_visit_tier_raw(uuid, text),
   public._taam_ticket_rule_why(text, uuid, boolean),
@@ -1010,6 +1127,7 @@ revoke all on function
   public.taam_can_manage_ticket_as(text, uuid)
 from public, anon, authenticated;
 grant execute on function
+  public._taam_ticket_visited(text, text, jsonb, text),
   public._taam_visit_count_raw(uuid, text),
   public._taam_visit_tier_raw(uuid, text),
   public._taam_ticket_rule_why(text, uuid, boolean),
@@ -1054,21 +1172,28 @@ grant execute on function
 to authenticated, service_role;
 
 -- (4) 전용 명단이 걸린 회차 id 목록 — 비로그인에게는 주지 않는다(옛 앱의 로그인 회원 폴백용으로만 남긴다)
+--     🆕 수정 1차: 같은 사실을 회차 하나씩 돌려주던 user_can_see_ticket(비로그인에겐 「전용 명단이 있으면 false」) ·
+--     can_manage_ticket_access 도 비로그인에게서 거둔다. 앱·Edge 는 부르지 않는다 — 정의자 함수(인원수)·로그인 세션의 정책식만.
+--     방문 횟수·등급(taam_visit_count · taam_visit_tier)도 — 호출자 검사의 NULL 구멍으로 공개 키만으로 남의 방문 기록을 읽었다.
 do $acl$
+declare r text;
 begin
-  if to_regprocedure('public.ticket_ids_with_allowlist()') is not null then
-    execute 'revoke all on function public.ticket_ids_with_allowlist() from public, anon';
-    execute 'grant execute on function public.ticket_ids_with_allowlist() to authenticated, service_role';
-  end if;
+  foreach r in array array['public.ticket_ids_with_allowlist()', 'public.user_can_see_ticket(text)', 'public.can_manage_ticket_access(text)',
+                           'public.taam_visit_count(uuid,text)', 'public.taam_visit_tier(uuid,text)'] loop
+    if to_regprocedure(r) is not null then
+      execute format('revoke all on function %s from public, anon', to_regprocedure(r)::regprocedure);
+      execute format('grant execute on function %s to authenticated, service_role', to_regprocedure(r)::regprocedure);
+    end if;
+  end loop;
 end $acl$;
 
 -- ── J. 확인 (한 표) — ❌ 가 한 줄도 없어야 정상 · ⚠ 는 알림(설치는 된 것) · 건수만(이름·번호 없음) ──────────
 with fn_rule(sig) as (values
-    ('public._taam_visit_count_raw(uuid,text)'),
+    ('public._taam_ticket_visited(text,text,jsonb,text)'), ('public._taam_visit_count_raw(uuid,text)'),
     ('public._taam_visit_tier_raw(uuid,text)'), ('public._taam_ticket_rule_why(text,uuid,boolean)'), ('public._taam_ticket_rule(text,uuid,boolean)'),
     ('public._taam_ticket_hide_why(text,uuid)'), ('public._taam_ticket_hidden_for(text,uuid)')),
 fn_closed(sig) as (values
-    ('public._taam_visit_count_raw(uuid,text)'),
+    ('public._taam_ticket_visited(text,text,jsonb,text)'), ('public._taam_visit_count_raw(uuid,text)'),
     ('public._taam_visit_tier_raw(uuid,text)'), ('public._taam_ticket_rule_why(text,uuid,boolean)'), ('public._taam_ticket_rule(text,uuid,boolean)'),
     ('public._taam_ticket_hide_why(text,uuid)'), ('public._taam_ticket_hidden_for(text,uuid)'),
     ('public._taam_th_member_json(uuid)'), ('public._taam_th_nudge(text)'),
@@ -1088,6 +1213,12 @@ bad_closed as (
    where to_regprocedure(f.sig) is null
       or has_function_privilege('authenticated', to_regprocedure(f.sig), 'execute')
       or has_function_privilege('anon', to_regprocedure(f.sig), 'execute')),
+bad_anon as (
+  select string_agg(f.sig, ', ') as v from (values ('public.ticket_ids_with_allowlist()'), ('public.user_can_see_ticket(text)'),
+      ('public.can_manage_ticket_access(text)'), ('public.taam_visit_count(uuid,text)'), ('public.taam_visit_tier(uuid,text)')) f(sig)
+   where to_regprocedure(f.sig) is not null
+     and (has_function_privilege('anon', to_regprocedure(f.sig), 'execute')
+          or not has_function_privilege('authenticated', to_regprocedure(f.sig), 'execute'))),
 bad_admin as (
   select string_agg(f.sig, ', ') as v from fn_admin f
    where to_regprocedure(f.sig) is null
@@ -1102,7 +1233,7 @@ trg as (
   select t.tgname::text as n, t.tgenabled::text as en, t.tgtype
     from pg_trigger t where not t.tgisinternal and t.tgname in
       ('trg_taam_guard_ticket_seeable', 'trg_taam_member_bans_log', 'trg_taam_tal_log', 'trg_taam_tp_audience_log'))
-select '① 규칙 함수 6개(보안 정의자 · search_path=public)' as what,
+select '① 규칙 함수 7개(보안 정의자 · search_path=public)' as what,
        case when (select v from bad_rule) is null then '✅' else '❌ ' || (select v from bad_rule) end as result
 union all
 select '② taam_ticket_visible = 규칙의 포장(등급 단계 포함)',
@@ -1111,11 +1242,12 @@ select '② taam_ticket_visible = 규칙의 포장(등급 단계 포함)',
             else '⚠ 모르는 판이라 손대지 않음(md5 ' || coalesce((select md5(prosrc) from pg_proc where oid = to_regprocedure('public.taam_ticket_visible(text,uuid)')), '없음')
                  || ') — 취소표·인원수는 그 본문 그대로 · 숨김·구매 가드는 새 규칙으로 동작' end
 union all
-select '③ 구매 가드 trg_taam_guard_ticket_seeable (tickets BEFORE INSERT · 켜짐 · …round_open < 이름 < …tier)',
+select '③ 구매 가드 trg_taam_guard_ticket_seeable (tickets BEFORE INSERT OR UPDATE OF status · 켜짐 · …round_open < 이름 < …tier)',
        case when exists (select 1 from pg_trigger t
                           where t.tgname = 'trg_taam_guard_ticket_seeable' and t.tgrelid = 'public.tickets'::regclass and not t.tgisinternal
                             and t.tgenabled = 'O' and (t.tgtype & 1) <> 0 and (t.tgtype & 2) <> 0 and (t.tgtype & 4) <> 0
-                            and (t.tgtype & 8) = 0 and (t.tgtype & 16) = 0
+                            and (t.tgtype & 8) = 0 and (t.tgtype & 16) <> 0
+                            and t.tgattr::text = (select a.attnum::text from pg_attribute a where a.attrelid = 'public.tickets'::regclass and a.attname = 'status')
                             and t.tgfoid = to_regprocedure('public.taam_guard_ticket_seeable()'))
              and 'trg_taam_guard_ticket_round_open' < 'trg_taam_guard_ticket_seeable' collate "C"
              and 'trg_taam_guard_ticket_seeable' < 'trg_taam_guard_ticket_tier' collate "C"
@@ -1132,10 +1264,9 @@ select '④-c 회원 RPC taam_my_hidden_tickets — 비로그인·로그인 실�
              and has_function_privilege('anon', 'public.taam_my_hidden_tickets()', 'execute')
              and has_function_privilege('authenticated', 'public.taam_my_hidden_tickets()', 'execute') then '✅' else '❌' end
 union all
-select '④-d ticket_ids_with_allowlist — 비로그인 불가 · 로그인 가능(옛 앱 폴백)',
-       case when to_regprocedure('public.ticket_ids_with_allowlist()') is null then '⚠ 함수 없음(옛 앱 폴백이 쓰던 것)'
-            when not has_function_privilege('anon', 'public.ticket_ids_with_allowlist()', 'execute')
-             and has_function_privilege('authenticated', 'public.ticket_ids_with_allowlist()', 'execute') then '✅' else '❌' end
+select '④-d ticket_ids_with_allowlist · user_can_see_ticket · can_manage_ticket_access · taam_visit_count · taam_visit_tier — 비로그인 불가 · 로그인 가능',
+       case when to_regprocedure('public.ticket_ids_with_allowlist()') is null then '⚠ ticket_ids_with_allowlist 없음(옛 앱 폴백이 쓰던 것)'
+            when (select v from bad_anon) is null then '✅' else '❌ ' || (select v from bad_anon) end
 union all
 select '⑤ 정책 — ticket_access_lists: tal_read_v2 하나 · member_bans: mb_read_super 하나 · ticket_hide_log: thl_read_super 하나 (RLS 켬)',
        case when (select names from pol where t = 'ticket_access_lists') = 'tal_read_v2'
@@ -1196,6 +1327,18 @@ select '⑪ 의존 함수 본문(정보) — taam_is_banned · taam_can_manage_t
        case when (select md5(prosrc) from pg_proc where oid = to_regprocedure('public.taam_is_banned(uuid)')) = 'bf97307cc81a0adb1ac66d98e6e105a1'
              and (select md5(prosrc) from pg_proc where oid = to_regprocedure('public.taam_can_manage_ticket_as(text,uuid)')) = '32d0620ad75d39d018350e4332c396a5'
             then '✅' else '⚠ 본문이 바뀌었다 — 규칙의 「관리자」·「이용 제한」 판정이 그 본문을 따른다(확인)' end
+union all
+select '⑰ 파트너 「예약 · 회원 조회」 방문 수 = 같은 셈(taam_partner_member · _taam_pt_row · taam_partner_reservations)',
+       case when (select count(*) from pg_proc p
+                   where p.oid in (to_regprocedure('public.taam_partner_member(text,uuid)'), to_regprocedure('public._taam_pt_row(public.tickets,text)'),
+                                   to_regprocedure('public.taam_partner_reservations(text,date,date,text,text)'))
+                     and p.prosrc like '%TICKET_HIDE_20261120%') = 3
+            then '✅'
+            else '⚠ 아는 판이 아니라 손대지 않은 것이 있다 — 그 화면의 방문 수는 종전 셈(방문 후 반환 = 취소): '
+                 || coalesce((select string_agg(x.n, ', ') from (values ('taam_partner_member', 'public.taam_partner_member(text,uuid)'),
+                                ('_taam_pt_row', 'public._taam_pt_row(public.tickets,text)'),
+                                ('taam_partner_reservations', 'public.taam_partner_reservations(text,date,date,text,text)')) x(n, sig)
+                              where not exists (select 1 from pg_proc p where p.oid = to_regprocedure(x.sig) and p.prosrc like '%TICKET_HIDE_20261120%')), '') end
 union all
 select '⑫ 차단 줄 수(정보)', (select count(*)::text from public.ticket_access_lists where access_type = 'block')
 union all
