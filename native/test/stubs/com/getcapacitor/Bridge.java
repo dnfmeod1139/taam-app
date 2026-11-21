@@ -71,6 +71,21 @@ public class Bridge {
     launchers++;
   }
   public Plugin getPlugin(Class<? extends Plugin> c) { return plugins.get(c.getName()); }
+  // ── 로컬 서버 흉내(WebViewLocalServer.shouldInterceptRequest) — 오류 화면은 errorUrl 과 「글자 그대로 같을 때」만 APK 자산으로 답한다
+  //    (WebViewLocalServer.java:210 · 241 isErrorUrl). 그 밖은 null(= WebView 가 네트워크로). Range 헤더를 읽는다(:367 — 헤더가 null 이면 멈춘다)
+  public boolean localServesError = true;            // false = 오류 화면을 못 내는 로컬 서버(Capacitor 가 바뀐 경우 흉내)
+  public List<String> intercepted = new ArrayList<>();
+  public android.webkit.WebResourceResponse localServerIntercept(android.webkit.WebResourceRequest req) {
+    Uri u = req.getUrl();
+    intercepted.add(String.valueOf(u));
+    Map<String, String> h = req.getRequestHeaders();
+    h.get("Range");
+    if (localServesError && String.valueOf(u).equals(getErrorUrl())) {
+      return new android.webkit.WebResourceResponse("text/html", "utf-8", 200, "OK", new java.util.HashMap<String, String>(),
+          new java.io.ByteArrayInputStream("<html>error</html>".getBytes()));
+    }
+    return null;
+  }
   public boolean launchIntent(Uri url) { //                                                  Bridge.java:389
     for (Plugin p : plugins.values()) {
       Boolean o = p.shouldOverrideLoad(url);

@@ -51,6 +51,8 @@ for wf, plat, store in (('ios-capacitor-workflow', 'ios', 'App Store'), ('androi
     ok('%s: 그 플랫폼의 app_version 을 올리는 SQL' % plat,
        ("'{%s,latest_build}'" % plat) in out and "key = 'app_version'" in out and ("'{%s,min_build}'" % ('android' if plat == 'ios' else 'ios')) not in out)
     ok('%s: 「실제로 출시된 뒤에만」 · %s 안내' % (plat, store), '실제로 출시된 뒤에만' in out and store in out)
+    # 🆕 2026-11-21(출시 검토 S2-AND-ERRRET) 결제 복귀 순간 연결이 끊긴 경우(비행기 모드)의 「결제 확인 다시 시도」 실기기 확인 — 두 플랫폼 모두
+    ok('%s: 실기기 확인에 「비행기 모드 → 결제 확인 다시 시도」가 있다' % plat, '비행기 모드' in out and '결제 확인 다시 시도' in out)
 andw = d['workflows']['android-capacitor-workflow']
 ok('android: 자동 트리거 없음을 스텝이 전제한다(triggering 이 생기면 이 검사를 고친다)', 'triggering' not in andw)
 print('──────── 실패 %d' % fails)

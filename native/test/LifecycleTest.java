@@ -664,6 +664,37 @@ public class LifecycleTest {
       L = r.wv.loaded.size();
       r.netError("https://taam-app.vercel.app/?toss_pay=success&paymentKey=%22%3E", false);
       ok("복귀 실패④ 하위 프레임 = 종전대로(갈아 끼우지 않음)", r.wv.loaded.size() == L);
+      // 🆕 2026-11-21(출시 검토 S2-AND-ERRRET) 그 화면(error.html?pay=1&ret=…)을 로컬 서버가 APK 자산으로 낸다 — 로컬 서버는 errorUrl 과
+      //   「글자 그대로 같을 때」만 답한다(스텁 = WebViewLocalServer.isErrorUrl). 종전엔 가로채지 않아 https://localhost:443 접속 실패 → 일반 오류 화면
+      WebResourceResponse ir = r.client.shouldInterceptRequest(r.wv, new Req(want, true));
+      ok("복귀 실패⑤ error.html?pay=1&ret=… = 로컬 서버(자산)가 답한다 · 로컬 서버에는 쿼리 없는 errorUrl 로 물었다",
+         ir != null && ir.getStatusCode() == 200 && "https://localhost/error.html".equals(r.bridge.intercepted.get(r.bridge.intercepted.size() - 1)));
+      ok("복귀 실패⑥ 다른 쿼리의 오류 화면 · 앱 주소 · 결제 페이지 = 종전 그대로(로컬 서버가 원래 주소로 판단)",
+         r.client.shouldInterceptRequest(r.wv, new Req("https://localhost/error.html?x=1", true)) == null
+         && r.client.shouldInterceptRequest(r.wv, new Req("https://localhost/error.html?payx=1", true)) == null
+         && r.client.shouldInterceptRequest(r.wv, new Req(SUCCESS, true)) == null
+         && r.client.shouldInterceptRequest(r.wv, new Req("https://localhost/other.html?pay=1", true)) == null
+         && r.client.shouldInterceptRequest(r.wv, new Req("https://localhost/error.html", true)) != null);
+      boolean h62;
+      try {
+        h62 = r.client.shouldInterceptRequest(r.wv, new WebResourceRequest() {
+           public Uri getUrl() { return Uri.parse(want); } public boolean isForMainFrame() { return true; } public boolean isRedirect() { return false; }
+           public boolean hasGesture() { return false; } public String getMethod() { return "GET"; } public Map<String, String> getRequestHeaders() { return null; } }) != null;
+      } catch (RuntimeException e) { h62 = false; }
+      ok("복귀 실패⑥-2 쿼리 화면도 원래 요청의 헤더·프레임을 그대로 넘긴다(헤더가 없으면 빈 묶음 — 로컬 서버가 Range 를 읽는다)", h62);
+    }
+    // 🆕 2026-11-21(출시 검토 S2-AND-ERRRET) 로컬 서버가 그 화면을 못 내면(Capacitor 가 바뀜) 쿼리 화면으로 가지 않고 종전 오류 화면 —
+    //   기록이 [S(오류), E]라 「이전 화면으로」가 결제 복귀 주소(S)를 다시 연다(쿼리 화면이 실패하면 [S, L(오류), E] 로 S 에 닿지 못한다)
+    {
+      Rig r = rig(true);
+      r.bridge.localServesError = false;
+      r.nav(TOSS); r.commit(TOSS); r.nav(KAKAO); r.commit(KAKAO); r.nav(SUCCESS);
+      int L = r.wv.loaded.size();
+      r.netError(SUCCESS, true);
+      ok("복귀 실패⑦ 로컬 서버가 오류 화면을 못 냄 → 종전 error.html(쿼리 화면으로 가지 않는다)", r.wv.loaded.size() == L + 1 && "https://localhost/error.html".equals(r.wv.loaded.get(L)));
+      L = r.wv.loaded.size();
+      r.httpError("https://taam-app.vercel.app/?toss_billing=success&customerKey=c&authKey=a&n=1", 502);
+      ok("복귀 실패⑧ 한 번 물어 기억한다(다음 오류도 종전 error.html)", r.wv.loaded.size() == L + 1 && "https://localhost/error.html".equals(r.wv.loaded.get(L)));
     }
     // ── 앱 화면의 링크는 종전 그대로 ──
     {

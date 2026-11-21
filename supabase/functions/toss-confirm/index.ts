@@ -343,8 +343,8 @@ function claimAgeMs(o: Record<string, any>): number | null {
 //   종전엔 슈퍼어드민 알림 한 번뿐이었다 — 회원이 「결제하기」를 다시 누르면 새 주문이 같은 홀드를 사 두 번 청구됐다(toss-order 가 이제 그 새 주문을 막는다).
 //   ① 토스에서 이 결제를 다시 본다(이 주문의 결제 · DONE 또는 전부 취소만 — 그 밖·못 읽음은 손대지 않는다)
 //   ② 표시를 새 것으로 조건부 교체(CAS — 둘이 동시에 이어받지 않는다 · claim_at 도 새로 · 이어받은 쪽이 또 죽으면 10분 뒤 다시)
-//   ③ (이어받기 전에) 원장에서 이 주문으로 빠진 예치금을 센다 — 카드가 전부 취소됐고 남은 예치금이 없으면 닫는다(남아 있으면 운영자가 이미 「예치금 부여」로
-//      돌려줬을 수 있어 손대지 않는다 — 두 번 지급) · DONE 이면 0(아직 안 뺐다 → 종전대로 뺀다) 또는 deposit_used 전부(이미 뺐다 → 그 몫으로)로
+//   ③ (이어받기 전에) 원장에서 이 주문으로 빠진 예치금을 센다 — 카드가 전부 취소됐으면 닫는다(남은 예치금이 있으면 운영자가 이미 「예치금 부여」로
+//      돌려줬을 수 있어 **돌려주지는 않고** 사유 order_closed_dep_unknown_refunded 로 닫는다 — 🔧 2026-11-21 출시 검토 S1SRV-R1-01: 종전엔 손을 떼 울타리가 24시간 막았다) · DONE 이면 0(아직 안 뺐다 → 종전대로 뺀다) 또는 deposit_used 전부(이미 뺐다 → 그 몫으로)로
 //      좌석 전환을 마저 한다(settleTopup — 홀드가 아직 hold 면 전환 · 남의 주문이 가졌거나 풀렸으면 폴백 INSERT 가 중복·매진으로 막혀 좌석 상실 → 환원 · 자동 취소).
 //      그 밖의 몫(일부만 빠짐)은 짐작하지 않는다 — 알림.
 //   null = 이어받지 않았다(종전대로 알림 · stale).
@@ -373,8 +373,11 @@ async function healStuckOrder(
     const takenSum = taken.fromMem + taken.fromGen;
     const depositUsed = Math.max(0, Number(md0.deposit_used || 0));
     // 카드가 전부 취소됐는데 이 주문으로 빠진 예치금이 남아 있다 — 운영자가 이미 「예치금 부여」로 돌려줬을 수 있다(그 줄에는 주문번호가 없다).
-    //   자동으로 또 돌려주지 않는다(두 번 지급) — 알림만(종전)
-    if (allCanceled && takenSum > 0) return null;
+    //   자동으로 또 돌려주지 않는다(두 번 지급).
+    //   🔧 2026-11-21 (출시 검토 S1SRV-R1-01) 그래도 주문은 **닫는다** — 종전엔 여기서 손을 떼(null) 주문이 paid · unknown:*:alerted 로 영원히 남았고,
+    //     toss-order 의 울타리가 그 주문을 「결과 모름」으로 보고 같은 회차 카드 결제를 24시간 막았다(운영자가 알림 문구대로 카드 승인취소 · 예치금 부여를 한 뒤에도).
+    //     사유 order_closed_dep_unknown_refunded = 카드는 취소됨 · 예치금은 자동으로 돌려주지 않았다(돌아갔는지 모름) — 앱은 「TAAM 이 확인해 돌려드립니다」(deposit_refunded:false).
+    //     돈은 움직이지 않는다. 처음 알리는 주문(:alerted 아님)이면 슈퍼어드민에게 「예치금 확인」을 한 번 알린다(아래)
     // 일부만 빠졌다 — 짐작하지 않는다
     if (done && takenSum !== 0 && takenSum !== depositUsed) return null;
     // ② 이어받는다 — 표시가 그대로일 때만(CAS)
@@ -390,10 +393,19 @@ async function healStuckOrder(
     console.warn('[toss-confirm] 멈춘 주문을 이어받는다', orderId, fr, b.status, 'ledger=', takenSum);
     const order = { ...row, fail_reason: newMark, metadata: { ...md0, claim_nonce: nonce } };
     if (allCanceled) {
-      // 카드는 이미 전부 취소됐고(자동 취소 뒤 기록만 못 함 · 운영자가 상점관리자에서 취소) 이 주문으로 남은 예치금도 없다 — 닫는다
-      const reason = closeReason('order_closed', true, 'ok');
+      // 카드는 이미 전부 취소됐다(자동 취소 뒤 기록만 못 함 · 운영자가 상점관리자에서 취소) — 닫는다.
+      //   이 주문으로 남은 예치금이 없으면 order_closed_refunded · 남아 있으면 order_closed_dep_unknown_refunded(자동으로 돌려주지 않는다 — 위)
+      const depLeft = takenSum > 0;
+      const reason = closeReason('order_closed', true, depLeft ? 'unknown' : 'ok');
       const recorded = await writeOrderClose(admin, orderId, { status: 'canceled', fail_reason: reason });
-      if (!recorded) await alertAdmins(admin, order, 'order_closed', expected, { canceled: true, dep: 'ok', depAmt: 0, unrecorded: true }).catch(() => {});
+      if (depLeft) {
+        // 처음 알리는 주문이면(이미 「결과 모름」 알림을 보낸 주문은 그 문구가 「예치금이 남아 있으면 「예치금 부여」로 돌려주세요」라고 했다) 슈퍼어드민에게 한 번
+        if (!/:alerted$/.test(fr) || !recorded) {
+          await alertAdmins(admin, order, 'closed_dep_left', expected, { canceled: true, dep: 'unknown', depAmt: takenSum, unrecorded: !recorded }).catch(() => {});
+        }
+      } else if (!recorded) {
+        await alertAdmins(admin, order, 'order_closed', expected, { canceled: true, dep: 'ok', depAmt: 0, unrecorded: true }).catch(() => {});
+      }
       return json(closedReport({ fail_reason: reason }, orderId));
     }
     return await settleTopup(admin, userId, order, orderId, {
@@ -1006,7 +1018,14 @@ async function convertHoldToActive(
         if (cv3.found === null) return { ok: false, reason: 'insert(retry): ' + m2 + ' (결과 확인 실패)', ambiguous: true };
         return { ok: false, reason: 'insert(retry): ' + m2 };
       }
-      if (dbRolledBack(e2)) return { ok: false, reason: 'insert(retry): ' + m2 };   // 분명히 거절(매진 등) — 좌석 상실
+      // 🔧 2026-11-21 (출시 검토 S1SRV-R1-03) 다시 보낸 문장도 실행되지 않았다(PGRST000~003 — 풀 대기 시간 초과 등) — 거절(매진)이 아니다.
+      //   종전엔 dbRolledBack 이 이것도 참이라 좌석이 남아 있는데 좌석 상실(카드 자동 취소 · 「좌석 매진」 안내)로 끝냈다.
+      //   홀드 전환 재시도(위)와 같이 결과 모름으로 둔다 — 아무것도 되돌리지 않고 알림 · 10분 뒤 이어받기가 좌석 전환(또는 좌석 상실)을 마친다
+      if (dbNotExecuted(e2)) {
+        console.error('[toss-confirm] 폴백 INSERT 재시도도 실행되지 않음 — 결과 모름', oid, m2);
+        return { ok: false, reason: 'insert(retry): ' + m2 + ' (실행되지 않음)', ambiguous: true };
+      }
+      if (dbRolledBack(e2)) return { ok: false, reason: 'insert(retry): ' + m2 };   // 분명히 거절(SQLSTATE — 매진 등) — 좌석 상실
       console.error('[toss-confirm] 폴백 INSERT 재시도도 결과 모름', oid, m2);
       return { ok: false, reason: 'insert(retry): ' + m2, ambiguous: true };
     }
@@ -1080,7 +1099,15 @@ async function alertAdmins(
   const depTxt = '₩' + Math.max(0, Number(opts.depAmt || meta.deposit_used || 0)).toLocaleString('en-US');
   const head = rest + ' · 주문 ' + String(order?.order_id || '') + ' · ' + amt;
   let title: string, body: string, kind: string;
-  if (stale || cvUnknown) {
+  if (code === 'closed_dep_left') {
+    // 🆕 2026-11-21 (출시 검토 S1SRV-R1-01) 멈춘 주문을 이어받으려 했더니 토스에서 이 결제는 이미 전부 취소돼 있다(상점관리자 · 앞 호출의 자동 취소) —
+    //   주문은 닫았다. 이 주문으로 빠진 예치금은 원장에 환원 줄이 없어 그대로 남아 있다 — 자동으로 돌려주지 않았다(운영자가 이미 「예치금 부여」로 돌려줬을 수 있다)
+    kind = 'closed_dep_left';
+    title = '⚠ 카드 결제 취소된 주문을 닫음 — 예치금 확인 필요';
+    body = head + ' — 토스에서 이 결제는 이미 전부 취소돼 있어 주문을 닫았습니다(같은 회차를 다시 결제할 수 있습니다). 이 주문으로 빠진 예치금 ' + depTxt
+      + ' 은 자동으로 돌려주지 않았습니다(원장에 이 주문의 「예치금 환원」 줄이 없습니다). 「예치금 부여」로 이미 돌려줬으면 다시 하지 마시고, 아니면 회원 원장을 확인해 돌려주세요.'
+      + (opts.unrecorded ? ' ※ 주문 닫기 기록이 실패해 이 주문이 「처리 중」으로 남았을 수 있습니다 — 다음에 회원이 같은 회차를 결제하려 할 때 다시 닫습니다.' : '');
+  } else if (stale || cvUnknown) {
     kind = stale ? 'processing_stale' : 'convert_unknown';
     title = '⚠ 티켓 카드 결제 확정 결과 모름 — 확인 필요';
     // 🔧 2026-11-16 (S1R2-MONEY-05) 무턱대고 「돌려주세요」라 하지 않는다 — 처리 중 표시는 이미 카드를 취소하고 예치금을 돌려준 뒤 기록만 못 한 주문에도 남을 수 있다
@@ -1118,7 +1145,7 @@ async function alertAdmins(
         : (Number(opts.depAmt || 0) > 0 ? ' 차감한 예치금 ' + depTxt + ' 는 자동으로 돌려줬습니다.' : ''));
   }
   // 🆕 2026-11-16 (S1R2-MONEY-05) 주문을 닫는 기록을 못 했다 — 이 주문은 「처리 중」으로 남아 3분 뒤 「결과 모름」 알림이 또 올 수 있다. 실제 결과를 여기 적어 둔다
-  if (opts.unrecorded && !stale && !cvUnknown) {
+  if (opts.unrecorded && !stale && !cvUnknown && code !== 'closed_dep_left') {
     body += ' ※ 주문 기록을 고치지 못해 이 주문이 「처리 중」으로 남았습니다 — 실제 처리 결과: 카드 ' + (opts.canceled ? '승인 자동 취소 완료' : '승인 취소 실패')
       + ' · 예치금 ' + (dep === 'ok' ? (Number(opts.depAmt || 0) > 0 ? '자동 환원 완료' : '차감 없음') : dep === 'failed' ? '환원 실패' : refundUnknown ? '환원 결과 모름' : '차감 결과 모름')
       + '. 나중에 「확정 결과 모름」 알림이 와도 위 결과대로 이미 처리된 것은 다시 하지 마세요.';

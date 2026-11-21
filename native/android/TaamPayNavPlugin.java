@@ -95,6 +95,12 @@ package com.playtaam.app;
 //  12) 결제 복귀 주소(앱 주소 ?toss_pay= · ?toss_billing=) 자체가 실패하면 error.html?pay=1&ret=<그 주소> — 오류 화면의 첫 버튼
 //      「결제 확인 다시 시도」가 그 주소를 다시 연다(결제키를 버리지 않는다 · iOS S2R3-IOS-1 과 같은 처리). 종전엔 「다시 시도」가
 //      앱 첫 화면으로 가 승인 요청이 영영 안 나갔다. 서비스워커가 앱 화면을 받으면 여기까지 오지 않는다.
+//      🔧 2026-11-21(출시 검토 S2-AND-ERRRET) 그 화면을 APK 자산에서 낸다 — Capacitor 의 WebViewLocalServer 는 오류 화면을 errorUrl 과
+//      「글자 그대로 같을 때」만 자산으로 답한다(isErrorUrl). ?pay=1&ret= 가 붙으면 가로채지 않아 WebView 가 https://localhost:443 에 실제로
+//      접속해(앱은 443 을 못 연다) 실패하고 일반 오류 화면(첫 버튼 「다시 시도」 = 결제키를 버린다)으로 떨어졌다 — 기록도 [S(오류), L(오류), E]가 돼
+//      「이전 화면으로」가 결제 복귀 주소(S)에 닿지 못했다. → PayWebViewClient.shouldInterceptRequest 가 그 요청을 쿼리 없는 errorUrl 로 바꿔
+//      로컬 서버에 묻는다(문서 주소는 ?pay=1&ret= 그대로라 error.html 이 읽는다). 로컬 서버가 그 화면을 낼 수 없으면(처음 한 번 물어 기억)
+//      쿼리 화면으로 가지 않고 종전 Capacitor 오류 화면(error.html) — 기록이 [S(오류), E]라 「이전 화면으로」가 S 를 다시 연다.
 //
 // 결과: 카카오톡에서 결제를 마치고 앱으로 돌아오면 WebView 는 카카오 결제 페이지에
 //   그대로 있고, 그 페이지가 토스 → successUrl(앱 주소)로 이어 간다. 승인은 로그인된
@@ -863,6 +869,40 @@ public class TaamPayNavPlugin extends Plugin {
     static final java.util.regex.Pattern SAFE_QUERY = java.util.regex.Pattern.compile("[A-Za-z0-9_.~%&=+-]*");
     static final java.util.regex.Pattern RETURN_KEY = java.util.regex.Pattern.compile("(?:^|&)toss_(?:pay|billing)=");
 
+    /**
+     * 🆕 2026-11-21(출시 검토 S2-AND-ERRRET) 결제 복귀 실패 화면 주소(errorUrl?pay=1…)면 쿼리를 뗀 errorUrl — 로컬 서버가 APK 자산(error.html)으로 답하게.
+     * 스킴 · 호스트(authority) · 경로가 errorUrl 과 같고 쿼리가 pay=1 로 시작할 때만. 그 밖은 null(= 종전 그대로 묻는다).
+     */
+    static Uri errorPageTarget(Uri u, String errorUrl) {
+        if (u == null || errorUrl == null || errorUrl.length() == 0) return null;
+        Uri e = Uri.parse(errorUrl);
+        String s = lower(u.getScheme()), es = lower(e.getScheme());
+        if (s == null || !s.equals(es)) return null;
+        String a = lower(u.getEncodedAuthority()), ea = lower(e.getEncodedAuthority());
+        if (a == null || !a.equals(ea)) return null;
+        String p = u.getEncodedPath(), ep = e.getEncodedPath();
+        if (p == null || !p.equals(ep)) return null;
+        String q = u.getEncodedQuery();
+        if (q == null || !(q.equals("pay=1") || q.startsWith("pay=1&"))) return null;
+        return e;
+    }
+
+    /** 다른 주소로 물어 보는 요청 — 나머지(메서드 · 헤더 · 프레임 · 제스처)는 원래 요청 그대로(없으면 메인 프레임 GET · 빈 헤더). */
+    static class UrlSwapRequest implements WebResourceRequest {
+        private final WebResourceRequest d;
+        private final Uri url;
+        UrlSwapRequest(WebResourceRequest d, Uri url) { this.d = d; this.url = url; }
+        public Uri getUrl() { return url; }
+        public boolean isForMainFrame() { return d == null || d.isForMainFrame(); }
+        public boolean isRedirect() { return d != null && d.isRedirect(); }
+        public boolean hasGesture() { return d != null && d.hasGesture(); }
+        public String getMethod() { return d == null ? "GET" : d.getMethod(); }
+        public Map<String, String> getRequestHeaders() {
+            Map<String, String> h = d == null ? null : d.getRequestHeaders();
+            return h != null ? h : new HashMap<String, String>();   // 로컬 서버가 Range 헤더를 읽는다(null 이면 멈춘다)
+        }
+    }
+
     String returnErrorUrl(WebResourceRequest request) {
         try {
             return request == null ? null : returnErrorUrl(request.getUrl(), request.isForMainFrame(), serverHosts, bridge.getErrorUrl());
@@ -885,6 +925,50 @@ public class TaamPayNavPlugin extends Plugin {
             super(bridge);
             this.capBridge = bridge;
             this.plugin = plugin;
+        }
+
+        /**
+         * 🆕 2026-11-21(출시 검토 S2-AND-ERRRET) 결제 복귀 실패 화면(errorUrl?pay=1&ret=…)을 로컬 서버(APK 자산)에서 낸다 — 머리말 12.
+         * 같은 요청을 쿼리 없는 errorUrl 로 바꿔 물어 그 응답을 쓴다(문서 주소는 그대로). 그 밖의 요청은 종전 그대로.
+         */
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            WebResourceRequest r = request;
+            try {
+                Uri plain = errorPageTarget(request == null ? null : request.getUrl(), capBridge.getErrorUrl());
+                if (plain != null) r = new UrlSwapRequest(request, plain);
+            } catch (Exception e) {
+                r = request; // 모르면 종전 동작
+            }
+            return super.shouldInterceptRequest(view, r);
+        }
+
+        /** null = 아직 모름 · 처음 한 번 물어 기억한다 */
+        private volatile Boolean servable;
+
+        /**
+         * 결제 복귀 실패 화면을 로컬 서버가 실제로 낼 수 있나 — 쿼리 붙은 오류 화면 주소를 위 가로채기로 한 번 물어 본다(자산 열기 · 닫음).
+         * 못 내면(Capacitor 가 바뀜 · errorPath 없음 · 예외) false — 부르는 쪽은 쿼리 화면으로 가지 않고 종전 오류 화면(error.html)으로 둔다.
+         */
+        boolean errorPageServable(WebView view) {
+            Boolean v = servable;
+            if (v != null) return v;
+            boolean ok = false;
+            try {
+                String eu = capBridge.getErrorUrl();
+                if (eu != null && eu.length() > 0) {
+                    WebResourceResponse r = shouldInterceptRequest(view, new UrlSwapRequest(null, Uri.parse(eu + "?pay=1")));
+                    ok = r != null && r.getStatusCode() < 400;
+                    if (r != null && r.getData() != null) {
+                        try { r.getData().close(); } catch (Exception ignored) { }
+                    }
+                }
+            } catch (Exception e) {
+                ok = false;
+            }
+            if (!ok) Logger.warn(TAG, "결제 복귀 실패 화면을 로컬 서버가 낼 수 없다 — 종전 오류 화면으로");
+            servable = ok;
+            return ok;
         }
 
         /** 결제 중이 아닌 화면의 하위 프레임이 사용자 동작 없이 앱을 띄우려 하면 아무것도 하지 않고 막는다(머리말 9). */
@@ -910,7 +994,7 @@ public class TaamPayNavPlugin extends Plugin {
                 return;
             }
             String ret = plugin.returnErrorUrl(request);
-            if (ret != null) {
+            if (ret != null && errorPageServable(view)) {
                 dispatchError(view, false);
                 view.loadUrl(ret);
                 return;
@@ -925,7 +1009,7 @@ public class TaamPayNavPlugin extends Plugin {
                 return;
             }
             String ret = plugin.returnErrorUrl(request);
-            if (ret != null) {
+            if (ret != null && errorPageServable(view)) {
                 dispatchError(view, true);
                 view.loadUrl(ret);
                 return;

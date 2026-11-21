@@ -2,7 +2,8 @@ package com.getcapacitor;
 // 생명주기 확인용 스텁 — @capacitor/android 8.6.2 BridgeWebViewClient.java 를 거의 그대로 옮겼다 (8.3.3 과 같은 파일)
 //   (언제나 bridge.getWebViewListeners() 를 그 자리에서 읽는다 · onPageLoaded 는 진행률 100 일 때만 ·
 //    메인 프레임 오류 = 리스너 알림 뒤 view.loadUrl(bridge.getErrorUrl()) — errorPath 화면으로 갈아 끼운다)
-//   빠진 것: shouldInterceptRequest(WebViewLocalServer) — JVM 테스트에는 로컬 서버가 없다.
+//   shouldInterceptRequest = bridge.getLocalServer().shouldInterceptRequest(request) — 스텁 Bridge 의 localServerIntercept 가 WebViewLocalServer 의
+//   오류 화면 판정(isErrorUrl — errorUrl 과 「글자 그대로 같을 때」만 자산)을 흉내 낸다(2026-11-21 출시 검토 S2-AND-ERRRET).
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.webkit.RenderProcessGoneDetail;
@@ -15,6 +16,9 @@ import java.util.List;
 public class BridgeWebViewClient extends WebViewClient {
   private Bridge bridge;
   public BridgeWebViewClient(Bridge bridge) { this.bridge = bridge; }
+  @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+    return bridge.localServerIntercept(request); //                                            BridgeWebViewClient.java:22
+  }
   @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
     Uri url = request.getUrl();
     return bridge.launchIntent(url);

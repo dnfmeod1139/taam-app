@@ -38,6 +38,14 @@
 --   · 절대 상한을 홀드 시각 + 30분으로 — 「홀드 6분 + 인증까지 몇 분 + 승인 기한 12분」을 덮는다(먼저 잘리지 않게). 상한은 그대로 홀드 시각 기준이라
 --     주문을 계속 만들어도 30분을 넘지 않는다.
 --
+-- 🔧 2026-11-21 (출시 검토) D 판 — 표시 HOLD_KEEP_20261121D · 지키는 규칙은 C 판 그대로
+--   · S1SRV-R1-02 승인 요청 결과를 모르는 채 12분이 지난 티켓 카드 주문(pending · fail_reason unknown:approving — toss-confirm 이 승인 요청 직전에 단다)을
+--     슈퍼어드민에게 **한 번** 알린다(벨 seat_hold_convert_failed · kind approving_unknown · 있으면 taam_admin_push 푸시). 토스는 승인(DONE)했는데 승인 응답이 애매하고
+--     조회도 실패해 우리 기록이 pending 으로 남은 결제는 아무도 다시 보지 않았다(회원이 크롬의 「다시 확인」을 안 누르면 — 앱 1.03 은 결제키를 모른다).
+--     회원이 같은 회차를 다시 결제하려 하면 toss-order 가 토스에 주문번호로 물어 이어받지만(같은 날 고침), 다시 결제하지 않으면 카드만 청구된 채 남는다.
+--     중복은 슈퍼어드민 알림(그 주문번호 · kind approving_unknown)이 이미 있으면 보내지 않는 것으로 막는다(주문 줄은 건드리지 않는다 — updated_at 이 바뀌면 지킴 시계가 다시 돈다).
+--     알림이 실패해도 좌석 정리는 그대로(블록 예외 — warning).
+--
 -- 남용 점검
 --   · payment_orders 는 회원이 쓸 수 없다(RLS 켬 · 정책은 본인 SELECT 하나 — 2026-11-16 라이브 확인). 주문은 Edge(toss-order · service_role)만 만든다.
 --   · 지키는 것은 **주문의 주인 = 홀드의 주인**일 때만 — 라이브 toss-order(v27)는 holdPurchaseId 를 검증 없이 metadata 에 적으므로
@@ -51,8 +59,8 @@
 --     앱을 그냥 닫으면 위 12분 · 30분에서 서버가 푼다). 종전 이 줄의 「실패 복귀면 앱이 바로 반납한다」는 틀린 설명이었다(적대 리뷰 S1-HK-02).
 --
 -- 라이브 본문이 저장소 판(sql/seat_hold_5min.sql · md5 cc348e93f5ff07e7f97e2e07f8a711d6 — 2026-11-16 라이브 확인)일 때만 바꾼다.
---   이 파일의 앞 판들(HOLD_KEEP_20261116 · HOLD_KEEP_20261116B — 라이브에 올라간 적 없음)이 깔린 DB 면 그것도 이 판으로 바꾼다.
---   이미 이 판(HOLD_KEEP_20261121C)이면 ✅ 그대로 · 모르는 판이면 건드리지 않고 ❌.
+--   이 파일의 앞 판들(HOLD_KEEP_20261116 · HOLD_KEEP_20261116B · HOLD_KEEP_20261121C — 라이브에 올라간 적 없음)이 깔린 DB 면 그것도 이 판으로 바꾼다.
+--   이미 이 판(HOLD_KEEP_20261121D)이면 ✅ 그대로 · 모르는 판이면 건드리지 않고 ❌.
 --   실행 권한·search_path·security definer 는 그대로(create or replace 는 권한을 지킨다).
 -- 배포 순서: 이 SQL → Edge(toss-confirm · toss-return) → 앱. SQL 만 먼저 가도 안전하다(옛 Edge 의 주문도 pending 동안 지켜질 뿐).
 -- 되돌리기: sql/seat_hold_5min.sql 의 taam_expire_seat_holds() 를 다시 실행.
@@ -66,12 +74,12 @@ begin
     raise warning '[hold keep] taam_expire_seat_holds() 가 없습니다 — 건너뜀';
     return;
   end if;
-  if v_src like '%HOLD_KEEP_20261121C%' then
-    raise notice '[hold keep] 이미 지킴 판(C) — 그대로';
+  if v_src like '%HOLD_KEEP_20261121D%' then
+    raise notice '[hold keep] 이미 지킴 판(D) — 그대로';
     return;
   end if;
   v_md5 := md5(v_src);
-  if v_md5 <> 'cc348e93f5ff07e7f97e2e07f8a711d6' and v_src not like '%HOLD_KEEP_20261116 %' and v_src not like '%HOLD_KEEP_20261116B%' then
+  if v_md5 <> 'cc348e93f5ff07e7f97e2e07f8a711d6' and v_src not like '%HOLD_KEEP_20261116 %' and v_src not like '%HOLD_KEEP_20261116B%' and v_src not like '%HOLD_KEEP_20261121C%' then
     raise warning '[hold keep] 라이브 본문이 저장소 판과 다릅니다(md5 %) — 건드리지 않음', v_md5;
     return;
   end if;
@@ -82,8 +90,14 @@ returns json
 language plpgsql security definer set search_path = public
 as $$
 declare
-  -- HOLD_KEEP_20261121C — 카드 결제가 진행 중인 홀드는 결과가 날 때까지(미결제 주문 12분 · 처리 표시·승인 거절은 그 때부터 12분) · 홀드 created_at + 30분까지 지킨다(20261116_card_hold_keep.sql)
+  -- HOLD_KEEP_20261121D — 카드 결제가 진행 중인 홀드는 결과가 날 때까지(미결제 주문 12분 · 처리 표시·승인 거절은 그 때부터 12분) · 홀드 created_at + 30분까지 지킨다(20261116_card_hold_keep.sql)
+  --   + 승인 요청 결과를 모르는 채 12분이 지난 티켓 카드 주문을 슈퍼어드민에게 한 번 알린다(D 판)
   v_released int := 0;
+  v_alerted int := 0;
+  v_sup uuid[];
+  v_title text;
+  v_body text;
+  r record;
 begin
   with rel as (
     update public.tickets t
@@ -111,17 +125,62 @@ begin
   )
   select count(*) into v_released from rel;
 
-  return json_build_object('released', v_released, 'at', now());
+  -- 🆕 D 판 (출시 검토 S1SRV-R1-02) 승인 요청 결과를 모르는 채 12분이 지난 티켓 카드 주문 — 슈퍼어드민에게 한 번(주문 줄은 건드리지 않는다)
+  begin
+    select coalesce(array_agg(p.id), '{}'::uuid[]) into v_sup from public.profiles p where p.role in ('superadmin', 'super_admin');
+    if coalesce(array_length(v_sup, 1), 0) > 0 then
+      for r in
+        select o.order_id, o.user_id, o.amount, o.currency, o.metadata
+          from public.payment_orders o
+         where o.purpose = 'ticket_topup'
+           and o.status = 'pending'
+           and o.fail_reason like 'unknown:approving%'
+           and coalesce(o.updated_at, o.created_at) < now() - interval '12 minutes'
+           and o.created_at > now() - interval '2 days'
+           and not exists (
+                 select 1 from public.notifications n
+                  where n.user_id = any(v_sup)
+                    and n.type = 'seat_hold_convert_failed'
+                    and n.payload->>'kind' = 'approving_unknown'
+                    and n.payload->>'order_id' = o.order_id)
+         order by o.created_at
+         limit 20
+      loop
+        v_title := '⚠ 카드 승인 결과 모름 — 토스 확인 필요';
+        v_body := coalesce(nullif(r.metadata->>'restaurant_name', ''), '티켓') || ' · 주문 ' || r.order_id || ' · '
+          || case when upper(coalesce(r.currency, 'KRW')) = 'KRW' then '₩' else upper(r.currency) || ' ' end
+          || to_char(coalesce(r.amount, 0), 'FM999,999,999,990')
+          || ' — 회원이 결제를 인증해 승인을 요청했는데 토스의 결과를 확인하지 못한 채 12분이 지났습니다(좌석 지킴도 끝났습니다).'
+          || ' 토스 상점관리자에서 이 주문번호의 결제를 확인하세요 — 「완료」인데 이 주문의 티켓이 없으면(티켓 extra_data.order_id 가 이 주문번호) 승인취소하세요.'
+          || ' 회원이 같은 회차를 다시 결제하려 하면 서버가 이 결제를 먼저 토스에 확인해 이어받습니다(완료면 좌석 확정 · 또는 좌석 상실 → 자동 취소).';
+        insert into public.notifications(user_id, type, title, body, url, payload)
+        select s.uid, 'seat_hold_convert_failed', v_title, v_body, '/',
+               jsonb_build_object('order_id', r.order_id, 'actor_id', r.user_id, 'via', 'hold_keep_cron', 'kind', 'approving_unknown', 'code', 'approving_unknown')
+          from unnest(v_sup) as s(uid);
+        v_alerted := v_alerted + 1;
+        if to_regprocedure('public.taam_admin_push(text,text,text,text,text)') is not null then
+          begin
+            perform public.taam_admin_push(v_title, v_body, '/', 'taam-capprv-' || r.order_id, 'admin');
+          exception when others then null;   -- 푸시는 부가 — 벨은 이미 들어갔다
+          end;
+        end if;
+      end loop;
+    end if;
+  exception when others then
+    raise warning '[hold keep] 승인 결과 모름 알림 실패(좌석 정리는 그대로): %', sqlerrm;
+  end;
+
+  return json_build_object('released', v_released, 'alerted', v_alerted, 'at', now());
 end;
 $$;
 $fn$;
-  execute $c$comment on function public.taam_expire_seat_holds() is '결제하기 후 5분 내 완료되지 않은 좌석 홀드(PAYH-)를 해제한다. 그 홀드의 티켓 카드 주문이 진행 중(미결제 12분 · 처리 표시·승인 거절은 그 때부터 12분 · 결과 전)이면 홀드 시각 + 30분까지 지킨다(20261116_card_hold_keep.sql). pg_cron 이 1분마다 호출'$c$;
+  execute $c$comment on function public.taam_expire_seat_holds() is '결제하기 후 5분 내 완료되지 않은 좌석 홀드(PAYH-)를 해제한다. 그 홀드의 티켓 카드 주문이 진행 중(미결제 12분 · 처리 표시·승인 거절은 그 때부터 12분 · 결과 전)이면 홀드 시각 + 30분까지 지킨다. 승인 요청 결과를 모르는 채 12분이 지난 티켓 카드 주문은 슈퍼어드민에게 한 번 알린다(20261116_card_hold_keep.sql D 판). pg_cron 이 1분마다 호출'$c$;
   raise notice '[hold keep] 교체했습니다';
 end $mig$;
 
 -- ── 확인 (한 표) — ❌ 가 한 줄도 없어야 정상 ──
-select '① 좌석 홀드 정리 = 카드 결제 중 지킴 판(HOLD_KEEP_20261121C · 미결제 12분 · 표시·거절 12분 · 홀드 30분 · card_dep)' as what,
-       case when exists (select 1 from pg_proc where oid = to_regprocedure('public.taam_expire_seat_holds()') and prosrc like '%HOLD_KEEP_20261121C%')
+select '① 좌석 홀드 정리 = 카드 결제 중 지킴 판(HOLD_KEEP_20261121D · 미결제 12분 · 표시·거절 12분 · 홀드 30분 · card_dep · 승인 결과 모름 알림)' as what,
+       case when exists (select 1 from pg_proc where oid = to_regprocedure('public.taam_expire_seat_holds()') and prosrc like '%HOLD_KEEP_20261121D%')
             then '✅' else '❌ 바뀌지 않음 — 라이브 본문이 저장소 판과 다릅니다(알림 메시지 확인)' end as result
 union all
 select '② 1분 크론 taam_expire_seat_holds 켜짐',
@@ -146,4 +205,9 @@ select '④ 정보 — 지금 지키는 홀드(5분 넘음 · 카드 결제 진�
            and exists (select 1 from public.payment_orders o where o.user_id = t.user_id and o.purpose = 'ticket_topup'
                         and (o.metadata->>'hold_purchase_id' = t.purchase_id or o.metadata->'card_dep'->>'hold' = t.purchase_id)
                         and coalesce(o.updated_at, o.created_at) > now() - interval '12 minutes'
-                        and o.status in ('pending', 'paid', 'failed')));
+                        and o.status in ('pending', 'paid', 'failed')))
+union all
+select '⑤ 정보 — 승인 요청 결과를 모르는 채 12분이 지난 티켓 카드 주문(D 판이 슈퍼어드민에게 한 번 알린다 · 2일 안)',
+       (select count(*)::text from public.payment_orders o
+         where o.purpose = 'ticket_topup' and o.status = 'pending' and o.fail_reason like 'unknown:approving%'
+           and coalesce(o.updated_at, o.created_at) < now() - interval '12 minutes' and o.created_at > now() - interval '2 days');
