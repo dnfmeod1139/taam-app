@@ -24,6 +24,8 @@
 --            판정은 회원이 못 쓰는 보호 칸으로만: extra_data.deposit_return.type='returned' · 조기 반환(early) 아님 ·
 --            _taam_seat_visited_return(라이브 · 2026-11-04 · 다녀온 기록 먼저 · 좌석 열기(seatOpened) = 아님 · 처리일(KST) ≥ 방문일) 이 참.
 --            방문 전 반환 · 좌석 열기 · 조기 반환 = 0회. 초대 좌석(INV-)도 그 회원 소유 행이면 같다.
+--            🆕 수정 5차: **노쇼로 기록된 예약(visit_status='no_show')은 반환을 처리해도 방문이 아니다** — 반환 판정 함수(라이브)는 노쇼를 보지 않아
+--            노쇼 + 방문일 뒤 「반환」이 재방문으로 셌다(재방문 전용 회차가 열리고 첫 방문 전용 회차가 막혔다 · 파트너 화면에 방문 1 · 노쇼 1).
 --            셈은 _taam_visit_count_raw 한 곳 — 공개 대상 조건(_taam_visit_tier_raw)과 라이브 taam_visit_count(→ taam_visit_tier)가 같은 셈을 쓴다
 --            (taam_visit_count 는 아는 판 md5 9536e965… 일 때만 교체 · 호출자 검사는 그대로 · 함수로 부르는 곳은 taam_visit_tier 뿐 — 라이브 확인).
 --      · 연계(패키지): 살아 있는 패키지의 한 회차가 숨겨진 회원에게는 그 패키지의 다른 회차도 숨긴다(_taam_ticket_hide_why 'package') —
@@ -36,10 +38,12 @@
 --      🆕 수정 1차: 회원 구매 행(PAY)이 **홀드에서 확정으로** 바뀔 때(UPDATE)도 본다 — 홀드의 created_at 은 회원이 쓸 수 있어(미래 시각·1분마다 새로)
 --        5분 정리가 그 홀드를 안 풀므로, 제한·차단 뒤에도 몇 시간·며칠 뒤 확정할 수 있었다. 예치금 확정은 한 트랜잭션이라 통째로 롤백,
 --        카드(toss-confirm·billing-charge)는 UPDATE 실패 → INSERT 폴백도 거절 → 기존 seat_lost(예치금 환원·카드 취소).
---        패키지 카드 확정(서버 · taam.pkg_confirm)은 보지 않는다 — Edge 가 이 거절을 「애매」로 읽어 카드 돈이 확인 대기로 묶인다.
---        🆕 수정 2차: 그 대신 카드 돈이 움직이기 전 두 입구에서 본다 — 묶음 등록(ticket_package_orders INSERT · taam_package_start)과
+--        🆕 수정 2차: 카드 돈이 움직이기 전 두 입구에서도 본다 — 묶음 등록(ticket_package_orders INSERT · taam_package_start)과
 --        카드 주문(payment_orders INSERT purpose package_topup · taam_package_order_prepare). 제한 전에 잡아 둔 패키지 홀드도 여기서 막힌다.
---        남는 틈: 카드 주문 뒤 결제창이 떠 있는 몇 분 사이에 건 제한은 그 승인을 막지 않는다(단일 티켓은 확정에서 막혀 자동 취소된다).
+--        🆕 수정 5차: 패키지 카드 확정(서버 · taam.pkg_confirm)도 본다 — 종전엔 건너뛰었다(「Edge 가 이 거절을 애매로 읽어 카드 돈이 묶인다」).
+--        수정 4차부터 Edge(toss-package-pay)가 TICKET_NOT_AVAILABLE 을 분명한 거절('unavailable')로 읽어 주문을 닫고 카드를 전액 취소하므로
+--        그 이유가 사라졌다. 그래서 카드 주문 뒤 결제창이 떠 있는 사이에 건 제한도 확정에서 막힌다(단일 티켓과 같다 — 좌석 없음 · 카드 자동 취소).
+--        배포 순서(SQL → Edge 같은 실행)의 틈에 옛 Edge 가 이 거절을 받으면 「확인 대기」(알림)로 두고 정리 크론이 새 Edge 로 다시 확정 → 닫고 취소한다.
 --      운영 행(INV-/INVH-/LINK-/MAN-/KSK-)·그 밖의 UPDATE(취소·출석·인원·시간)는 보지 않는다 — 어드민이 그 회원을 위해 하는 일은 명시적 예외다.
 --      싼 앞 검사(색인 3번)로 「숨길 까닭」이 하나도 없으면 규칙 함수를 부르지 않는다. 앞 검사가 고장 나면 통과(구매 전체를 세우지 않는다),
 --      까닭이 있는데 규칙 함수가 고장 나면 막는다(숨김을 건 회원·회차만 영향).
@@ -47,9 +51,13 @@
 --      승인 대기(pending) 회차는 싣지 않는다(수정 1차 — 그 회차를 못 읽는 회원·파트너에게 id 를 주면 미승인 업로드가 있다는 것이 샌다).
 --   G. 관리 RPC(슈퍼어드민 · SQL Editor · service_role — _taam_fee_caller_ok): 이용 제한 설정·해제·목록 · 명단 설정·목록·건수 ·
 --      공개 대상 통계 · 회원별 숨긴 티켓 · 회차별 숨김 대상 uid(오픈 알림 제외용) · 한 건 확인.
---      🆕 수정 3차: 승인 대기(pending) 회차에는 명단(차단·전용)을 못 만든다(TICKET_PENDING · 빼기는 된다) — 명단 줄은 옛 함수
+--      🆕 수정 3차: 승인 대기(pending) 회차의 명단을 ticket_access_lists 에 두지 않는다 — 명단 줄은 옛 함수
 --        ticket_ids_with_allowlist() · user_can_see_ticket() · 회원 자기 전용 줄로 로그인 회원 누구에게나 회차 id 를 알려,
 --        미승인 업로드가 있다는 것과 올린 시각이 샜다(수정 1차 R5 와 같은 샘). 확인 표 ⑲ 가 남은 줄을 센다.
+--      🆕 수정 5차: 그 대신 **대기 명단(ticket_access_staged)** 에 적어 두고 게시 승인 순간(같은 트랜잭션) 명단으로 옮긴다.
+--        수정 3차는 명단을 아예 거절해(TICKET_PENDING) 「승인 → 명단」 순서밖에 없었다 — 승인과 명단 사이에 그 회차가 모든 회원에게 열려
+--        전용으로 둘 회차를 명단 밖 회원이 사고, 명단을 넣은 뒤에도 그 좌석이 남았다. 대기 명단은 어느 회원 세션·옛 함수도 못 읽는다.
+--        승인(pending → 그 밖)이 옮기기에 실패하면 승인도 실패한다(명단 없이 공개되는 것을 막는 것이 목적). 회차를 지우면(거절) 대기 명단도 지운다.
 --        통계에 managers(그 회차 관리자 수 — 늘 보인다) · 한 건 확인에 manager 를 더했다(첫 전용 회원 확인창의 수).
 --   H. 재구매 해제 알림 대상(taam_repurchase_release_targets)에서 숨긴 회원을 뺀다(본문 md5 7bdbb0c17399441d7c6e1af121e400f5 일 때만 한 줄 덧댐).
 --   H-2. 🆕 수정 1차 — 파트너 「예약 · 회원 조회」의 방문 수도 같은 셈(운영자 답 ④ 「같은 수를 보여 주는 곳이 있으면 거기에도 똑같이」):
@@ -64,9 +72,10 @@
 --   · 아무 제한도 없는 회원이 보는 것·사는 것은 하나도 안 바뀐다(가드는 까닭이 없으면 규칙 함수를 부르지도 않는다).
 --   · 이미 가진 좌석(확정·취소·환불·출석)은 그대로 — 홀드 → 확정 말고는 UPDATE 를 보지 않는다.
 --     제한 전에 잡은 홀드는 확정되지 않는다(확정 순간 다시 본다 · 수정 1차 — 종전 「5분 안에 확정된다」는 지켜지지 않는 약속이었다).
---     패키지는 확정 대신 묶음 등록 · 카드 주문에서 다시 본다(수정 2차 — 카드 주문 뒤 결제창 몇 분 사이에 건 제한만 못 막는다).
+--     패키지는 묶음 등록 · 카드 주문에서 다시 보고(수정 2차) 카드 확정에서도 본다(수정 5차 — 거절되면 Edge 가 주문을 닫고 카드를 전액 취소).
 --   · taam_visit_tier · taam_is_banned · taam_can_manage_ticket_as · can_manage_ticket_access ·
---     taam_ticket_audience_count · user_can_see_ticket · ticket_ids_with_allowlist 본문은 건드리지 않는다. Edge 변경 없음.
+--     taam_ticket_audience_count · user_can_see_ticket · ticket_ids_with_allowlist 본문은 건드리지 않는다.
+--     Edge 는 toss-package-pay 의 거절 코드 하나(TICKET_NOT_AVAILABLE → 'unavailable' · 수정 4차)만 — 이 SQL 과 같은 실행에서 SQL 다음에 배포된다.
 --     taam_visit_count 는 셈(방문 후 반환 포함)을 _taam_visit_count_raw 로 옮기고, 호출자 검사의 NULL 구멍(비로그인이 auth.uid() null 로
 --     검사를 비켜 남의 방문 횟수를 읽던 것 — 라이브부터)을 닫는다(아는 판일 때만). 권한도 거둔다 — 비로그인은 taam_visit_count ·
 --     taam_visit_tier · user_can_see_ticket · can_manage_ticket_access 를 못 부른다(앱·Edge 가 부르지 않는다 · 정의자 함수 안에서만).
@@ -164,6 +173,36 @@ create index if not exists idx_thl_user   on public.ticket_hide_log (user_id);
 create index if not exists idx_thl_ticket on public.ticket_hide_log (ticket_id);
 alter table public.ticket_hide_log enable row level security;
 
+-- 🆕 수정 5차 — 승인 대기(pending) 회차의 명단은 여기 적어 두고 게시 승인 순간(같은 트랜잭션) ticket_access_lists 로 옮긴다(G-4 · 트리거 G-11).
+--   회원 세션·옛 함수(ticket_ids_with_allowlist · user_can_see_ticket · tal_read_v2)는 이 표를 못 읽는다 — 정책 없음 · 권한 없음(I).
+--   회원 한 명은 한 회차에 한 줄(차단 또는 전용). 규칙·구매 가드는 이 표를 보지 않는다(승인 대기 회차는 회원이 못 보고 못 산다 — round_open 가드).
+create table if not exists public.ticket_access_staged (
+  ticket_id   text not null,
+  user_id     uuid not null references auth.users(id) on delete cascade,
+  access_type text not null check (access_type in ('allow', 'block')),
+  note        text check (note is null or char_length(note) <= 200),
+  added_by    uuid,                   -- FK 없음 — 옮길 때 그 계정이 없으면 비운다(명단 표의 added_by 는 auth.users FK)
+  added_at    timestamptz not null default now(),
+  primary key (ticket_id, user_id)
+);
+alter table public.ticket_access_staged enable row level security;
+-- 이미 명단 표에 들어가 있던 승인 대기 회차의 줄(수정 3차 전 · 확인 표 ⑲)은 대기 명단으로 옮긴다 — 옛 함수로 그 회차 id 가 새지 않게.
+--   한 회원에게 두 줄(차단+전용)이면 차단이 이긴다(G-4 와 같다). 여러 번 돌려도 같다(옮긴 줄은 명단 표에서 지운다).
+do $stage$
+declare v_n int := 0;
+begin
+  insert into public.ticket_access_staged (ticket_id, user_id, access_type, note, added_by, added_at)
+  select distinct on (l.ticket_id, l.user_id) l.ticket_id, l.user_id, l.access_type, l.note, l.added_by, l.added_at
+    from public.ticket_access_lists l join public.ticket_products tp on tp.id = l.ticket_id
+   where lower(coalesce(tp.status, '')) = 'pending'
+   order by l.ticket_id, l.user_id, case l.access_type when 'block' then 0 else 1 end
+  on conflict (ticket_id, user_id) do nothing;
+  delete from public.ticket_access_lists l using public.ticket_products tp
+   where tp.id = l.ticket_id and lower(coalesce(tp.status, '')) = 'pending';
+  get diagnostics v_n = row_count;
+  if v_n > 0 then raise notice '[ticket_hide] 승인 대기 회차의 명단 줄 % 개를 대기 명단으로 옮겼다(게시 승인 때 적용)', v_n; end if;
+end $stage$;
+
 -- 「공개 대상 조건이 걸린 회차가 있나」를 표 훑기 없이 답한다(회원 RPC 의 빠른 길 · 구매 가드의 앞 검사)
 create index if not exists idx_tp_audience_conditions on public.ticket_products (id) where (audience->>'mode') = 'conditions';
 
@@ -174,6 +213,8 @@ create index if not exists idx_tp_audience_conditions on public.ticket_products 
 --   ② 방문 후 반환된 티켓 — deposit_return.type='returned' · 조기 반환(early) 아님 · _taam_seat_visited_return 참
 --      (그 함수: 다녀온 기록이 먼저 · 좌석 열기 = 아님 · 처리일(KST) ≥ 방문일 · 방문일을 모르면 참) — 판매 현황·초대장 동기화와 같은 기준
 --      방문 후 반환은 티켓을 cancelled 로 쓰므로 ① 에 안 걸린다 · 한 행은 한 번만 센다(①·② 를 OR 로)
+--      🆕 수정 5차: 노쇼로 기록된 행(visit_status='no_show')은 ② 에서 뺀다 — 반환 판정 함수는 노쇼를 보지 않아(처리일 ≥ 방문일이면 참)
+--      노쇼 뒤 「반환」 처리가 방문 1회가 됐다. 화면 안내(「노쇼는 방문이 아닙니다」)와 같게 · 파트너 화면의 방문/노쇼가 한 줄을 둘 다 세던 것
 --   ③ 예약 요청(reservation_requests)의 방문 완료 — 종전 그대로
 --   보는 칸은 전부 회원이 못 쓰는 칸이다(visit_status · deposit_return · super_admin_processed_at · reservation_date — 가드가 지킨다).
 --   한 줄 판정(①·②)은 _taam_ticket_visited 하나 — 파트너 조회(H-2)의 방문 수·「방문」 거름도 같은 함수를 쓴다(수정 1차).
@@ -186,6 +227,7 @@ begin
         and jsonb_typeof(p_extra -> 'deposit_return') = 'object'
         and coalesce(p_extra -> 'deposit_return' ->> 'type', '') = 'returned'
         and coalesce(p_extra -> 'deposit_return' ->> 'early', '') <> 'true'
+        and coalesce(p_visit_status, '') <> 'no_show'
         and coalesce(public._taam_seat_visited_return(p_extra, p_resdate, p_visit_status), false)),
     false);
 exception when others then
@@ -412,10 +454,10 @@ begin
     if lower(coalesce(old.status, '')) <> 'hold' then return new; end if;
     if lower(coalesce(new.status, '')) in ('hold', 'cancelled', 'canceled', 'expired', 'failed') then return new; end if;
     if upper(left(coalesce(new.purchase_id, ''), 3)) <> 'PAY' then return new; end if;
-    -- 패키지 카드 확정(서버 · 묶음 확정 함수 안)은 보지 않는다 — Edge(toss-package-pay)가 이 거절을 「애매」로 읽어 카드 돈이 확인 대기로 묶인다.
-    --   대신 카드 돈이 움직이기 전의 두 입구 — 묶음 등록 · 카드 주문 — 에서 본다(아래 E-2 · 수정 2차: 제한 전에 잡은 홀드도 거기서 막힌다).
-    --   회원 세션의 예치금 확정은 여기서 본다(통째로 롤백).
-    if v_uid is null and coalesce(current_setting('taam.pkg_confirm', true), '') <> '' then return new; end if;
+    -- 🆕 수정 5차: 패키지 카드 확정(서버 · 묶음 확정 함수 안 · taam.pkg_confirm)도 여기서 본다 — 종전엔 건너뛰었다
+    --   (Edge 가 이 거절을 「애매」로 읽어 카드 돈이 묶인다는 이유). 수정 4차부터 Edge(toss-package-pay)가 TICKET_NOT_AVAILABLE 을
+    --   분명한 거절('unavailable')로 읽어 주문을 닫고 카드를 전액 취소하므로, 건너뛰기는 제한 뒤 승인된 카드 결제로 좌석을 주는 길만 남겼다.
+    --   패키지 예치금 확정(회원 세션)·단일 티켓 확정과 같이 행 주인으로 판정한다(통째로 롤백). 카드 돈이 움직이기 전의 두 입구(E-2)는 그대로.
   else
     -- ① 새 회원 구매 행 — purchase_id 가 PAY 로 시작(대소문자 무관: PAYH- 홀드 · PAYC- 카드 확정 폴백)
     v_member := upper(left(coalesce(new.purchase_id, ''), 3)) = 'PAY';
@@ -484,12 +526,12 @@ create trigger trg_taam_guard_ticket_seeable
   for each row execute function public.taam_guard_ticket_seeable();
 
 -- ── E-2. 패키지 — 묶음 등록 · 카드 주문 때 다시 본다 (수정 2차) ─────────────────────────────────
---   위 가드는 패키지 카드 확정(서버 · taam.pkg_confirm)을 보지 않는다 — Edge(toss-package-pay)가 확정 거절을 「애매」로 읽어 카드 돈이
---   확인 대기로 묶이기 때문이다. 그런데 제한 **전에** 잡아 둔 패키지 홀드는 created_at 을 회원이 쓸 수 있어 5분 정리에 안 풀리고,
+--   제한 **전에** 잡아 둔 패키지 홀드는 created_at 을 회원이 쓸 수 있어 5분 정리에 안 풀리고,
 --   묶음 등록(taam_package_start · 회원 세션)·카드 주문(taam_package_order_prepare · Edge)은 숨김을 안 봐서 제한 뒤에도 카드로 살 수 있었다(수정 2차 S1).
 --   → 카드 돈이 움직이기 **전**의 두 입구에서 본다: 묶음 줄(ticket_package_orders INSERT) · 카드 주문 줄(payment_orders INSERT · purpose package_topup).
 --     라이브 함수 본문은 건드리지 않는다(트리거로 덧댄다). 예치금만으로 끝나는 묶음은 회원 세션의 확정이라 위 가드가 본다.
---   남는 틈(알고 둔 것): 카드 주문을 만든 뒤 결제창이 떠 있는 몇 분 사이에 건 제한은 그 승인을 막지 않는다(확정에서 거절하면 위 「애매」).
+--   🆕 수정 5차: 카드 주문을 만든 뒤 결제창이 떠 있는 사이에 건 제한은 위 가드가 카드 확정(taam_package_confirm_card)에서 막는다 —
+--     Edge 가 그 거절을 분명한 거절로 읽어 주문을 닫고 카드를 전액 취소한다(수정 4차 'unavailable'). 종전엔 그 확정을 건너뛰어 좌석이 붙었다.
 --   판정은 위 가드와 같다 — 행 주인 · 묶음의 홀드 회차 + 패키지 회차 · 싼 앞 검사(고장 나면 통과) → 규칙(고장 나면 막는다).
 create or replace function public._taam_th_rounds_blocked(p_rounds text[], p_user uuid)
 returns boolean language plpgsql stable security definer set search_path = public as $$
@@ -745,13 +787,16 @@ begin
 end $$;
 
 -- G-4. 명단 설정 — p_type 'block'(이 회원에게 숨김) · 'allow'(이 회원에게만 공개) · 'none'(명단에서 뺌)
+--   🆕 수정 5차: 승인 대기(pending) 회차면 대기 명단(ticket_access_staged)에 적는다 — 게시 승인 순간 같은 트랜잭션에서 명단으로 옮겨진다(G-11).
+--     (수정 3차는 TICKET_PENDING 으로 거절했다 — 「승인 → 명단」 사이에 회차가 모든 회원에게 열렸다.) 응답 staged = 대기 명단에 적었다.
+--     승인과 엇갈리지 않게 그 회차 줄을 공유 잠금으로 잡고 상태를 다시 본다(승인이 먼저면 명단에 · 이 호출이 먼저면 승인이 기다렸다가 옮긴다).
 create or replace function public.taam_ticket_access_set(p_ticket_id text, p_user uuid, p_type text, p_note text default null)
 returns jsonb language plpgsql volatile security definer set search_path = public as $$
 declare
   v_type text := lower(btrim(coalesce(p_type, '')));
   v_note text := nullif(btrim(coalesce(p_note, '')), '');
   v_role text; v_actor uuid; v_prev text := 'none'; v_n int := 0; v_ch int := 0;
-  v_block int := 0; v_allow int := 0; v_warn jsonb := '[]'::jsonb;
+  v_block int := 0; v_allow int := 0; v_warn jsonb := '[]'::jsonb; v_pending boolean := false;
 begin
   if not public._taam_fee_caller_ok() then raise exception 'FORBIDDEN' using errcode = '42501'; end if;
   if v_type not in ('block', 'allow', 'none') then
@@ -764,13 +809,6 @@ begin
     if p_ticket_id is null or not exists (select 1 from public.ticket_products tp where tp.id = p_ticket_id) then
       raise exception 'TICKET_NOT_FOUND: 회차를 찾을 수 없습니다' using errcode = 'P0001';
     end if;
-    -- 🆕 수정 3차: 승인 대기(pending) 회차에는 명단을 못 만든다(빼기 'none' 은 된다).
-    --   명단 줄은 옛 함수 ticket_ids_with_allowlist() · user_can_see_ticket() · 회원 자기 전용 줄(tal_read_v2)로 로그인 회원 누구에게나
-    --   회차 id 를 알린다 — 그 회차를 못 읽는 회원·남의 매장 파트너에게 미승인 업로드가 있다는 것과 올린 시각(id = Date.now())이 샌다
-    --   (수정 1차 R5 가 taam_my_hidden_tickets 에서 막은 것과 같은 샘). 명단은 게시 승인 뒤에 만든다.
-    if exists (select 1 from public.ticket_products tp where tp.id = p_ticket_id and lower(coalesce(tp.status, '')) = 'pending') then
-      raise exception 'TICKET_PENDING: 승인 대기 회차에는 명단을 만들 수 없습니다 — 게시 승인 뒤에 만드세요' using errcode = 'P0001';
-    end if;
     select p.role into v_role from public.profiles p where p.id = p_user;
     if not found then raise exception 'USER_NOT_FOUND: 회원을 찾을 수 없습니다' using errcode = 'P0001'; end if;
     if coalesce(v_role, '') in ('super_admin', 'superadmin') then
@@ -780,6 +818,12 @@ begin
   begin v_actor := auth.uid(); exception when others then v_actor := null; end;
 
   if p_ticket_id is not null and p_user is not null then
+    -- 승인 대기 회차인가 — 승인(UPDATE status)과 엇갈리지 않게 회차 줄을 공유 잠금으로 잡은 뒤 다시 본다
+    if exists (select 1 from public.ticket_products tp where tp.id = p_ticket_id and lower(coalesce(tp.status, '')) = 'pending') then
+      perform 1 from public.ticket_products tp where tp.id = p_ticket_id for share;
+      v_pending := exists (select 1 from public.ticket_products tp where tp.id = p_ticket_id and lower(coalesce(tp.status, '')) = 'pending');
+    end if;
+
     -- 같은 (회차, 회원)을 동시에 고치는 두 호출을 줄 세운다
     perform pg_advisory_xact_lock(hashtextextended('taam_tal|' || p_ticket_id || '|' || p_user::text, 0));
 
@@ -787,12 +831,34 @@ begin
      where l.ticket_id = p_ticket_id and l.user_id = p_user
      order by case l.access_type when 'block' then 0 else 1 end       -- 옛 두 줄(차단+전용)이면 차단이 이긴다
      limit 1;
+    if v_prev is null then
+      select s.access_type into v_prev from public.ticket_access_staged s where s.ticket_id = p_ticket_id and s.user_id = p_user;
+    end if;
     v_prev := coalesce(v_prev, 'none');
 
     if v_type = 'none' then
       delete from public.ticket_access_lists l where l.ticket_id = p_ticket_id and l.user_id = p_user;
       get diagnostics v_n = row_count; v_ch := v_ch + v_n;
+      delete from public.ticket_access_staged s where s.ticket_id = p_ticket_id and s.user_id = p_user;   -- 대기 명단도(남은 것 정리 포함)
+      get diagnostics v_n = row_count; v_ch := v_ch + v_n;
+    elsif v_pending then
+      -- 승인 대기 회차 — 명단 표의 옛 줄(수정 3차 전)은 지우고 대기 명단에 한 줄로. 같은 종류면 메모만(누가·언제 그대로)
+      delete from public.ticket_access_lists l where l.ticket_id = p_ticket_id and l.user_id = p_user;
+      get diagnostics v_n = row_count; v_ch := v_ch + v_n;
+      begin
+        insert into public.ticket_access_staged as s (ticket_id, user_id, access_type, note, added_by, added_at)
+        values (p_ticket_id, p_user, v_type, v_note, v_actor, now())
+        on conflict (ticket_id, user_id) do update
+          set access_type = excluded.access_type, note = excluded.note,
+              added_by = case when s.access_type = excluded.access_type then s.added_by else excluded.added_by end,
+              added_at = case when s.access_type = excluded.access_type then s.added_at else excluded.added_at end
+          where s.access_type is distinct from excluded.access_type or s.note is distinct from excluded.note;
+      exception when foreign_key_violation then
+        raise exception 'USER_NOT_FOUND: 회원을 찾을 수 없습니다' using errcode = 'P0001';
+      end;
+      get diagnostics v_n = row_count; v_ch := v_ch + v_n;
     else
+      delete from public.ticket_access_staged s where s.ticket_id = p_ticket_id and s.user_id = p_user;   -- 승인된 회차에 남은 대기 줄(있으면) 정리
       delete from public.ticket_access_lists l
        where l.ticket_id = p_ticket_id and l.user_id = p_user and l.access_type <> v_type;
       get diagnostics v_n = row_count; v_ch := v_ch + v_n;
@@ -812,7 +878,8 @@ begin
         v_ch := v_ch + 1;
       end if;
     end if;
-    if v_ch > 0 then perform public._taam_th_nudge(p_ticket_id); end if;
+    -- 화면 새로고침 신호 — 승인 대기 회차는 회원이 못 본다(승인 화면의 「바뀌었습니다」 검사도 건드리지 않게 건너뛴다)
+    if v_ch > 0 and not v_pending then perform public._taam_th_nudge(p_ticket_id); end if;
 
     if coalesce(public.taam_can_manage_ticket_as(p_ticket_id, p_user), false) then v_warn := v_warn || to_jsonb('manager'::text); end if;
     if coalesce(public.taam_is_banned(p_user), false) then v_warn := v_warn || to_jsonb('banned'::text); end if;
@@ -823,17 +890,21 @@ begin
     end if;
   end if;
 
-  select count(*) filter (where l.access_type = 'block'), count(*) filter (where l.access_type = 'allow')
+  select count(*) filter (where x.t = 'block'), count(*) filter (where x.t = 'allow')
     into v_block, v_allow
-    from public.ticket_access_lists l where l.ticket_id = p_ticket_id;
+    from (select l.access_type as t from public.ticket_access_lists l where l.ticket_id = p_ticket_id
+          union all
+          select s.access_type from public.ticket_access_staged s where s.ticket_id = p_ticket_id) x;
 
   return jsonb_build_object('ok', true, 'ticket_id', p_ticket_id, 'user_id', p_user, 'type', v_type, 'prev', v_prev,
-                            'changed', v_ch > 0,
+                            'changed', v_ch > 0, 'staged', v_pending,
                             'counts', jsonb_build_object('block', coalesce(v_block, 0), 'allow', coalesce(v_allow, 0)),
                             'warn', v_warn);
 end $$;
 
 -- G-5. 한 회차의 명단
+--   🆕 수정 5차: 대기 명단(승인 대기 회차 · ticket_access_staged)의 줄도 싣는다 — 줄마다 staged(true = 게시 승인 때 적용) ·
+--     pending(이 회차가 승인 대기) · staging(이 서버가 승인 대기 회차의 명단을 받는다 — 앱이 「넣기」를 보여 줄지 정한다).
 create or replace function public.taam_ticket_access_list(p_ticket_id text)
 returns jsonb language plpgsql stable security definer set search_path = public as $$
 declare v_tp public.ticket_products%rowtype; v_pkg jsonb; v_block jsonb; v_allow jsonb;
@@ -851,26 +922,33 @@ begin
    where r.ticket_product_id = p_ticket_id
    limit 1;
 
+  with l as (
+    select x.user_id, x.access_type, x.note, x.added_at, x.added_by, false as staged
+      from public.ticket_access_lists x where x.ticket_id = p_ticket_id
+    union all
+    select y.user_id, y.access_type, y.note, y.added_at, y.added_by, true
+      from public.ticket_access_staged y where y.ticket_id = p_ticket_id
+  )
   select coalesce(jsonb_agg(
            public._taam_th_member_json(l.user_id) || jsonb_build_object(
              'banned', coalesce(public.taam_is_banned(l.user_id), false),
              'manager', coalesce(public.taam_can_manage_ticket_as(p_ticket_id, l.user_id), false),
-             'note', l.note, 'added_at', l.added_at, 'added_by', l.added_by,
+             'note', l.note, 'added_at', l.added_at, 'added_by', l.added_by, 'staged', l.staged,
              'added_by_name', (select p.display_name from public.profiles p where p.id = l.added_by))
            order by l.added_at desc, l.user_id) filter (where l.access_type = 'block'), '[]'::jsonb),
          coalesce(jsonb_agg(
            public._taam_th_member_json(l.user_id) || jsonb_build_object(
              'banned', coalesce(public.taam_is_banned(l.user_id), false),
              'manager', coalesce(public.taam_can_manage_ticket_as(p_ticket_id, l.user_id), false),
-             'note', l.note, 'added_at', l.added_at, 'added_by', l.added_by,
+             'note', l.note, 'added_at', l.added_at, 'added_by', l.added_by, 'staged', l.staged,
              'added_by_name', (select p.display_name from public.profiles p where p.id = l.added_by))
            order by l.added_at desc, l.user_id) filter (where l.access_type = 'allow'), '[]'::jsonb)
     into v_block, v_allow
-    from public.ticket_access_lists l
-   where l.ticket_id = p_ticket_id;
+    from l;
 
   return jsonb_build_object('ticket_id', v_tp.id, 'rest_name', v_tp.rest_name, 'date', v_tp.date, 'time', v_tp.time,
                             'min_tier', coalesce(v_tp.min_tier, ''), 'audience', v_tp.audience, 'package', v_pkg,
+                            'pending', lower(coalesce(v_tp.status, '')) = 'pending', 'staging', true,
                             'block', coalesce(v_block, '[]'::jsonb), 'allow', coalesce(v_allow, '[]'::jsonb));
 end $$;
 
@@ -888,7 +966,9 @@ begin
     from (select l.ticket_id,
                  count(*) filter (where l.access_type = 'block') as b,
                  count(*) filter (where l.access_type = 'allow') as a
-            from public.ticket_access_lists l
+            from (select x.ticket_id, x.access_type from public.ticket_access_lists x
+                  union all                                         -- 🆕 수정 5차: 대기 명단(승인 대기 회차)도 센다
+                  select y.ticket_id, y.access_type from public.ticket_access_staged y) l
            where p_ticket_ids is null or l.ticket_id = any(p_ticket_ids)
            group by l.ticket_id) s;
   select count(*) into v_bans from public.member_bans b where b.until is null or b.until >= v_today;
@@ -963,13 +1043,16 @@ begin
   select coalesce(jsonb_agg(jsonb_build_object(
              'ticket_id', l.ticket_id, 'type', l.access_type, 'note', l.note, 'added_at', l.added_at,
              'added_by_name', (select p.display_name from public.profiles p where p.id = l.added_by),
-             'rest_name', tp.rest_name, 'date', tp.date, 'time', tp.time,
+             'rest_name', tp.rest_name, 'date', tp.date, 'time', tp.time, 'staged', l.staged,
              'past', (tp.id is null or coalesce(tp.date, '') < v_from))
            order by l.added_at desc, l.ticket_id, l.access_type), '[]'::jsonb)
     into v_lists
-    from public.ticket_access_lists l
-    left join public.ticket_products tp on tp.id = l.ticket_id
-   where l.user_id = p_user;
+    from (select x.ticket_id, x.user_id, x.access_type, x.note, x.added_at, x.added_by, false as staged
+            from public.ticket_access_lists x where x.user_id = p_user
+          union all                                                 -- 🆕 수정 5차: 대기 명단(승인 대기 회차 · 게시 승인 때 적용)도
+          select y.ticket_id, y.user_id, y.access_type, y.note, y.added_at, y.added_by, true
+            from public.ticket_access_staged y where y.user_id = p_user) l
+    left join public.ticket_products tp on tp.id = l.ticket_id;
 
   return jsonb_build_object(
     'user', public._taam_th_member_json(p_user) || jsonb_build_object('role', v_role, 'partner', v_partner),
@@ -1064,16 +1147,29 @@ begin
       v_action := 'ban_clear'; v_user := old.user_id;
       v_detail := jsonb_build_object('reason', old.reason, 'until', old.until, 'banned_at', old.banned_at, 'banned_by', old.banned_by);
     end if;
-  elsif TG_TABLE_NAME = 'ticket_access_lists' then
+  elsif TG_TABLE_NAME in ('ticket_access_lists', 'ticket_access_staged') then
+    -- 🆕 수정 5차: 대기 명단(승인 대기 회차)도 같은 기록 — detail.staged = true. 게시 승인이 대기 줄을 명단으로 옮길 때(G-11 · apply)의
+    --   대기 줄 지우기는 적지 않는다(이어서 명단 표의 list_add 가 적힌다) · 회차를 지워 대기 줄이 사라지면 reason 'round_deleted'.
+    if TG_TABLE_NAME = 'ticket_access_staged' and TG_OP = 'DELETE'
+       and coalesce(current_setting('taam.th_staged_op', true), '') = 'apply' then
+      return null;
+    end if;
     if TG_OP = 'INSERT' then
       v_action := 'list_add'; v_user := new.user_id; v_ticket := new.ticket_id;
       v_detail := jsonb_build_object('type', new.access_type, 'note', new.note);
     elsif TG_OP = 'UPDATE' then
-      v_action := 'list_update'; v_user := new.user_id; v_ticket := new.ticket_id;
-      v_detail := jsonb_build_object('type', new.access_type, 'old_note', old.note, 'new_note', new.note);
+      v_action := case when old.access_type is distinct from new.access_type then 'list_add' else 'list_update' end;
+      v_user := new.user_id; v_ticket := new.ticket_id;
+      v_detail := jsonb_build_object('type', new.access_type, 'old_note', old.note, 'new_note', new.note)
+               || case when old.access_type is distinct from new.access_type then jsonb_build_object('old_type', old.access_type) else '{}'::jsonb end;
     else
       v_action := 'list_remove'; v_user := old.user_id; v_ticket := old.ticket_id;
       v_detail := jsonb_build_object('type', old.access_type, 'note', old.note, 'added_by', old.added_by, 'added_at', old.added_at);
+    end if;
+    if TG_TABLE_NAME = 'ticket_access_staged' then
+      v_detail := v_detail || jsonb_build_object('staged', true)
+               || case when TG_OP = 'DELETE' and coalesce(current_setting('taam.th_staged_op', true), '') = 'drop'
+                       then jsonb_build_object('reason', 'round_deleted') else '{}'::jsonb end;
     end if;
   elsif TG_TABLE_NAME = 'ticket_products' then
     v_action := 'audience_set'; v_ticket := new.id::text;
@@ -1102,11 +1198,54 @@ create trigger trg_taam_tal_log
   after insert or update or delete on public.ticket_access_lists
   for each row execute function public.taam_ticket_hide_log_fn();
 
+drop trigger if exists trg_taam_tas_log on public.ticket_access_staged;
+create trigger trg_taam_tas_log
+  after insert or update or delete on public.ticket_access_staged
+  for each row execute function public.taam_ticket_hide_log_fn();
+
 drop trigger if exists trg_taam_tp_audience_log on public.ticket_products;
 create trigger trg_taam_tp_audience_log
   after update of audience on public.ticket_products
   for each row when (old.audience is distinct from new.audience)
   execute function public.taam_ticket_hide_log_fn();
+
+-- ── G-11. 🆕 수정 5차 — 게시 승인 순간 대기 명단을 명단으로 옮긴다(같은 트랜잭션) · 회차를 지우면(거절) 대기 명단도 지운다 ─────────
+--   승인(pending → 그 밖)은 앱의 「게시 승인」(조건부 UPDATE)·SQL Editor 어느 길이든 이 트리거를 지난다. 옮기기에 실패하면 승인도 실패한다 —
+--   명단 없이 공개되는 것(승인과 명단 사이의 틈)을 막는 것이 이 표의 목적이다. 대기 줄이 없으면 아무것도 하지 않는다.
+--   같은 회원의 명단 표 줄(옛 것)은 대기 줄로 바꾼다(한 회원 = 한 줄 · G-4 와 같다). 대기 줄을 적은 어드민 계정이 그 사이 지워졌으면 added_by 를 비운다(FK).
+create or replace function public.taam_tp_staged_access_fn()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if TG_OP = 'DELETE' then
+    perform set_config('taam.th_staged_op', 'drop', true);
+    delete from public.ticket_access_staged s where s.ticket_id = old.id::text;
+    perform set_config('taam.th_staged_op', '', true);
+    return null;
+  end if;
+  if not exists (select 1 from public.ticket_access_staged s where s.ticket_id = new.id::text) then return null; end if;
+  delete from public.ticket_access_lists l using public.ticket_access_staged s
+   where s.ticket_id = new.id::text and l.ticket_id = s.ticket_id and l.user_id = s.user_id;
+  insert into public.ticket_access_lists (ticket_id, user_id, access_type, added_by, added_at, note)
+  select s.ticket_id, s.user_id, s.access_type,
+         case when s.added_by is not null and exists (select 1 from auth.users u where u.id = s.added_by) then s.added_by end,
+         s.added_at, s.note
+    from public.ticket_access_staged s
+   where s.ticket_id = new.id::text;
+  perform set_config('taam.th_staged_op', 'apply', true);
+  delete from public.ticket_access_staged s where s.ticket_id = new.id::text;
+  perform set_config('taam.th_staged_op', '', true);
+  return null;
+end $$;
+
+drop trigger if exists trg_taam_tp_staged_access on public.ticket_products;
+create trigger trg_taam_tp_staged_access
+  after update on public.ticket_products
+  for each row when (lower(coalesce(old.status, '')) = 'pending' and lower(coalesce(new.status, '')) <> 'pending')
+  execute function public.taam_tp_staged_access_fn();
+drop trigger if exists trg_taam_tp_staged_access_del on public.ticket_products;
+create trigger trg_taam_tp_staged_access_del
+  after delete on public.ticket_products
+  for each row execute function public.taam_tp_staged_access_fn();
 
 -- ── H. 재구매 해제 알림 대상에서 숨긴 회원을 뺀다 — 아는 판(md5 7bdbb0c1…)일 때만 한 줄 덧댄다 ─────────
 --   슈퍼어드민의 수동 푸시와 매일 10:00 크론(taam_notify_repurchase_released)이 둘 다 이 함수를 쓴다.
@@ -1235,6 +1374,11 @@ revoke insert, update, delete, truncate, references, trigger on public.member_ba
 grant select on public.member_bans to authenticated;
 grant all on public.member_bans to service_role;
 
+-- 🆕 수정 5차 — 대기 명단(승인 대기 회차): 어느 로그인·비로그인 세션도 못 읽고 못 쓴다(정책 없음). 관리 RPC(정의자)만 다룬다.
+--   회원·파트너가 그 회차 id 를 알게 되는 길을 만들지 않는 것이 이 표를 따로 둔 이유다(옛 함수는 ticket_access_lists 만 읽는다).
+revoke all on public.ticket_access_staged from public, anon, authenticated;
+grant all on public.ticket_access_staged to service_role;
+
 -- 감사 표: 슈퍼어드민만 읽는다. 쓰는 것은 트리거뿐.
 drop policy if exists thl_read_super on public.ticket_hide_log;
 create policy thl_read_super on public.ticket_hide_log
@@ -1263,6 +1407,7 @@ revoke all on function
   public.taam_guard_pkg_group_seeable(),
   public.taam_guard_pkg_topup_seeable(),
   public.taam_ticket_hide_log_fn(),
+  public.taam_tp_staged_access_fn(),
   public.taam_ticket_visible(text, uuid),
   public.taam_is_banned(uuid),
   public.taam_can_manage_ticket_as(text, uuid)
@@ -1343,7 +1488,8 @@ fn_closed(sig) as (values
     ('public.taam_ticket_visible(text,uuid)'), ('public.taam_is_banned(uuid)'), ('public.taam_can_manage_ticket_as(text,uuid)'),
     ('public.taam_guard_ticket_seeable()'), ('public.taam_ticket_hide_log_fn()'),
     ('public._taam_th_rounds_blocked(text[],uuid)'), ('public._taam_th_group_rounds(text[],text)'),
-    ('public.taam_guard_pkg_group_seeable()'), ('public.taam_guard_pkg_topup_seeable()')),
+    ('public.taam_guard_pkg_group_seeable()'), ('public.taam_guard_pkg_topup_seeable()'),
+    ('public.taam_tp_staged_access_fn()')),
 fn_admin(sig) as (values
     ('public.taam_member_ban_set(uuid,text,date)'), ('public.taam_member_ban_clear(uuid)'), ('public.taam_member_bans_list()'),
     ('public.taam_ticket_access_set(text,uuid,text,text)'), ('public.taam_ticket_access_list(text)'), ('public.taam_ticket_access_counts(text[])'),
@@ -1513,8 +1659,23 @@ select '⑮ 공개 대상 조건이 걸린 회차 수(정보)', (select count(*)
 union all
 select '⑯ 살아 있는 패키지 수(정보)', (select count(*)::text from public.ticket_packages where status = 'active')
 union all
-select '⑲ 승인 대기 회차에 걸린 명단 줄 수(정보 · 수정 3차 — 0 이어야: 있으면 옛 함수 ticket_ids_with_allowlist 로 미승인 회차 id 가 로그인 회원에게 보인다)',
+select '⑲ 승인 대기 회차에 걸린 명단 표의 줄 수(정보 · 0 이어야: 있으면 옛 함수 ticket_ids_with_allowlist 로 미승인 회차 id 가 로그인 회원에게 보인다 — 이 파일이 대기 명단으로 옮긴다)',
        (select case when count(*) = 0 then '0'
                     else '⚠ ' || count(*) || '줄 — 그 회차를 승인하거나 명단을 빼세요(taam_ticket_access_set … ''none'')' end
           from public.ticket_access_lists l join public.ticket_products tp on tp.id = l.ticket_id
-         where lower(coalesce(tp.status, '')) = 'pending');
+         where lower(coalesce(tp.status, '')) = 'pending')
+union all
+select '⑳ 대기 명단(승인 대기 회차의 명단 · 수정 5차) — 표 · RLS 켬 · 정책 없음 · 로그인·비로그인 권한 없음 · 승인 때 옮기는 트리거·지울 때 지우는 트리거·기록 트리거(켜짐)',
+       case when to_regclass('public.ticket_access_staged') is not null
+             and (select c.relrowsecurity from pg_class c where c.oid = 'public.ticket_access_staged'::regclass)
+             and not exists (select 1 from pg_policy where polrelid = 'public.ticket_access_staged'::regclass)
+             and not exists (select 1 from (values ('anon'), ('authenticated')) r(n), (values ('select'), ('insert'), ('update'), ('delete'), ('truncate')) pr(p)
+                              where has_table_privilege(r.n, 'public.ticket_access_staged', pr.p))
+             and (select count(*) from pg_trigger t
+                   where not t.tgisinternal and t.tgenabled = 'O'
+                     and ((t.tgname = 'trg_taam_tp_staged_access' and t.tgrelid = 'public.ticket_products'::regclass and (t.tgtype & 16) <> 0 and (t.tgtype & 2) = 0)
+                       or (t.tgname = 'trg_taam_tp_staged_access_del' and t.tgrelid = 'public.ticket_products'::regclass and (t.tgtype & 8) <> 0 and (t.tgtype & 2) = 0)
+                       or (t.tgname = 'trg_taam_tas_log' and t.tgrelid = 'public.ticket_access_staged'::regclass))) = 3
+            then '✅' else '❌' end
+union all
+select '㉑ 대기 명단 줄 수(정보 · 게시 승인 때 명단으로 옮겨진다)', (select count(*)::text from public.ticket_access_staged);
