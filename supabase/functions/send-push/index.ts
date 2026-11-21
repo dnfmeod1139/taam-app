@@ -616,6 +616,10 @@ async function handle(req: Request): Promise<Response> {
             if (u.protocol === "https:" && okHost.includes(u.hostname)) safe = u.pathname + u.search + u.hash;
           } catch (_) { /* 잘못된 URL → '/' */ }
         }
+        // 🔒 2026-11-20(적대 리뷰 4차 S2R3-PIPE-02) 조각(#…)과 로그인 토큰 모양의 매개변수는 버린다 — 알림을 누른 앱·브라우저가 그 주소를 열면
+        //   supabase-js(detectSessionInUrl)가 #access_token= 으로 세션을 갈아 끼운다. 회원이 role:superadmin 으로 보내는 상향 알림에
+        //   자기 토큰을 실으면 슈퍼어드민 앱이 그 회원 계정으로 바뀌었다(앱 쪽도 _taamSafePushPath 로 막는다).
+        safe = stripAuthFromPushPath(safe);
         if (safe !== raw) console.warn("[send-push] url 정리:", raw, "→", safe);
         (body.payload as Record<string, unknown>).url = safe;
       }
@@ -1010,6 +1014,20 @@ function taamOrigin(req: Request): string {
   if (TAAM_ORIGINS.includes(o) || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(o)) return o;
   return TAAM_ORIGINS[0];
 }
+// 🔒 2026-11-20(적대 리뷰 4차 S2R3-PIPE-02) 알림 url(앱 안 경로) — 조각과 로그인 토큰 모양의 매개변수를 버린 경로만 남긴다
+const AUTH_URL_PARAMS = ["access_token", "refresh_token", "provider_token", "provider_refresh_token", "expires_in", "expires_at",
+  "token_type", "code", "error", "error_code", "error_description", "type", "token", "token_hash"];
+function stripAuthFromPushPath(path: string): string {
+  try {
+    const u = new URL(path, "https://taam-app.vercel.app");
+    for (const k of AUTH_URL_PARAMS) u.searchParams.delete(k);
+    const q = u.searchParams.toString();
+    return u.pathname + (q ? "?" + q : "");
+  } catch (_) {
+    return "/";
+  }
+}
+
 Deno.serve(async (req: Request) => {
   const res = await handle(req);
   try { res.headers.set('Access-Control-Allow-Origin', taamOrigin(req)); res.headers.append('Vary', 'Origin'); } catch (_e) { /* 헤더 잠긴 응답이면 그대로 */ }

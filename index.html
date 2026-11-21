@@ -214,7 +214,14 @@
   //   → 폴백 CDN 으로 한 번 더 시도하고, 그래도 실패하면 사용자에게 알린다.
   function _initSb(){
     if (typeof supabase === 'undefined' || !supabase || !supabase.createClient) return false;
-    window.sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+    // 🔒 2026-11-20(적대 리뷰 4차 S2R3-PIPE-01 · 02) 네이티브 앱은 주소(#access_token= · ?access_token=)로 세션을 받지 않는다.
+    //   supabase-js 기본(detectSessionInUrl · implicit)은 열린 주소에 토큰이 있으면 그 세션으로 갈아 끼운다 — 앱(1.04)이 App Link·푸시
+    //   주소를 그대로 다시 열면서 남이 만든 링크 한 번으로 회원 앱이 그 사람 계정으로 바뀔 수 있었다. 앱의 로그인은 OTP·비밀번호·
+    //   네이티브 소셜(id_token)뿐이라 주소 감지를 쓰지 않는다(웹의 소셜 리다이렉트 복귀만 쓴다 — 웹은 그대로).
+    var _nat = false;
+    try { _nat = !!(window.Capacitor && (typeof window.Capacitor.isNativePlatform === 'function' ? window.Capacitor.isNativePlatform() : (typeof window.Capacitor.getPlatform === 'function' && window.Capacitor.getPlatform() !== 'web'))); } catch(_ne){ _nat = false; }
+    window.sb = _nat ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { detectSessionInUrl: false } })
+                     : supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
     return true;
   }
   function _sbFailNotice(){
@@ -12104,7 +12111,10 @@ function _tossHandleReturn(qIn){
         }, 1200);
         return;
       }
-      setTimeout(function(){ _tossIssueBillingKey(_ck, _ak); }, 1200);
+      // 🔧 2026-11-20(적대 리뷰 4차 S2R3-PIPE-03) 교환이 끝날 때까지 「결제 확인 중」 — 그 사이 재생된 푸시 탭·App Link·뷰포트 가드·새 버전 새로고침이
+      //   페이지를 옮기면 한 번 쓰는 authKey 를 잃어 카드가 말없이 등록되지 않았다(_tossBillingExchange · 승인 복귀와 같은 표시)
+      var _bst = window._tossReturnPendingAt = Date.now();
+      setTimeout(function(){ _tossBillingExchange(_ck, _ak, _bst); }, 1200);
       return;
     }
 
@@ -12146,6 +12156,308 @@ window._tossHandleReturn = _tossHandleReturn;
 // 로드 시점(웹·PWA·앱 콜드스타트) — 종전 동작 그대로
 _tossHandleReturn();
 
+// ── 🆕 2026-11-16(적대 리뷰 3차 APPLINK-PATHS): 결제 복귀가 아닌 App Link ──
+//   앱(안드로이드 1.04)이 받는 링크는 루트(/) 뿐이다(codemagic 「App Links intent-filter 주입」 android:path="/" — /pay/ · /card/ 는
+//   브라우저). ?invite= · ?ticket= · ?ri_pay= … 는 부팅 경로가 주소(location.search)에서 읽으므로 그 주소로 다시 연다.
+//   종전엔 appUrlOpen 이 결제 복귀만 보고 나머지를 버려 앱 첫 화면만 열렸다(초대 코드 · 회차가 사라짐).
+//   결제 복귀가 도는 중이거나 편집·결제 화면이 떠 있으면 다시 열지 않는다(새로고침이 그것을 잃는다 — _tossPayPending · _taamBusyNow).
+//   돌려주는 값: 이 함수가 맡았으면 true(결제 복귀 처리로 넘기지 않는다).
+//   🔒 2026-11-20(적대 리뷰 4차 S2R3-PIPE-01) 링크 주소를 **그대로** 다시 열지 않는다 — 허용 키를 값 모양까지 맞춰 다시 만들고(_taamSafeAppQuery)
+//     조각(#…)과 그 밖의 매개변수는 버린다. 종전엔 ?ticket=1#access_token=<남의 토큰>&refresh_token=… 이 그대로 다시 열려 supabase-js 가
+//     그 세션으로 갈아 끼웠다(문자·웹의 TAAM 링크 한 번으로 회원 앱이 남의 계정으로 · 단일 기기 규칙도 비켜 감). ?logout=1 · ?debug= 같은
+//     부팅 매개변수도 같이 실려 갔다.
+//   🔧 2026-11-20(적대 리뷰 4차 S2R3-PIPE-04) 초대 링크는 상태별로 — 로그인한 회원은 열지 않고(가입 화면이 앱을 덮었다) · 초대 코드·번호
+//     입력 화면이 떠 있으면 새로고침 없이 그 자리에서 채우고(종전엔 「입력 중」이라 말없이 버렸다) · 로그아웃 상태에서 한가하면 다시 연다.
+//     바빠서 못 여는 링크는 말없이 버리지 않고 알린다.
+var _TAAM_LINK_KEYS = {
+  invite: /^[A-Za-z0-9]{4,16}$/,
+  ticket: /^[0-9A-Za-z_.:-]{1,64}$/,
+  ri_pay: /^[0-9A-Za-z-]{1,64}$/,
+  tchg: /^[0-9A-Za-z_.:-]{1,100}$/,
+  open_ticket_hist: /^[A-Za-z0-9]{1,8}$/,
+  open_deposit_hist: /^[A-Za-z0-9]{1,8}$/,
+  feedue: /^[A-Za-z0-9]{1,8}$/,
+  sent_invites: /^[A-Za-z0-9]{1,8}$/,
+  my_invites: /^[A-Za-z0-9]{1,8}$/
+};
+var TAAM_APPLINK_KEYS = ['invite', 'ticket', 'ri_pay', 'open_ticket_hist', 'open_deposit_hist', 'feedue'];
+var TAAM_PUSH_KEYS = ['ticket', 'ri_pay', 'open_ticket_hist', 'open_deposit_hist', 'tchg', 'feedue', 'sent_invites', 'my_invites'];
+// 허용 키(allow)만 · 키마다 첫 값 · 값 모양이 맞을 때만 다시 만든 쿼리('k=v&…' · '?' 없음) — 없으면 ''
+function _taamSafeAppQuery(search, allow){
+  try {
+    var sp = new URLSearchParams(String(search || '').replace(/^\?/, ''));
+    var out = [];
+    for (var i = 0; i < allow.length; i++) {
+      var k = allow[i];
+      if (!sp.has(k)) continue;
+      var v = String(sp.get(k) || ''), re = _TAAM_LINK_KEYS[k];
+      if (!re || !re.test(v)) continue;
+      out.push(k + '=' + encodeURIComponent(v));
+    }
+    return out.join('&');
+  } catch(_e){ return ''; }
+}
+window._taamSafeAppQuery = _taamSafeAppQuery;
+// 푸시 탭 주소 → 열 경로('/' 또는 '/?k=v…') · 같은 출처 http(s) 루트만 · 그 밖은 null (S2R3-PIPE-02)
+function _taamSafePushPath(url){
+  try {
+    var u = new URL(String(url), location.origin);
+    if (u.origin !== location.origin || !/^https?:$/.test(u.protocol)) return null;
+    if ((u.pathname || '/') !== '/') return '/';
+    var q = _taamSafeAppQuery(u.search, TAAM_PUSH_KEYS);
+    return '/' + (q ? '?' + q : '');
+  } catch(_e){ return null; }
+}
+window._taamSafePushPath = _taamSafePushPath;
+// 화면 언어로 고른 문구(ko · en · ja)
+function _pnL(ko, en, ja){
+  var l = window._tkCurrentLang || 'ko';
+  return l === 'en' ? en : (l === 'ja' ? ja : ko);
+}
+// 쌓였던 App Link 는 부팅 초반(토스트 함수가 아직 없을 때)에 올 수 있다 — 생길 때까지 잠깐(6초) 기다렸다 띄운다
+function _pnToast(icon, title, msg, n){
+  try {
+    if (typeof showToast === 'function') { showToast(icon, title, msg, { raw: true }); return; }
+    if ((n || 0) < 20) setTimeout(function(){ _pnToast(icon, title, msg, (n || 0) + 1); }, 300);
+  } catch(_e){}
+}
+// 로그인한 회원인가 — 부팅의 자동 로그인 표시와 같은 것(동기 · localStorage)
+function _taamAuthedNow(){
+  try { return localStorage.getItem('authedSession') === '1'; } catch(_e){ return false; }
+}
+// 초대 링크의 코드를 지금 화면에 채운다 — 새로고침 없이 종전 경로(_autoFillInviteFromUrl: 입력칸 · 코드 화면 · verify-invite 환영)를 태운다
+function _taamApplyInviteHere(code){
+  try {
+    if (typeof _pendingInviteCode !== 'undefined' && _pendingInviteCode && String(_pendingInviteCode.code || '').toUpperCase() === code) {
+      _pnToast('✓', _pnL('이 초대 코드로 가입하는 중이에요', 'You are already signing up with this invite', 'この招待コードで登録中です'), code);
+      return;
+    }
+    history.replaceState(null, '', location.pathname + '?invite=' + encodeURIComponent(code));
+    if (typeof _autoFillInviteFromUrl === 'function') _autoFillInviteFromUrl();
+  } catch(_e){}
+}
+function _taamRouteAppLink(u){
+  try {
+    var x = new URL(String(u));
+    if (x.protocol !== 'https:') return false;
+    var h = String(x.hostname || '').toLowerCase();
+    if (h !== 'taam-app.vercel.app' && h !== 'playtaam.com' && h !== String(location.hostname || '').toLowerCase()) return false;
+    if ((x.pathname || '/') !== '/') return false;
+    var raw = x.search || '';
+    if (!raw || /[?&]toss_(pay|billing|done)=/.test(raw)) return false;   // 결제 복귀 — 아래 종전 처리
+    var q = _taamSafeAppQuery(raw, TAAM_APPLINK_KEYS);
+    if (!q) return false;
+    var _pend = false, _busy = '';
+    try { _pend = (typeof _tossPayPending === 'function') && _tossPayPending(); } catch(_pe){ _pend = true; }
+    try { _busy = (typeof _taamBusyNow === 'function') ? (_taamBusyNow() || '') : ''; } catch(_be){ _busy = ''; }
+    var inv = new URLSearchParams(q).get('invite');
+    if (inv) {
+      var code = String(inv).toUpperCase();
+      if (_taamAuthedNow()) {
+        console.log('[applink] 로그인한 회원 — 초대 링크는 열지 않음');
+        _pnToast('ℹ️', _pnL('이미 로그인되어 있어요', 'You are already signed in', 'すでにログインしています'),
+                       _pnL('초대 링크는 가입할 때만 씁니다', 'Invite links are only for signing up', '招待リンクは新規登録の時だけ使います'));
+        return true;
+      }
+      if (!_pend && (_busy === 'codeScreen' || _busy === 'phoneScreen' || (_busy === '입력 중' && document.activeElement && document.activeElement.closest
+            && document.activeElement.closest('#codeScreen, #phoneScreen')))) {
+        console.log('[applink] 초대 코드 화면 — 그 자리에서 채움');
+        _taamApplyInviteHere(code);
+        return true;
+      }
+    }
+    if (_pend || _busy) {
+      console.warn('[applink] 결제·편집 중이라 링크를 열지 않음:', _busy || '결제 확인 중', q.slice(0, 60));
+      _pnToast('⚠', _pnL('지금은 링크를 열 수 없어요', 'Could not open the link now', '今はリンクを開けません'),
+                     _pnL('진행 중인 화면을 마친 뒤 링크를 다시 눌러 주세요', 'Finish what you are doing, then tap the link again', '操作を終えてからもう一度リンクを押してください'));
+      return true;
+    }
+    console.log('[applink] 링크 주소로 다시 엶:', q.slice(0, 80));
+    location.replace(location.origin + '/?' + q);
+    return true;
+  } catch(_e){ return false; }
+}
+window._taamRouteAppLink = _taamRouteAppLink;
+
+// ── 🆕 2026-11-20(적대 리뷰 4차 S2R3-PIPE-03) 카드 등록 복귀의 빌링키 교환 — 끝날 때까지 「결제 확인 중」 ──
+//   _tossPayPending · _taamBusyNow · 푸시 탭(_npOpenPushUrl) · App Link 가 이 표시를 보고 기다린다(승인 복귀와 같다).
+async function _tossBillingExchange(ck, ak, stamp){
+  var prev = !!window._tossConfirmRunning;
+  window._tossConfirmRunning = true;
+  try {
+    await _tossIssueBillingKey(ck, ak);
+  } finally {
+    if (!prev) window._tossConfirmRunning = false;
+    if (stamp && window._tossReturnPendingAt === stamp) window._tossReturnPendingAt = 0;
+  }
+}
+window._tossBillingExchange = _tossBillingExchange;
+
+// ── 🆕 2026-11-20(적대 리뷰 4차 S2R3-AND-RECREATE 웹 쪽) 결제 도중 앱이 다시 만들어졌을 때 ──
+//   결제 내비게이션 앱(1.04 · TaamPayNav)은 결제가 처음부터 끝까지 앱 안 WebView 에서 돈다. 카카오톡·카드 앱에 가 있는 동안 안드로이드가
+//   앱을 내리면(프로세스·렌더러 · 「활동 유지 안함」) 그 WebView 가 사라지고, 다시 뜬 앱은 첫 화면만 보였다 — 카드는 승인되지 않았는데
+//   아무 안내 없이 좌석 홀드만 풀렸다(처음 신고와 같은 모양). 네이티브가 결제 페이지를 되살리지만(TaamPayNavPlugin 머리말 10) 쿠키가 지워져
+//   이어지지 못할 수 있다. 그래서 웹도 기억한다:
+//   · 앱 화면이 결제창으로 떠나는 순간(pagehide · 방금 _tossMarkTrip 이 적은 주문) localStorage 에 {주문 · 시각 · 이 WebView 표시} 를 남긴다.
+//     WebView 표시는 sessionStorage 에 둔다 — 같은 WebView 안의 이동(결제창 ↔ 앱)에서는 이어지고, 다시 만들어진 WebView 에는 없다.
+//   · 앱이 뜰 때 그 기억이 있는데 표시가 다르면(= 다시 만들어진 WebView) 주문을 읽어 pending 이면 「결제가 끝나지 않았어요 —
+//     다시 결제하기」, paid 면 확정을 잇고, 그 밖이면 「완료되지 않았어요」. 같은 WebView 로 돌아왔으면(성공·실패 복귀 · 뒤로) 종전
+//     처리가 맡으므로 기억만 지운다. 「크롬으로 돌아가」 문구는 쓰지 않는다(이 앱은 결제가 갈라지지 않는다).
+//   · 결제 내비게이션이 없는 앱(1.03)·웹·PWA 에는 아무 일도 하지 않는다(종전 · 1단계의 taam_tkt_trip 이 맡는다).
+var PN_TRIP_KEY = 'taam_paynav_trip';
+var PN_TRIP_MAX_MS = 15 * 60 * 1000;   // 토스 인증 창(약 10분) + 여유
+function _pnPayNavApp(){
+  try { return !!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform()
+                  && window.Capacitor.Plugins && window.Capacitor.Plugins.TaamPayNav); } catch(_e){ return false; }
+}
+function _pnWvId(){
+  try {
+    var v = sessionStorage.getItem('taam_wv');
+    if (!v) { v = Date.now().toString(36) + '.' + Math.random().toString(36).slice(2, 10); sessionStorage.setItem('taam_wv', v); }
+    return v;
+  } catch(_e){ return ''; }
+}
+function _pnTripClear(){ try { localStorage.removeItem(PN_TRIP_KEY); } catch(_e){} }
+// 이 문서를 연 주소의 쿼리 — _tossHandleReturn 이 부팅 때 주소에서 결제키를 먼저 지우므로(history.replaceState) 처음 주소(내비게이션 기록)도 본다
+function _pnLoadQuery(){
+  var q = String(location.search || '');
+  try {
+    var ne = (window.performance && typeof performance.getEntriesByType === 'function') ? performance.getEntriesByType('navigation') : null;
+    if (ne && ne[0] && ne[0].name) q += ' ' + String(new URL(ne[0].name).search || '');
+  } catch(_e){}
+  return q;
+}
+window.addEventListener('pagehide', function(){
+  try {
+    if (!_pnPayNavApp()) return;
+    var oid = sessionStorage.getItem('toss_trip_order') || '';
+    var at = parseInt(sessionStorage.getItem('toss_trip_at') || '0', 10) || 0;
+    if (!/^taam(tkt|pkg|inv)_[A-Za-z0-9_-]{1,80}$/.test(oid) || !(at > 0) || Date.now() - at > 120000 || Date.now() - at < -60000) return;
+    var wv = _pnWvId();
+    if (!wv) return;
+    localStorage.setItem(PN_TRIP_KEY, JSON.stringify({ oid: oid, at: at, wv: wv }));
+  } catch(_e){}
+});
+(function _pnBoot(){
+  try {
+    if (!_pnPayNavApp()) return;
+    var had = false;
+    try { had = !!sessionStorage.getItem('taam_wv'); } catch(_s){}
+    var wv = _pnWvId();
+    var raw = null;
+    try { raw = localStorage.getItem(PN_TRIP_KEY); } catch(_l){}
+    if (!raw) return;
+    var rec = null;
+    try { rec = JSON.parse(raw); } catch(_j){ rec = null; }
+    if (!rec || typeof rec !== 'object') { _pnTripClear(); return; }
+    if (/[?&]toss_(pay|billing|done)=/.test(_pnLoadQuery()) || window._tossReturnPendingAt || window._tossConfirmRunning) { _pnTripClear(); return; }   // 결제 복귀(되살린 결제 페이지가 마쳤다) — 종전 처리가 맡는다
+    if (had && wv && rec.wv === wv) { _pnTripClear(); return; }   // 같은 WebView 로 돌아왔다(뒤로 · 취소) — 종전 처리
+    var oid = String(rec.oid || ''), at = Number(rec.at) || 0, age = Date.now() - at;
+    if (!/^taam(tkt|pkg|inv)_[A-Za-z0-9_-]{1,80}$/.test(oid) || !(age >= -60000 && age < PN_TRIP_MAX_MS)) { _pnTripClear(); return; }
+    window._pnInterrupted = { oid: oid, at: at };
+    setTimeout(function(){ _pnInterruptCheck(0); }, 1500);
+  } catch(_e){}
+})();
+var _pnChecking = false;
+async function _pnInterruptCheck(tries){
+  var it = window._pnInterrupted;
+  if (!it || _pnChecking) return;
+  // 스플래시가 닫히고 로그인 세션이 확인될 때까지(최대 약 40초) — 로그인 전이면 기억만 둔다(15분 뒤 버린다)
+  var splash = false, sess = null;
+  try { splash = (typeof _splashIsShowing === 'function') && _splashIsShowing(); } catch(_s){}
+  try { if (window.sb && window.sb.auth) { var g = await window.sb.auth.getSession(); sess = g && g.data && g.data.session; } } catch(_g){}
+  if (splash || !sess) { if (tries < 25) setTimeout(function(){ _pnInterruptCheck(tries + 1); }, 1500); return; }
+  _pnChecking = true;
+  try {
+    var r = null;
+    try { r = await window.sb.from('payment_orders').select('status, metadata').eq('order_id', it.oid).maybeSingle(); } catch(_q){ r = null; }
+    if (!r || r.error) { if (tries < 25) setTimeout(function(){ _pnInterruptCheck(tries + 1); }, 3000); return; }   // 못 읽음 — 기억을 두고 다시
+    window._pnInterrupted = null;
+    _pnTripClear();
+    if (!r.data) return;   // 이 계정의 주문이 아니다(다른 계정 · 없는 주문) — 조용히
+    var st = String(r.data.status || ''), meta = (r.data.metadata && typeof r.data.metadata === 'object') ? r.data.metadata : {};
+    var kind = /^taaminv_/.test(it.oid) ? 'inv' : (/^taampkg_/.test(it.oid) ? 'pkg' : 'tkt');
+    if (st === 'pending') { _pnShowInterrupted(kind, meta); return; }
+    if (st === 'paid') {
+      if (kind === 'inv') {
+        var iid = String(meta.invite_id || '');
+        if (/^[0-9A-Za-z-]{1,64}$/.test(iid) && typeof _riCardResume === 'function') { try { await _riCardResume(iid, false); } catch(_ir){} return; }
+      } else if (kind === 'pkg') {
+        var gid = String(meta.group_id || ''), pkg = String(meta.package_id || '');
+        if (gid && typeof _pkSafeId === 'function' && typeof _pkResumeUnresolved === 'function') {
+          try { localStorage.setItem('taam_pkg_unresolved', JSON.stringify({ gid: _pkSafeId(gid), pkg: _pkSafeId(pkg), at: Date.now() })); } catch(_pe){}
+          try { await _pkResumeUnresolved(false); } catch(_pr){}
+          return;
+        }
+      } else {
+        try { window._tkSeatHoldId = null; window._tkSeatHoldPax = 0; } catch(_hc){}
+      }
+      _pnToast('✓', _pnL('결제가 처리되었어요', 'Your payment went through', 'お支払いが処理されました'),
+                     _pnL('구매 내역에서 확인해 주세요', 'Please check your purchase history', 'ご購入履歴をご確認ください'));
+      try { if (typeof loadPurchase === 'function') await loadPurchase(); } catch(_lp){}
+      try { if (typeof _tkSyncFromServer === 'function') _tkSyncFromServer(true); } catch(_sy){}
+      return;
+    }
+    _pnToast('⚠', _pnL('결제가 완료되지 않았어요', 'Your payment did not complete', 'お支払いが完了しませんでした'),
+                   kind === 'inv' ? _pnL('받은 초대에서 다시 결제하실 수 있어요', 'You can pay again from the invitation', '受け取った招待からもう一度お支払いいただけます')
+                                  : _pnL('구매 내역을 확인한 뒤 다시 시도해 주세요', 'Please check your purchases and try again', 'ご購入履歴を確認してもう一度お試しください'));
+  } finally {
+    _pnChecking = false;
+  }
+}
+window._pnInterruptCheck = _pnInterruptCheck;
+// 「결제가 끝나지 않았어요」 시트 — 문구는 고정(주문 내용을 그리지 않는다) · 다시 결제는 그 회차·초대·패키지를 연다
+function _pnShowInterrupted(kind, meta){
+  try {
+    var act = null;
+    if (kind === 'tkt') {
+      var tid = String(meta.ticket_id || '');
+      if (/^[0-9A-Za-z_.:-]{1,64}$/.test(tid) && typeof _taamOpenTicketById === 'function') act = function(){ _taamOpenTicketById(tid); };
+    } else if (kind === 'inv') {
+      var iid = String(meta.invite_id || '');
+      if (/^[0-9A-Za-z-]{1,64}$/.test(iid) && typeof openReservationInvitePayPopup === 'function') act = function(){ openReservationInvitePayPopup(iid); };
+    } else if (kind === 'pkg') {
+      var pid = String(meta.package_id || '');
+      if (/^[0-9A-Za-z_.:-]{1,64}$/.test(pid) && typeof pkOpen === 'function') act = function(){ pkOpen(pid); };
+    }
+    var body1 = _pnL('결제하는 동안 앱이 다시 시작되어 결제 화면이 닫혔어요. 이 결제는 승인되지 않아 청구되지 않아요.',
+                     'The app restarted while you were paying, so the payment page closed. The payment was not approved and you have not been charged.',
+                     'お支払い中にアプリが再起動したため、決済画面が閉じました。この決済は承認されておらず、請求もされません。');
+    var body2 = kind === 'inv' ? _pnL('받은 초대에서 다시 결제하실 수 있어요.', 'You can pay again from the invitation.', '受け取った招待からもう一度お支払いいただけます。')
+              : kind === 'pkg' ? _pnL('패키지에서 다시 결제하실 수 있어요.', 'You can pay again from the package.', 'パッケージからもう一度お支払いいただけます。')
+              : _pnL('잡아 둔 좌석이 남아 있으면 같은 일정에서 다시 결제하실 수 있어요.', 'If your seats are still held, you can pay again for the same date.', '確保した席が残っていれば、同じ日程でもう一度お支払いいただけます。');
+    var old = document.getElementById('pnInterruptPop');
+    if (old && old.parentNode) old.parentNode.removeChild(old);
+    var wrap = document.createElement('div');
+    wrap.id = 'pnInterruptPop';
+    wrap.setAttribute('data-no-tx', '1');
+    wrap.style.cssText = 'position:fixed;inset:0;z-index:9400;background:rgba(0,0,0,.55);display:flex;align-items:flex-end;justify-content:center;';
+    var box = document.createElement('div');
+    box.style.cssText = 'width:100%;max-width:480px;background:#16150f;color:#f3efe8;border-radius:18px 18px 0 0;padding:22px 20px calc(20px + env(safe-area-inset-bottom));box-sizing:border-box;font-family:inherit;';
+    var h = document.createElement('div'); h.style.cssText = 'font-size:17px;font-weight:800;margin-bottom:10px;'; h.textContent = _pnL('결제가 끝나지 않았어요', 'Your payment did not finish', 'お支払いが完了していません');
+    var p1 = document.createElement('div'); p1.style.cssText = 'font-size:14px;line-height:1.7;color:#cfc9bf;'; p1.textContent = body1;
+    var p2 = document.createElement('div'); p2.style.cssText = 'font-size:14px;line-height:1.7;color:#cfc9bf;margin:6px 0 18px;'; p2.textContent = body2;
+    box.appendChild(h); box.appendChild(p1); box.appendChild(p2);
+    function close(){ try { if (wrap.parentNode) wrap.parentNode.removeChild(wrap); } catch(_c){} }
+    if (act) {
+      var b1 = document.createElement('button'); b1.id = 'pnInterruptPay'; b1.type = 'button';
+      b1.style.cssText = 'width:100%;padding:14px;border:0;border-radius:12px;background:#c8a96e;color:#1a1a18;font-size:15px;font-weight:800;';
+      b1.textContent = _pnL('다시 결제하기', 'Pay again', 'もう一度支払う');
+      b1.onclick = function(){ close(); try { act(); } catch(_a){} };
+      box.appendChild(b1);
+    }
+    var b2 = document.createElement('button'); b2.id = 'pnInterruptClose'; b2.type = 'button';
+    b2.style.cssText = 'width:100%;margin-top:10px;padding:13px;border:1px solid #c8a96e;border-radius:12px;background:transparent;color:#c8a96e;font-size:14px;font-weight:700;';
+    b2.textContent = _pnL('닫기', 'Close', '閉じる');
+    b2.onclick = close;
+    box.appendChild(b2);
+    wrap.appendChild(box);
+    wrap.addEventListener('click', function(e){ if (e.target === wrap) close(); });
+    document.body.appendChild(wrap);
+  } catch(_e){ console.warn('[paynav] 결제 중단 안내 실패:', _e && _e.message); }
+}
+window._pnShowInterrupted = _pnShowInterrupted;
+
 // ── 🆕 2026.08-29: App Links 복귀 ──
 //   안드로이드가 taam-app.vercel.app/?toss_pay=... 를 크롬 대신 우리 앱에 넘기면
 //   Capacitor 가 appUrlOpen 으로 알려준다. 그때 쿼리만 떼어 같은 처리를 태운다.
@@ -12158,6 +12470,7 @@ function _tossBindAppUrlOpen(){
       try {
         var u = (ev && ev.url) || '';
         if (!u) return;
+        if (_taamRouteAppLink(u)) return;   // 🆕 2026-11-16 결제 복귀가 아닌 루트 링크(?invite= · ?ticket= …) — 위 함수
         var qi = u.indexOf('?');
         if (qi < 0) return;
         var q = u.slice(qi);
@@ -78601,6 +78914,32 @@ async function _npBindUser(){
 }
 window._npBindUser = _npBindUser;
 
+// 🆕 2026-11-16(적대 리뷰 3차 PUSHRACE) 푸시 탭으로 페이지를 옮기기 전에 결제 복귀 승인이 끝나기를 기다린다.
+//   Capacitor 는 페이지를 옮길 때마다 플러그인 리스너를 지우고(bridge.reset), 그동안 누른 푸시 탭(pushNotificationActionPerformed ·
+//   retainUntilConsumed)은 쌓였다가 다음 페이지가 리스너를 다는 순간 재생된다. 결제 페이지(카카오페이·카드사 — 1.04 부터 앱 안)에
+//   있는 동안 누른 푸시는 successUrl(?toss_pay=success…) 페이지에서 재생되는데, _tossHandleReturn 은 주소의 결제키를 지우고
+//   승인(_tossConfirmPayment)을 1.2초 뒤에 보낸다 — 그 전에 location.href 로 옮기면 승인이 영영 안 나가 카드 승인만 걸린 채
+//   좌석 홀드가 풀렸다(처음 신고와 같은 증상). 그래서 결제 복귀가 도는 동안(_tossPayPending)에는 옮기지 않고,
+//   승인이 돌았다 끝난 뒤(또는 승인 없이 30초 창이 지난 뒤) 옮긴다. 3분이 지나도 안 끝나면 옮기지 않는다(결제가 먼저다).
+//   0.1초마다 본다 — 승인(토스 승인 + 서버 확정)은 네트워크 왕복이라 그보다 길다. 혹시 못 보고 지나쳐도 30초 창 뒤에 옮긴다(결제는 안전).
+function _npOpenPushUrl(href){
+  var t0 = Date.now(), sawRun = false;
+  (function tick(){
+    var wait = false;
+    try {
+      if (window._tossConfirmRunning) { sawRun = true; wait = true; }
+      else if (!sawRun && typeof _tossPayPending === 'function' && _tossPayPending()) wait = true;
+    } catch(_e){ wait = true; }
+    if (wait) {
+      if (Date.now() - t0 > 180000) { console.warn('[native-push] 결제 확인이 끝나지 않아 푸시 이동을 그만둠'); return; }
+      setTimeout(tick, 100);
+      return;
+    }
+    location.href = href;
+  })();
+}
+window._npOpenPushUrl = _npOpenPushUrl;
+
 async function setupNativePush(){
   if (!isNativeApp()) { _npMark('네이티브 아님(웹/PWA)'); return; }
   // ⛔ Android 는 빌드에 google-services.json 이 없으면 부르면 안 된다.
@@ -78686,10 +79025,13 @@ async function setupNativePush(){
     await PushNotifications.addListener('pushNotificationActionPerformed', function(action){
       var url = action.notification && action.notification.data && action.notification.data.url;
       // 🔒 2026.09.14: 푸시 payload 의 url 은 같은 출처의 경로만 연다 (javascript:/외부 도메인 차단)
+      // 🔒 2026-11-20(적대 리뷰 4차 S2R3-PIPE-02) 그 주소를 그대로 열지 않는다 — 루트(/)만 · 앱이 푸시에 쓰는 키(?ticket= · ?ri_pay= …)를
+      //   값 모양까지 맞춰 다시 만들고 조각(#…)·그 밖의 매개변수는 버린다(_taamSafePushPath). 웹 페이지가 intent:// 로 FCM 탭 모양
+      //   (google.message_id + url)을 흉내 내 #access_token= 을 실으면 회원 앱이 그 사람 계정으로 바뀌었다.
       if (url && typeof location !== 'undefined') {
         try {
-          var _u = new URL(String(url), location.origin);
-          if (_u.origin === location.origin && /^https?:$/.test(_u.protocol)) location.href = _u.href;
+          var _sp = _taamSafePushPath(url);
+          if (_sp) _npOpenPushUrl(location.origin + _sp);   // 🆕 2026-11-16 결제 복귀 승인 뒤에(위 함수)
         } catch(e){}
       }
     });
