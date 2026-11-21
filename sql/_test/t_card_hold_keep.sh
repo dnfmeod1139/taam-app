@@ -2,7 +2,8 @@
 # 카드 결제 중 좌석 홀드 지킴 회귀 — 2026-11-16 (supabase/migrations/20261116_card_hold_keep.sql)
 #   먼저: 로컬 pg(/tmp:5432). 실행: bash sql/_test/t_card_hold_keep.sh   (DB 이름: TAAM_TEST_DB · 끝나면 지운다)
 #   라이브 본문(sql/seat_hold_5min.sql · md5 cc348e93…)을 올린 뒤 마이그레이션을 돌리고, 실제 sync_ticket_soldout v4 · 취소표 전이 트리거 위에서 본다:
-#   만료 · 지킴 · 20분 상한(주문 12분) · 다른 용도 · 남의 주문 · 결과 난 주문 · 패키지 홀드 · 처리 중(paid + unknown:*) · card_dep 모양 · 지키는 동안 취소표 없음 · 재실행 · 앞 판(15분) 올림 · 모르는 판.
+#   만료 · 지킴 · 30분 상한(주문 12분) · 다른 용도 · 남의 주문 · 결과 난 주문 · 패키지 홀드 · 처리 중(paid + unknown:*) · card_dep 모양 · 지키는 동안 취소표 없음 · 재실행 · 앞 판(15분 · B 20분) 올림 · 모르는 판.
+#   🆕 2026-11-21 (적대 리뷰 3차) C 판 — 표시(unknown:*)는 표시를 단 때(updated_at)부터 12분(S1R3-HK3-02) · 크롬 승인 거절(failed · refused_at)도 12분(S1R3-HK3-01) · 상한 30분
 cd "$(dirname "$0")/../.."
 DB=${TAAM_TEST_DB:-t_card_hold_keep}
 psql -h /tmp -U postgres -d postgres -q -c "drop database if exists $DB" >/dev/null 2>&1; psql -h /tmp -U postgres -d postgres -q -c "create database $DB" >/dev/null
@@ -19,6 +20,9 @@ create table public.tickets(id uuid primary key default gen_random_uuid(), user_
   purchase_id text, extra_data jsonb, created_at timestamptz default now());
 create table public.payment_orders(order_id text primary key, user_id uuid, purpose text, amount bigint, currency text, settle_krw bigint, fx_rate numeric, status text,
   payment_key text, method text, receipt_url text, approved_at timestamptz, fail_reason text, metadata jsonb, created_at timestamptz default now(), updated_at timestamptz);
+-- 라이브와 같은 updated_at 트리거(trg_touch_payment_orders — 2026-11-21 라이브 확인: new.updated_at := now())
+create or replace function public.touch_payment_orders() returns trigger language plpgsql as \$\$ begin new.updated_at := now(); return new; end \$\$;
+create trigger trg_touch_payment_orders before update on public.payment_orders for each row execute function public.touch_payment_orders();
 create table public.notifications(id uuid primary key default gen_random_uuid(), user_id uuid, type text, title text, body text, url text, payload jsonb, seen boolean default false, created_at timestamptz default now());
 create table public.app_config(key text primary key, value jsonb, updated_at timestamptz default now());
 create or replace function public.taam_ticket_visible(p text, u uuid) returns boolean language sql stable as \$\$ select true \$\$;
@@ -66,6 +70,10 @@ order_cd(){  # 카드 후속 판(CARD_FAIL_V2) toss-confirm 이 잡을 때 덮�
   local fr="null"; [ -n "$5" ] && fr="'$5'"
   $P -c "insert into public.payment_orders(order_id,user_id,purpose,amount,currency,status,fail_reason,metadata,created_at) values ('$1','$2','ticket_topup',400000,'KRW','$4',$fr,jsonb_build_object('toss',jsonb_build_object('status','DONE'),'claim_nonce','n1','card_dep',jsonb_build_object('hold','$3','dep',600000)),now() - interval '$6 minutes')" >/dev/null
 }
+order_up(){  # 🆕 C 판: 주문 하나 + 표시를 단 때(updated_at) — id 사용자 홀드 상태 사유 주문몇분전 표시몇분전 [metadata 덧붙임 json]
+  local fr="null"; [ -n "$5" ] && fr="'$5'"
+  $P -c "alter table public.payment_orders disable trigger trg_touch_payment_orders; insert into public.payment_orders(order_id,user_id,purpose,amount,currency,status,fail_reason,metadata,created_at,updated_at) values ('$1','$2','ticket_topup',400000,'KRW','$4',$fr,jsonb_build_object('hold_purchase_id','$3','total',1000000) || '${8:-{\}}'::jsonb,now() - interval '$6 minutes', now() - interval '$7 minutes'); alter table public.payment_orders enable trigger trg_touch_payment_orders" >/dev/null
+}
 sweep(){ $P -c "select (public.taam_expire_seat_holds())->>'released'"; }
 hold_st(){ $P -c "select status from public.tickets where purchase_id='${1:-PAYH-tp1_A}'"; }
 
@@ -76,16 +84,16 @@ ok "옛 정리: 풀림 1 · 홀드 cancelled · 회차 active · 취소표 이�
 
 echo "── 마이그레이션"
 out=$($P -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261116_card_hold_keep.sql 2>&1)
-ok "오류 없음 · ✅ 3 · ❌ 0 · 정보 1" "|3|0|1" "$(echo "$out" | grep -E "^(ERROR|psql:.*ERROR)" | head -1)|$(echo "$out" | grep -c '✅')|$(echo "$out" | grep -c '❌')|$(echo "$out" | grep -c '④ 정보')"
-ok "본문 표시 · 권한 그대로(anon·authenticated 실행) · security definer · search_path · 설명" "1|t|t|t|{search_path=public}|1" "$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261116B%'")|$($P -c "select has_function_privilege('anon','public.taam_expire_seat_holds()','execute')")|$($P -c "select has_function_privilege('authenticated','public.taam_expire_seat_holds()','execute')")|$($P -c "select prosecdef from pg_proc where proname='taam_expire_seat_holds'")|$($P -c "select proconfig::text from pg_proc where proname='taam_expire_seat_holds'")|$($P -c "select count(*) from pg_description d join pg_proc p on p.oid=d.objoid where p.proname='taam_expire_seat_holds' and d.description like '%+ 20분%'")"
+ok "오류 없음 · ✅ 4 · ❌ 0 · 정보 1" "|4|0|1" "$(echo "$out" | grep -E "^(ERROR|psql:.*ERROR)" | head -1)|$(echo "$out" | grep -c '✅')|$(echo "$out" | grep -c '❌')|$(echo "$out" | grep -c '④ 정보')"
+ok "본문 표시 · 권한 그대로(anon·authenticated 실행) · security definer · search_path · 설명" "1|t|t|t|{search_path=public}|1" "$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261121C%'")|$($P -c "select has_function_privilege('anon','public.taam_expire_seat_holds()','execute')")|$($P -c "select has_function_privilege('authenticated','public.taam_expire_seat_holds()','execute')")|$($P -c "select prosecdef from pg_proc where proname='taam_expire_seat_holds'")|$($P -c "select proconfig::text from pg_proc where proname='taam_expire_seat_holds'")|$($P -c "select count(*) from pg_description d join pg_proc p on p.oid=d.objoid where p.proname='taam_expire_seat_holds' and d.description like '%+ 30분%'")"
 
 echo "── 1) 카드 결제 중(pending · 5분 전 주문) · 홀드 6분 → 지킨다 · 매진 그대로 · 취소표 없음"
 seed; order_ taamtkt_1 $M1 PAYH-tp1_A pending "" 5
 ok "풀림 0 · 홀드 hold · 회차 soldout · 이벤트 0" "0|hold|soldout|0" "$(sweep)|$(hold_st)|$($P -c "select status from public.ticket_products where id='tp1'")|$($P -c "select count(*) from public.ticket_restock_events")"
 ok "확인 표 ④(지키는 홀드) = 1" "1" "$($P -c "select count(*) from public.tickets t where t.status='hold' and t.created_at < now() - interval '5 minutes' and exists (select 1 from public.payment_orders o where o.metadata->>'hold_purchase_id' = t.purchase_id and o.user_id = t.user_id and o.status in ('pending','paid'))")"
 
-echo "── 2) 20분 상한 — 홀드 21분 · 주문은 방금(4분 전) → 그래도 푼다"
-seed; $P -c "update public.tickets set created_at = now() - interval '21 minutes' where purchase_id='PAYH-tp1_A'" >/dev/null; order_ taamtkt_1 $M1 PAYH-tp1_A pending "" 4
+echo "── 2) 30분 상한(C 판 — 종전 20분) — 홀드 31분 · 주문은 방금(4분 전) → 그래도 푼다"
+seed; $P -c "update public.tickets set created_at = now() - interval '31 minutes' where purchase_id='PAYH-tp1_A'" >/dev/null; order_ taamtkt_1 $M1 PAYH-tp1_A pending "" 4
 ok "풀림 1 · cancelled · 이벤트 1(종전과 같은 취소표)" "1|cancelled|1" "$(sweep)|$(hold_st)|$($P -c "select count(*) from public.ticket_restock_events")"
 echo "── 2b) (S1-SPLIT-05 · HK-03) 결제창을 홀드 5분 뒤에 열었다 — 홀드 16분 · 주문 11분 → 아직 지킨다(앱 대기 시트 12분이 끝나기 전에 서버가 먼저 풀지 않는다)"
 seed; $P -c "update public.tickets set created_at = now() - interval '16 minutes' where purchase_id='PAYH-tp1_A'" >/dev/null; order_ taamtkt_1 $M1 PAYH-tp1_A pending "" 11
@@ -96,6 +104,10 @@ ok "  홀드 13분 → 풀림 0" "0|hold" "$(sweep)|$(hold_st)"
 $P -c "update public.tickets set created_at = now() - interval '19 minutes' where purchase_id='PAYH-tp1_A'" >/dev/null
 ok "  홀드 19분 → 풀림 0" "0|hold" "$(sweep)|$(hold_st)"
 
+echo "── 2d) (S1R3-HK3-02) 홀드 21분(B 판 상한을 넘음)인데 결제키를 받은 주문의 승인 확인 중(표시 2분 전) → 지킨다"
+seed; $P -c "update public.tickets set created_at = now() - interval '21 minutes' where purchase_id='PAYH-tp1_A'" >/dev/null; order_up taamtkt_1 $M1 PAYH-tp1_A pending "unknown:approving" 15 2
+ok "  풀림 0 · hold" "0|hold" "$(sweep)|$(hold_st)"
+
 echo "── 3) 주문이 12분 넘음(13분 전) → 지키지 않는다"
 seed; $P -c "update public.tickets set created_at = now() - interval '14 minutes' where purchase_id='PAYH-tp1_A'" >/dev/null; order_ taamtkt_1 $M1 PAYH-tp1_A pending "" 13
 ok "풀림 1" "1|cancelled" "$(sweep)|$(hold_st)"
@@ -105,6 +117,23 @@ for c in "failed|hold_gone_before_payment" "canceled|seat_lost_refunded" "paid|"
   st=${c%%|*}; fr=${c#*|}
   seed; order_ taamtkt_1 $M1 PAYH-tp1_A "$st" "$fr" 5
   ok "  $st · '${fr}' → 풀림" "1|cancelled" "$(sweep)|$(hold_st)"
+done
+
+echo "── 4b) (S1R3-HK3-01) 크롬에서 토스가 승인을 거절(failed · metadata.refused_at — toss-confirm) → 거절 뒤 12분 지킨다 · 13분 지나면 푼다 · 거절 표시 없는 failed 는 종전대로 푼다"
+seed; order_up taamtkt_1 $M1 PAYH-tp1_A failed "한도초과" 8 1 '{"refused_at":"2026-11-21T00:00:00Z"}'
+ok "  거절 1분 뒤 · 홀드 6분 → 풀림 0 · hold · soldout · 이벤트 0" "0|hold|soldout|0" "$(sweep)|$(hold_st)|$($P -c "select status from public.ticket_products where id='tp1'")|$($P -c "select count(*) from public.ticket_restock_events")"
+seed; order_up taamtkt_1 $M1 PAYH-tp1_A failed "한도초과" 20 13 '{"refused_at":"2026-11-21T00:00:00Z"}'
+ok "  거절 13분 뒤 → 풀림 1" "1|cancelled" "$(sweep)|$(hold_st)"
+seed; order_up taamtkt_1 $M1 PAYH-tp1_A failed "amount_mismatch_client" 5 1
+ok "  거절 표시 없는 failed(금액 불일치) → 풀림 1" "1|cancelled" "$(sweep)|$(hold_st)"
+seed; order_up taamtkt_x $M2 PAYH-tp1_A failed "한도초과" 5 1 '{"refused_at":"2026-11-21T00:00:00Z"}'
+ok "  남의 주문의 거절 → 풀림 1" "1|cancelled" "$(sweep)|$(hold_st)"
+echo "── 4c) (S1R3-HK3-02) 표시(unknown:*)는 표시를 단 때부터 12분 — 주문 15분 전 · 표시 2분 전 → 지킨다 · 표시 13분 전 → 푼다 · 표시 없는 미결제는 주문 시각"
+for c in "pending|unknown:approving|15|2|0|hold" "paid|unknown:converting:n9|15|2|0|hold" "paid|unknown:converting:n9:alerted|25|3|0|hold" "pending|unknown:approving|20|13|1|cancelled" "paid|unknown:converting:n9|20|13|1|cancelled" "pending||13|1|1|cancelled"; do
+  IFS='|' read -r st fr oc uc er eh <<< "$c"
+  seed; $P -c "update public.tickets set created_at = now() - interval '$((oc + 1)) minutes' where purchase_id='PAYH-tp1_A'" >/dev/null
+  order_up taamtkt_1 $M1 PAYH-tp1_A "$st" "$fr" "$oc" "$uc"
+  ok "  $st · '${fr}' · 주문 ${oc}분 · 표시 ${uc}분 → $eh" "$er|$eh" "$(sweep)|$(hold_st)"
 done
 
 echo "── 5) 결과 전 표시 — pending + unknown:approving(카드 후속 판) · paid + unknown:converting(처리 중) · :alerted → 지킨다"
@@ -163,7 +192,7 @@ ok "cancelled · 이벤트 1(그때 취소표)" "cancelled|1" "$(hold_st)|$($P -
 
 echo "── 12) 재실행 — 이미 지킴 판이면 그대로 ✅"
 out2=$($P -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261116_card_hold_keep.sql 2>&1)
-ok "재실행: ✅ 3 · ❌ 0 · 「이미 지킴 판」" "3|0|1" "$(echo "$out2" | grep -c '✅')|$(echo "$out2" | grep -c '❌')|$(echo "$out2" | grep -c '이미 지킴 판')"
+ok "재실행: ✅ 4 · ❌ 0 · 「이미 지킴 판」" "4|0|1" "$(echo "$out2" | grep -c '✅')|$(echo "$out2" | grep -c '❌')|$(echo "$out2" | grep -c '이미 지킴 판')"
 
 echo "── 12b) 이 파일의 앞 판(15분 · HOLD_KEEP_20261116 · hold_purchase_id 만)이 깔린 DB → 이 판으로 올린다"
 OLDF=$(mktemp); git show 7b4e212:supabase/migrations/20261116_card_hold_keep.sql > "$OLDF" 2>/dev/null
@@ -173,9 +202,21 @@ if [ -s "$OLDF" ]; then
   $P -X -f "$OLDF" >/dev/null 2>&1
   ok "  앞 판이 깔렸다(15분 표시)" "1|0" "$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261116 %'")|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261116B%'")"
   out4=$($P -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261116_card_hold_keep.sql 2>&1)
-  ok "  올림: ✅ 3 · ❌ 0 · 표시 B · 20분" "3|0|1|1" "$(echo "$out4" | grep -c '✅')|$(echo "$out4" | grep -c '❌')|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261116B%'")|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%20 minutes%'")"
+  ok "  올림: ✅ 4 · ❌ 0 · 표시 C · 30분" "4|0|1|1" "$(echo "$out4" | grep -c '✅')|$(echo "$out4" | grep -c '❌')|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261121C%'")|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%30 minutes%'")"
 else echo "  (git 기록 없음 — 건너뜀)"; fi
 rm -f "$OLDF"
+
+echo "── 12c) B 판(20분 · HOLD_KEEP_20261116B — e887c46)이 깔린 DB → C 판으로 올린다"
+OLDB=$(mktemp); git show e887c46:supabase/migrations/20261116_card_hold_keep.sql > "$OLDB" 2>/dev/null
+if [ -s "$OLDB" ]; then
+  S5=$(grep -n "create or replace function public.taam_expire_seat_holds" sql/seat_hold_5min.sql | cut -d: -f1); E5=$(grep -n "grant execute on function public.taam_expire_seat_holds" sql/seat_hold_5min.sql | cut -d: -f1)
+  sed -n "${S5},${E5}p" sql/seat_hold_5min.sql | sed 's/to authenticated;/to authenticated, anon;/' | $P >/dev/null 2>&1
+  $P -X -f "$OLDB" >/dev/null 2>&1
+  ok "  B 판이 깔렸다" "1" "$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261116B%'")"
+  out5=$($P -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261116_card_hold_keep.sql 2>&1)
+  ok "  올림: ✅ 4 · ❌ 0 · 표시 C" "4|0|1" "$(echo "$out5" | grep -c '✅')|$(echo "$out5" | grep -c '❌')|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261121C%'")"
+else echo "  (git 기록 없음 — 건너뜀)"; fi
+rm -f "$OLDB"
 
 echo "── 13) 모르는 판 — 라이브 본문이 다르면 건드리지 않고 ❌"
 $P -c "create or replace function public.taam_expire_seat_holds() returns json language plpgsql security definer set search_path = public as \$\$ begin return json_build_object('released', 0, 'odd', true); end; \$\$" >/dev/null

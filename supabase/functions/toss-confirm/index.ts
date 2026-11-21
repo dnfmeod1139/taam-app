@@ -68,11 +68,31 @@
 //     차감 → _dep_unknown(카드 취소 · 슈퍼어드민 「차감 결과 모름」) · 전환 → convert_unknown(아무것도 되돌리지 않고 알림) ·
 //     환원 → _dep_unknown(「환원 결과 모름 — 원장의 환원 줄을 먼저 확인」 · deposit_refund_unknown).
 //     단 홀드 전환(UPDATE)은 정해질 때까지 안 보이면 **같은 조건부 UPDATE 를 한 번** 다시 보낸다(status = 'hold' 일 때만 바뀌는 문장이라 겹쳐도 한 번만 반영된다) —
-//     실행되지도 않은 문장(502·503) 때문에 카드·예치금만 빠진 주문을 사람이 풀지 않게. 다시 보낸 것도 오류면 그때 convert_unknown. 폴백 INSERT 는 다시 보내지 않는다(겹치면 두 줄).
+//     실행되지도 않은 문장(502·503) 때문에 카드·예치금만 빠진 주문을 사람이 풀지 않게. 다시 보낸 것도 오류면 그때 convert_unknown. 🔧 2026-11-21 (S1R3-MONEY-02) 폴백 INSERT 도 한 번 다시 보낸다(중복 가드가 두 줄을 막는다 — 같은 회차 추가 예외가 있을 때만 빼고).
 //   · S1R2-MONEY-04 잡기(paid) 응답을 잃은 뒤 다시 읽기도 같은 방식(한 번 실패하면 손을 떼 아무도 처리하지 않던 것).
 //   · S1R2-MONEY-05 좌석 상실 · 예치금 부족으로 주문을 닫는 쓰기를 확인하고(.select) 다시 한다. 끝내 못 쓰면 실제 결과(카드 취소 · 예치금 환원)를
 //     담아 슈퍼어드민에게 알린다(close_unrecorded — 「이미 돌려준 것은 다시 돌려주지 마세요」). 나중에 그 주문을 읽은 쪽(paidOrderReply)은
 //     처리 중 표시가 오래됐으면 토스·원장을 보고, 카드가 전부 취소됐고 이 주문으로 빠진 예치금이 없으면 「완료 모름」이 아니라 닫힌 주문으로 고쳐 적는다.
+//
+// 🔧 2026-11-21 (적대 리뷰 3차 · 돈) 멈춘 주문을 사람만 풀던 것 · 실행되지 않은 폴백 INSERT · 승인 기한 · 승인 거절의 좌석
+//   · S1R3-MONEY-01 처리 중 표시가 남은 채 멈춘 주문(paid · unknown:* — 함수가 도중에 죽음 · 전환 결과 모름 · 잡기 응답 잃음)은 알림 한 번뿐이었고,
+//     회원이 「결제하기」를 다시 누르면 새 주문이 같은 홀드를 사 **두 번 청구**됐다(어디서도 안 보였다). →
+//     ① toss-order 가 같은 홀드·같은 회차에 결과 모르는 주문이 있으면 새 주문을 만들지 않는다(payment_pending)
+//     ② 잡은 지(metadata.claim_at) 10분이 넘은 멈춘 주문은 읽은 쪽이 **이어받는다**(TAKEOVER_MS — Edge 실행 상한 400초 · DB 문장 8초를 한참 넘긴 때라
+//        처음 함수가 살아 있을 수 없다): 표시를 새 것으로 조건부 교체(CAS — 둘이 동시에 이어받지 않는다) → 토스에서 결제를 다시 보고
+//        DONE 이면 원장에 빠진 만큼(0 이면 새로 · 다 빠졌으면 건너뜀)으로 좌석 전환을 마저 한다(홀드가 남의 것이 됐거나 풀렸으면 폴백 INSERT 가
+//        막혀 좌석 상실 → 예치금 환원 · 카드 자동 취소) · 전부 취소됐으면 남은 예치금을 돌려주고 닫는다. 하나라도 모르면 종전대로 알림.
+//     ③ 알림 문구 — 「티켓이 있나」는 **이 주문번호로 확정된 티켓**만 센다(같은 회차를 뒤 주문이 산 티켓은 이 주문의 것이 아니다).
+//   · S1R3-MONEY-02 홀드가 이미 풀려 폴백 INSERT 를 보냈는데 그 문장이 실행되지 않았다(502·503 · PGRST000~003)면 종전(406fce3~)은 「결과 모름」(카드·예치금은 빠지고
+//     티켓 없음 — 사람이 풀어야 한다)이었다. 정해질 때까지 안 보이면 **한 번 다시 보낸다** — 같은 회원·같은 회차의 살아 있는 행은 중복 가드
+//     (trg_taam_guard_ticket_unique · service_role 도 적용 · 회원 잠금)가 DUPLICATE_PURCHASE 로 막으므로 두 줄이 생기지 않는다. 막히면 이 주문의 행을 다시 보고
+//     있으면 확정 · 없으면 좌석 상실(자동 환불). 슈퍼어드민이 그 회원·회차에 「같은 회차 추가」 예외를 줬으면 다시 보내지 않는다(그때만 두 줄이 가능).
+//     PGRST000~003(연결 못 함 · 풀 대기 시간 초과 — 문장이 실행되지 않았다)은 12초를 기다리지 않는다 — 예치금 차감·환원·잡기는 분명한 실패(dbRolledBack),
+//     좌석 전환·폴백 INSERT 는 「정해졌고 없다」로 보고 한 번 다시 보낸다(dbNotExecuted).
+//   · S1R3-HK3-02 토스의 승인 기한(약 10분)은 **결제 인증 뒤부터**다 — 주문 시각부터 12분만 지키던 홀드가 인증을 늦게 한 결제의 확인 중에 풀렸다.
+//     결제키를 처음 받은 순간(승인 요청 직전) 미결제 주문에 'unknown:approving' 을 단다(updated_at = 그 시각) — 서버 홀드 지킴이 그 시각부터 12분을 센다.
+//   · S1R3-HK3-01 크롬에서 토스가 승인을 분명히 거절해 failed 로 적은 주문은 metadata.refused_at 을 단다 — 서버 홀드 지킴이 거절 뒤 12분 동안
+//     그 좌석을 지킨다(크롬·앱 화면이 「같은 좌석으로 다시 결제」를 약속한다).
 //
 // 필요한 시크릿 (Supabase Dashboard → Edge Functions → Secrets)
 //   TOSS_SECRET_KEY     = live_sk_...   국내 MID(playtauif6)
@@ -160,6 +180,10 @@ function closedReport(o: Record<string, any> | null, orderId: string): Record<st
 const MARK_PREFIX = 'unknown:';          // 카드 후속 판(CARD_FAIL_V2)과 같은 접두어 — 앱·결제 내역이 「결과 확인 중」으로 읽는다
 const MARK_STALE_MS = 3 * 60000;         // 이보다 오래된 표시 = 함수가 도중에 죽었다(정상은 1~3초)
 const MARK_WAIT_TRIES = 10;              // 젊은 표시를 기다리는 횟수(1초 간격 · 약 10초)
+// 🆕 2026-11-21 (S1R3-MONEY-01) 잡은 지 이만큼 지난 멈춘 주문은 읽은 쪽이 이어받는다 — Edge 실행 상한(400초) · DB 문장 상한(8초)을 한참 넘긴 때다
+const TAKEOVER_MS = Number(Deno.env.get('TAAM_TAKEOVER_MS') || '') || 10 * 60000;
+// 🆕 2026-11-21 (S1R3-HK3-02) 결제키를 처음 받은 미결제 주문의 표시 — 서버 홀드 지킴이 이 표시를 단 때(updated_at)부터 승인 기한을 센다(카드 후속 판과 같은 이름)
+const APPROVING_MARK = MARK_PREFIX + 'approving';
 const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // 🆕 2026-11-16 (적대 리뷰 2차 S1R2-MONEY-01~04) 응답을 잃은 쓰기가 늦게 커밋될 수 있는 시간 — 라이브 authenticator 의 statement_timeout · lock_timeout(8초) + 여유.
 //   이 시간이 지나면 그 문장은 커밋됐거나 롤백됐다. (하네스는 TAAM_TX_SETTLE_MS 로 줄인다 — 운영에는 두지 않는다)
@@ -168,7 +192,13 @@ const TX_SETTLE_MS = Number(Deno.env.get('TAAM_TX_SETTLE_MS') || '') || 12000;
 //   코드 없음(게이트웨이 5xx · 연결 끊김 · PGRST*) · 연결 오류(08xxx)는 결과를 모른다 — 늦게 커밋될 수 있다
 function dbRolledBack(err: unknown): boolean {
   const c = String((err as Record<string, unknown> | null)?.code ?? '');
+  // 🆕 2026-11-21 (적대 리뷰 3차 S1R3-MONEY-02) PostgREST 자체 오류 PGRST000~003 = DB 에 붙지 못했다(연결 · 스키마 캐시 · 풀 대기 시간 초과) — 문장이 실행되지 않았다
+  if (dbNotExecuted(err)) return true;
   return /^[0-9A-Z]{5}$/.test(c) && !/^08/.test(c);
+}
+// 🆕 2026-11-21 (S1R3-MONEY-02) 문장이 DB 에 닿지도 않았다(PGRST000~003) — 롤백(거절)과 달리 「같은 문장을 다시 보내면 된다」(좌석 전환 · 폴백 INSERT 는 한 번 다시 보낸다)
+function dbNotExecuted(err: unknown): boolean {
+  return /^PGRST00[0-3]$/.test(String((err as Record<string, unknown> | null)?.code ?? ''));
 }
 // 쓰기를 보낸 때(sentAt)부터 TX_SETTLE_MS 까지 1초마다 read 를 다시 부른다 — done 이 참이면 그 값, 끝내 아니면 마지막 값
 async function readUntilSettled<T>(sentAt: number, read: () => Promise<T>, done: (v: T) => boolean): Promise<T> {
@@ -303,6 +333,78 @@ async function repairClosedOrder(admin: ReturnType<typeof createClient>, row: Re
     return closedReport({ fail_reason: reason }, orderId);
   } catch (_e) { return null; }
 }
+// 🆕 2026-11-21 (S1R3-MONEY-01) 잡은 뒤 지난 시간 — metadata.claim_at(이 판부터 잡을 때 적는다). 없거나 못 읽으면 null(이어받지 않는다 — 알림만)
+function claimAgeMs(o: Record<string, any>): number | null {
+  const md = (o?.metadata && typeof o.metadata === 'object') ? o.metadata as Record<string, unknown> : {};
+  const t = Date.parse(String(md.claim_at || ''));
+  return Number.isFinite(t) ? Math.max(0, Date.now() - t) : null;
+}
+// 🆕 2026-11-21 (적대 리뷰 3차 S1R3-MONEY-01) 멈춘 주문 이어받기 — 처리 중 표시(unknown:*)가 남은 채 잡은 지 10분이 넘었고 이 주문으로 전환된 티켓이 없다.
+//   종전엔 슈퍼어드민 알림 한 번뿐이었다 — 회원이 「결제하기」를 다시 누르면 새 주문이 같은 홀드를 사 두 번 청구됐다(toss-order 가 이제 그 새 주문을 막는다).
+//   ① 토스에서 이 결제를 다시 본다(이 주문의 결제 · DONE 또는 전부 취소만 — 그 밖·못 읽음은 손대지 않는다)
+//   ② 표시를 새 것으로 조건부 교체(CAS — 둘이 동시에 이어받지 않는다 · claim_at 도 새로 · 이어받은 쪽이 또 죽으면 10분 뒤 다시)
+//   ③ (이어받기 전에) 원장에서 이 주문으로 빠진 예치금을 센다 — 카드가 전부 취소됐고 남은 예치금이 없으면 닫는다(남아 있으면 운영자가 이미 「예치금 부여」로
+//      돌려줬을 수 있어 손대지 않는다 — 두 번 지급) · DONE 이면 0(아직 안 뺐다 → 종전대로 뺀다) 또는 deposit_used 전부(이미 뺐다 → 그 몫으로)로
+//      좌석 전환을 마저 한다(settleTopup — 홀드가 아직 hold 면 전환 · 남의 주문이 가졌거나 풀렸으면 폴백 INSERT 가 중복·매진으로 막혀 좌석 상실 → 환원 · 자동 취소).
+//      그 밖의 몫(일부만 빠짐)은 짐작하지 않는다 — 알림.
+//   null = 이어받지 않았다(종전대로 알림 · stale).
+async function healStuckOrder(
+  admin: ReturnType<typeof createClient>, row: Record<string, any>, orderId: string, userId: string, fr: string,
+): Promise<Response | null> {
+  try {
+    const pk = String(row?.payment_key || '');
+    if (!pk || row?.purpose !== 'ticket_topup') return null;
+    const cur = String(row?.currency || 'KRW').toUpperCase();
+    const secret = Deno.env.get(cur === 'KRW' ? 'TOSS_SECRET_KEY' : 'TOSS_SECRET_KEY_' + cur) || '';
+    if (!secret) return null;
+    const t = await tossGetPayment(secret, pk);
+    const b = t.body || {};
+    if (!t.ok || String(b.orderId || '') !== orderId) return null;
+    const expected = Number(row.amount);
+    const tot = Number(b.totalAmount);
+    const bal = Number(b.balanceAmount);
+    const allCanceled = b.status === 'CANCELED' || (b.status === 'PARTIAL_CANCELED' && bal === 0);
+    const done = b.status === 'DONE' && (!Number.isFinite(tot) || tot === expected) && (!Number.isFinite(bal) || bal === expected);
+    if (!allCanceled && !done) return null;
+    // ③ 원장 — 이어받기 전에 읽는다(읽기만). 못 읽으면 손대지 않는다
+    const md0 = (row.metadata && typeof row.metadata === 'object') ? row.metadata as Record<string, unknown> : {};
+    const taken = await ledgerTakenForOrder(admin, userId, orderId);
+    if (!taken) return null;
+    const takenSum = taken.fromMem + taken.fromGen;
+    const depositUsed = Math.max(0, Number(md0.deposit_used || 0));
+    // 카드가 전부 취소됐는데 이 주문으로 빠진 예치금이 남아 있다 — 운영자가 이미 「예치금 부여」로 돌려줬을 수 있다(그 줄에는 주문번호가 없다).
+    //   자동으로 또 돌려주지 않는다(두 번 지급) — 알림만(종전)
+    if (allCanceled && takenSum > 0) return null;
+    // 일부만 빠졌다 — 짐작하지 않는다
+    if (done && takenSum !== 0 && takenSum !== depositUsed) return null;
+    // ② 이어받는다 — 표시가 그대로일 때만(CAS)
+    const nonce = (globalThis.crypto && typeof crypto.randomUUID === 'function') ? crypto.randomUUID().slice(0, 12) : String(Date.now());
+    const newMark = MARK_PREFIX + 'converting:' + nonce;
+    const { data: took } = await admin.from('payment_orders')
+      .update({ fail_reason: newMark, metadata: { ...md0, claim_nonce: nonce, claim_at: new Date().toISOString(), takeover_of: fr.slice(0, 120) } })
+      .eq('order_id', orderId).eq('status', 'paid').eq('fail_reason', fr).select('order_id');
+    if (!Array.isArray(took) || !took.length) {
+      // 다른 호출이 먼저 이어받았거나 그 사이 끝났다 — 그쪽이 처리한다(다시 부르면 결과)
+      return json({ ok: false, error: 'processing', paid: true, retry: true, orderId, reason: '결제를 확인하고 있습니다 — 잠시 후 구매 내역을 확인해 주세요' });
+    }
+    console.warn('[toss-confirm] 멈춘 주문을 이어받는다', orderId, fr, b.status, 'ledger=', takenSum);
+    const order = { ...row, fail_reason: newMark, metadata: { ...md0, claim_nonce: nonce } };
+    if (allCanceled) {
+      // 카드는 이미 전부 취소됐고(자동 취소 뒤 기록만 못 함 · 운영자가 상점관리자에서 취소) 이 주문으로 남은 예치금도 없다 — 닫는다
+      const reason = closeReason('order_closed', true, 'ok');
+      const recorded = await writeOrderClose(admin, orderId, { status: 'canceled', fail_reason: reason });
+      if (!recorded) await alertAdmins(admin, order, 'order_closed', expected, { canceled: true, dep: 'ok', depAmt: 0, unrecorded: true }).catch(() => {});
+      return json(closedReport({ fail_reason: reason }, orderId));
+    }
+    return await settleTopup(admin, userId, order, orderId, {
+      secretKey: secret, tk: pk, approved: expected, expected, orderCur: cur, mark: newMark,
+      takenBefore: takenSum > 0 ? taken : null,
+    });
+  } catch (e) {
+    console.error('[toss-confirm] 이어받기 예외 — 손대지 않음', orderId, String((e as Error)?.message || e).slice(0, 160));
+    return null;
+  }
+}
 // paid 주문을 읽은 쪽의 답 — 처음 읽은 주문(멱등) · 잡기 0행 뒤 다시 읽은 주문(겹친 호출) 모두
 async function paidOrderReply(
   admin: ReturnType<typeof createClient>, order: Record<string, any>, row0: Record<string, any>,
@@ -339,6 +441,13 @@ async function paidOrderReply(
     }
     // ③ 오래된 표시 — 함수가 도중에 죽었다(또는 아주 느리다). 완료라 하지 않는다 · 슈퍼어드민에게 한 번만
     if (alerted || age >= MARK_STALE_MS) {
+      // 🆕 2026-11-21 (적대 리뷰 3차 S1R3-MONEY-01) 잡은 지 TAKEOVER_MS(10분)가 넘었고 이 주문의 티켓이 없다 — 처음 함수는 살아 있을 수 없다.
+      //   이 호출이 이어받아 끝낸다(좌석 전환 · 또는 좌석 상실로 환원·자동 취소). 하나라도 모르면 null — 종전대로 알림 · stale
+      const ca = claimAgeMs(row);
+      if (cv.found === false && ca !== null && ca >= TAKEOVER_MS) {
+        const healed = await healStuckOrder(admin, { ...order, ...row }, orderId, userId, fr);
+        if (healed) return healed;
+      }
       // 🆕 2026-11-16 (적대 리뷰 2차 S1R2-MONEY-05) 닫기 기록만 못 한 주문인가 — 좌석 상실·예치금 부족으로 카드를 취소하고 예치금을 돌려준 뒤
       //   그 결과를 주문에 적는 쓰기가 실패하면 표시가 남는다. 처음 알리기 전에 한 번: 티켓이 정말 없고(false) · 토스에서 이 결제가 전부 취소됐고 ·
       //   이 주문으로 빠진 예치금이 남아 있지 않으면(원장 0) 닫힌 주문으로 고쳐 적고 그 결과를 돌려준다(「결과 모름 — 돌려주세요」 알림을 보내지 않는다)
@@ -480,6 +589,15 @@ async function handle(req: Request): Promise<Response> {
     //   🔧 2026-11-16 키에 결제키를 넣는다 — 같은 결제(주문 + 결제키)의 겹친 호출은 종전대로 한 번만 승인되고,
     //     주문번호만 아는 사람이 엉터리 결제키로 먼저 부른 응답(404)이 회원의 진짜 승인에 그대로 되돌아오지 않는다.
     //     키를 바꾼 뒤에도 옛 키로 이미 승인된 결제는 ALREADY_PROCESSED_PAYMENT → 아래 조회로 DONE 을 잇는다.
+    // 🆕 2026-11-21 (적대 리뷰 3차 S1R3-HK3-02) 결제키를 처음 받았다 — 승인을 요청하기 전에 미결제 주문에 'unknown:approving' 을 단다(한 번만 · 이미 표시가 있으면 그대로).
+    //   토스의 승인 기한(약 10분)은 결제 **인증** 뒤부터다. 서버 홀드 지킴(20261116_card_hold_keep.sql)은 표시를 단 때(updated_at)부터 12분 지키고,
+    //   toss-order 는 그동안 같은 홀드로 새 카드 주문을 만들지 않는다(애매한 승인이 뒤늦게 될 수 있다 — 두 번 청구 방지). 실패해도 승인은 그대로 한다
+    if (order.purpose === 'ticket_topup' && !order.fail_reason) {
+      try {
+        await admin.from('payment_orders').update({ fail_reason: APPROVING_MARK })
+          .eq('order_id', orderId).eq('status', 'pending').is('fail_reason', null);
+      } catch (_ae) { /* 표시는 부가 — 승인은 계속 */ }
+    }
     let toss = await tossConfirmCall(secretKey, paymentKey, orderId, expected);
 
     if (!toss.ok || toss.body.status !== 'DONE') {
@@ -502,10 +620,12 @@ async function handle(req: Request): Promise<Response> {
         console.warn('[toss-confirm] 승인 실패', orderId, reason);
         // 회원 경로: 종전대로 failed. 서버 대리 경로(로그인 없는 호출): 결제키가 정말 이 주문의 결제일 때만 —
         //   주문번호만 아는 사람이 엉터리 결제키로 회원 주문을 닫지 못하게
+        //   🆕 2026-11-21 (적대 리뷰 3차 S1R3-HK3-01) 토스의 거절로 닫았다는 표시(metadata.refused_at)를 단다 — 서버 홀드 지킴이 거절 뒤 12분 동안 그 좌석을 지킨다
+        //     (크롬 · 앱 화면이 「같은 좌석으로 다시 결제」를 약속한다 · 앱 안 결제창에서 거절된 것(failUrl)은 주문이 pending 그대로라 이미 지켜졌다)
         if (!asServer || lkMine) {
           await admin.from('payment_orders')
             .update({ status: 'failed', fail_reason: reason.slice(0, 300),
-                      metadata: { ...((order.metadata || {}) as Record<string, unknown>), toss: pickToss(toss.body) } })
+                      metadata: { ...((order.metadata || {}) as Record<string, unknown>), toss: pickToss(toss.body), refused_at: new Date().toISOString() } })
             .eq('order_id', orderId).eq('status', 'pending');
         }
         return json({ ok: false, error: 'confirm_failed', reason: reason.slice(0, 200) });
@@ -552,7 +672,8 @@ async function handle(req: Request): Promise<Response> {
         receipt_url: tossBody.receipt?.url || null,
         approved_at: tossBody.approvedAt || new Date().toISOString(),
         fail_reason: mark,
-        metadata: { ...((order.metadata && typeof order.metadata === 'object') ? order.metadata as Record<string, unknown> : {}), toss: tossBody, claim_nonce: nonce },
+        // 🆕 2026-11-21 (S1R3-MONEY-01) claim_at — 잡은 시각. 멈춘 주문을 이어받을 때(TAKEOVER_MS) 이 시각부터 센다(updated_at 은 알림 표시에도 바뀐다)
+        metadata: { ...((order.metadata && typeof order.metadata === 'object') ? order.metadata as Record<string, unknown> : {}), toss: tossBody, claim_nonce: nonce, claim_at: new Date(claimAt).toISOString() },
       })
       .eq('order_id', orderId)
       .in('status', ['pending', 'failed'])
@@ -619,112 +740,7 @@ async function handle(req: Request): Promise<Response> {
     //   좌석은 "결제하기" 시점에 이미 홀드로 잡혀 있으므로, 여기서는 그 홀드를
     //   실제 구매(status='active')로 전환하기만 하면 된다 — 좌석이 비지 않는다.
     if (order.purpose === 'ticket_topup') {
-      const meta = (order.metadata || {}) as Record<string, unknown>;
-      const total = Number(meta.total || 0);
-      const depositUsed = Math.max(0, Number(meta.deposit_used || 0));
-      const holdId = String(meta.hold_purchase_id || '');
-      // 원화 쪽 정산 금액 — 외화 주문은 승인액(expected)이 $·¥ 라서 그대로 쓰면
-      // 원장이 통째로 어긋난다. 주문 생성 때 얼려둔 settle_krw 를 쓴다.
-      const cardPaid = (orderCur === 'KRW') ? expected : (Number(order.settle_krw) || 0);
-
-      // ① 예치금 사용분 차감 (있으면). 결제 진행 중 잔액이 줄었을 수 있으니
-      //   실제 잔액을 다시 읽어 그만큼만 뺀다 (음수 방지 · 회원 불리 방지).
-      let deductedDeposit = 0;
-      let deductedParts = { fromMem: 0, fromGen: 0 };
-      if (depositUsed > 0) {
-        const ded = await deductDeposit(admin, user.id, depositUsed, {
-          purchase_id: holdId, ticket_id: meta.ticket_id, restaurant_name: meta.restaurant_name,
-          party_size: meta.pax, order_id: orderId,
-        });
-        deductedDeposit = ded.deducted;
-        deductedParts = { fromMem: ded.fromMem, fromGen: ded.fromGen };
-        if (ded.unknown || ded.deducted < depositUsed) {
-          // 🔒 2026-09-13: 덜 냈으면 확정하지 않는다. 종전에는 부족분을 경고만 남기고
-          //   정가(total)로 티켓을 붙여, 예치금이 결제 중에 줄어든 회원이 덜 내고 확정됐다.
-          //   좌석 상실과 같은 처리 — 뺀 예치금 환원 · 카드 승인 취소 · 주문 canceled.
-          // 🔧 2026-11-16 (S1-MONEY-02) 차감 응답을 잃었으면 원장으로 다시 센 값이 ded 다(deductDeposit) — 원장도 못 읽었으면 ded.unknown:
-          //   빠졌는지 모른다. 카드는 취소하고 「예치금 차감 결과 모름」으로 슈퍼어드민에게 알린다(종전엔 0 으로 보고 「전액 환불」이라 했다)
-          // 🔧 2026-11-16 (S1-MONEY-01) 예치금 환원이 실패하면 삼키지 않는다 — 사유에 _dep_failed · 슈퍼어드민 알림 · deposit_refunded:false
-          console.warn('[toss-confirm] 예치금 부족(결제 중 변동) — 확정 취소', ded.deducted, '/', depositUsed, ded.unknown ? '(차감 결과 모름)' : '', orderId);
-          let dep: 'ok' | 'failed' | 'unknown' = 'ok';
-          if (ded.unknown) dep = 'unknown';
-          else if (ded.deducted > 0) dep = await refundDepositChecked(admin, user.id, ded, orderId, holdId, '예치금 부족 취소 · 예치금 환원');
-          const canceled = await cancelTossPayment(secretKey, tk, '예치금 부족으로 구매 불가');
-          // 🔧 2026-11-16 (적대 리뷰 2차 S1R2-MONEY-05) 닫는 쓰기를 확인하며 다시 한다 — 못 쓰면 처리 중 표시가 남아 나중에 읽은 쪽이 「결과 모름」을 말하고
-          //   슈퍼어드민에게 이미 돌려준 돈을 돌려주라고 했다. 끝내 못 쓰면 실제 결과를 담아 알린다(recorded:false)
-          const recorded = await writeOrderClose(admin, orderId, { status: canceled ? 'canceled' : 'paid', fail_reason: closeReason('deposit_short', canceled, dep) });
-          // 🆕 2026-11-16 자동 취소(카드) · 예치금 환원 중 하나라도 안 됐다 — 슈퍼어드민이 손으로 처리해야 한다
-          if (!canceled || dep !== 'ok' || !recorded) await alertAdmins(admin, order, 'deposit_short', approved, { canceled, dep, depAmt: ded.deducted, depPhase: ded.unknown ? 'deduct' : 'refund', unrecorded: !recorded }).catch(() => {});
-          return json({ ok: false, error: 'deposit_short', refunded: canceled && dep === 'ok', card_refunded: canceled, deposit_refunded: dep === 'ok', orderId,
-                        deducted: ded.deducted, needed: depositUsed });
-        }
-      }
-
-      // ② 좌석 홀드를 실제 구매로 전환
-      let conv = await convertHoldToActive(admin, user.id, holdId, order, total, cardPaid, deductedDeposit);
-
-      if (!conv.ok) {
-        // 🔧 2026-11-16 (S1-MONEY-03) 환불·취소하기 전에 이 주문의 전환이 실제로 됐는지 본다 — 전환 문장이 커밋됐는데 응답만 잃었으면
-        //   종전엔 좌석 상실로 보고 예치금을 돌려주고 카드도 취소해 회원이 공짜 좌석을 가졌다. 못 읽으면(null) 아무것도 돌려주지 않는다(아래 「결과 모름」)
-        const cv = await orderTicketConverted(admin, user.id, orderId);
-        if (cv.found === true) {
-          console.warn('[toss-confirm] 전환 응답은 실패였지만 이 주문의 티켓이 있다 — 확정으로 잇는다', orderId, conv.reason);
-          conv = { ok: true, purchaseId: cv.purchaseId || holdId };
-        } else if (conv.ambiguous || cv.found === null) {
-          // 결과를 모른다 — 카드·예치금을 그대로 두고(되돌리면 공짜 좌석이 될 수 있다) 처리 중 표시에 ':alerted' 를 붙이고 슈퍼어드민에게 바로 알린다.
-          //   읽는 쪽(크롬 · 앱 · 다시 부름)은 「처리 결과 모름」(stale) — 티켓이 보이면 paidOrderReply ① 이 표시를 지우고 「이미」로 끝낸다
-          console.error('[toss-confirm] 좌석 전환 결과를 확인하지 못했다 — 카드·예치금 그대로 · 슈퍼어드민 알림', orderId, conv.reason);
-          if (mark) {
-            await admin.from('payment_orders').update({ fail_reason: (mark + ':alerted').slice(0, 300) })
-              .eq('order_id', orderId).eq('status', 'paid').eq('fail_reason', mark);
-          }
-          await alertAdmins(admin, order, 'convert_unknown', approved, { depAmt: deductedDeposit }).catch(() => {});
-          return json({ ok: false, error: 'processing', paid: true, stale: true, orderId,
-                        reason: '카드 결제는 승인됐는데 처리 결과를 확인하지 못했습니다 — 구매 내역을 확인해 주시고, 없으면 TAAM 에 문의해 주세요' });
-        }
-      }
-
-      if (!conv.ok) {
-        // 좌석이 사라졌다(홀드 만료 등). 돈을 그냥 삼킬 수 없으므로:
-        //   차감한 예치금을 되돌리고 · 카드 결제를 취소하고 · 회원에게 알린다.
-        // 🔧 2026-11-16 (S1-MONEY-01) 예치금 환원 실패를 삼키지 않는다 — 사유 seat_lost_dep_failed_* · 슈퍼어드민 알림 · deposit_refunded:false
-        const dep = deductedDeposit > 0 ? await refundDepositChecked(admin, user.id, deductedParts, orderId, holdId) : 'ok';
-        const canceled = await cancelTossPayment(secretKey, tk, '좌석 만료로 구매 불가');
-        // 🔧 2026-11-16 (S1R2-MONEY-05) 닫는 쓰기를 확인하며 다시 한다 · 끝내 못 쓰면 실제 결과를 담아 알린다
-        const recorded = await writeOrderClose(admin, orderId, { status: canceled ? 'canceled' : 'paid', fail_reason: closeReason('seat_lost', canceled, dep) });
-        if (!canceled || dep !== 'ok' || !recorded) await alertAdmins(admin, order, 'seat_lost', approved, { canceled, dep, depAmt: deductedDeposit, depPhase: 'refund', unrecorded: !recorded }).catch(() => {});   // 🆕 2026-11-16 자동 취소·환원 실패 — 손으로 처리해야 한다
-        console.error('[toss-confirm] 승인 후 좌석 상실', orderId, conv.reason, 'card_cancel=', canceled, 'deposit=', dep);
-        return json({ ok: false, error: 'seat_lost', refunded: canceled && dep === 'ok', card_refunded: canceled, deposit_refunded: dep === 'ok', orderId });
-      }
-
-      // 🔧 2026-11-16 (RC-S1-01) 결과가 났다(티켓 확정) — 처리 중 표시를 지운다. 그 사이 「오래됨」으로 ':alerted' 가 붙었어도 지운다.
-      //   못 지우면 한 번 더 · 그래도 남으면 읽는 쪽이 이 주문의 티켓을 보고 지운다(paidOrderReply ① · 앱도 티켓을 근거로 완료라 한다)
-      if (mark) {
-        for (let a = 0; a < 2; a++) {
-          const { error: clrErr } = await admin.from('payment_orders').update({ fail_reason: null })
-            .eq('order_id', orderId).eq('status', 'paid').in('fail_reason', [mark, mark + ':alerted']);
-          if (!clrErr) break;
-          console.warn('[toss-confirm] 처리 중 표시 지우기 실패', orderId, String(clrErr.message || '').slice(0, 120));
-        }
-      }
-
-      // 🆕 구매 성공 → 슈퍼어드민 푸시.
-      //   예치금 결제는 클라이언트(completePurchase)가 보내지만, 카드 결제는
-      //   승인이 서버에서 끝나므로 여기서 보내야 한다 — 안 보내면 카드 구매만
-      //   조용히 지나간다 (실제로 그랬다).
-      notifyAdmins(admin, user.id, {
-        rest: String(meta.restaurant_name || '티켓'),
-        pax: Number(meta.pax || 0),
-        amount: cardPaid,
-        purchaseId: conv.purchaseId,
-      }).catch((e) => console.warn('[toss-confirm] 관리자 푸시 실패(구매는 정상):', e));
-
-      return json({
-        ok: true, orderId, amount: expected, purpose: 'ticket_topup',
-        total, depositUsed: deductedDeposit, cardPaid,
-        purchaseId: conv.purchaseId,
-        ticket: meta,
-      });
+      return await settleTopup(admin, user.id, order as Record<string, any>, orderId, { secretKey, tk, approved, expected, orderCur, mark, takenBefore: null });
     }
 
     // deposit_charge (예치금 카드 충전) 는 현재 정책에서 쓰지 않는다.
@@ -888,7 +904,14 @@ async function convertHoldToActive(
   //   정해질 때까지(TX_SETTLE_MS) 다시 보고, 그래도 안 보이면 ambiguous(결과 모름 — 폴백 INSERT 도 · 환불·취소도 하지 않는다)
   //   settledAbsent = 응답을 잃은 쓰기가 정해질 때(TX_SETTLE_MS)까지 기다렸고, 읽기는 됐는데 전환된 행이 없다(그 문장은 롤백됐거나 실행되지 않았다)
   const recheck = async (why: string, err: unknown, sentAt: number): Promise<{ ok: true; purchaseId: string } | { ok: false; reason: string; ambiguous?: boolean; settledAbsent?: boolean } | null> => {
-    if (!oid) return dbRolledBack(err) ? null : { ok: false, reason: why + ' (결과 확인 불가)', ambiguous: true };
+    if (!oid) return (dbRolledBack(err) && !dbNotExecuted(err)) ? null : { ok: false, reason: why + ' (결과 확인 불가)', ambiguous: true };
+    // 🆕 2026-11-21 (S1R3-MONEY-02) 실행되지 않은 문장(PGRST000~003) — 기다릴 것 없이 한 번 확인하고, 없으면 「정해졌고 없다」(호출자가 같은 문장을 한 번 다시 보낸다)
+    if (dbNotExecuted(err)) {
+      const cv0 = await orderTicketConverted(admin, userId, oid);
+      if (cv0.found === true) return { ok: true, purchaseId: cv0.purchaseId || holdId };
+      if (cv0.found === null) return { ok: false, reason: why + ' (결과 확인 실패)', ambiguous: true };
+      return { ok: false, reason: why + ' (실행되지 않음)', ambiguous: true, settledAbsent: true };
+    }
     const coded = dbRolledBack(err);
     const cv = coded
       ? await orderTicketConverted(admin, userId, oid)
@@ -947,8 +970,7 @@ async function convertHoldToActive(
 
   // 홀드 없음(만료) → 좌석 트리거로 재검증하며 INSERT
   const pid = holdId || ('PAYC-' + String(meta.ticket_id || '') + '_' + Date.now());
-  const insAt = Date.now();
-  const { error: insErr } = await admin.from('tickets').insert({
+  const insRow = {
     user_id: userId,
     restaurant_id: String(meta.restaurant_id || ''),
     restaurant_name: meta.restaurant_name || '',
@@ -960,14 +982,54 @@ async function convertHoldToActive(
     purchase_id: pid,
     extra_data: extra,
     created_at: new Date().toISOString(),
-  });
+  };
+  const insAt = Date.now();
+  const { error: insErr } = await admin.from('tickets').insert(insRow);
   if (insErr) {
     // 🔧 2026-11-16 (S1-MONEY-03) INSERT 가 커밋된 뒤 응답만 잃었을 수도 있다
     const rc = await recheck('insert: ' + String(insErr.message || insErr).slice(0, 120), insErr, insAt);
+    if (rc && !rc.ok && rc.settledAbsent) {
+      // 🔧 2026-11-21 (적대 리뷰 3차 S1R3-MONEY-02) 정해질 때까지(TX_SETTLE_MS) 기다렸는데 이 주문의 행이 없다 — 그 INSERT 는 롤백됐거나 실행되지 않았다(502·503).
+      //   종전(406fce3~)은 여기서 「결과 모름」(카드·예치금은 빠지고 티켓 없음 — 사람이 풀어야 한다)이었다. 라이브 main 은 좌석 상실로 자동 환불했다.
+      //   **한 번** 다시 보낸다 — 중복 가드(trg_taam_guard_ticket_unique)가 service_role 에도 걸리고 회원 잠금으로 직렬화해, 같은 회원·같은 회차의 살아 있는 행이 있으면
+      //   DUPLICATE_PURCHASE 로 막는다(두 줄이 생기지 않는다). 단 슈퍼어드민이 그 회원·회차에 「같은 회차 추가」 예외를 줬으면 두 줄이 가능하다 — 그때(또는 못 읽으면)는 종전대로 결과 모름
+      const exc = await dupExceptionOpen(admin, userId, String(meta.ticket_id || ''));
+      if (exc !== false) { console.warn('[toss-confirm] 폴백 INSERT 재시도 안 함 — 같은 회차 추가 예외', exc === null ? '(읽기 실패)' : '', oid); return rc; }
+      let e2: unknown = null;
+      try { const r2 = await admin.from('tickets').insert({ ...insRow, created_at: new Date().toISOString() }); e2 = r2.error; } catch (e) { e2 = e; }
+      if (!e2) { console.warn('[toss-confirm] 폴백 INSERT 를 다시 보내 확정했다(앞 문장은 반영되지 않았다)', oid); return { ok: true, purchaseId: pid }; }
+      const m2 = String((e2 as Error)?.message || e2).slice(0, 160);
+      if (/DUPLICATE_PURCHASE/.test(m2)) {
+        // 같은 회원·같은 회차의 살아 있는 행이 있다 — 이 주문의 행이면 확정(앞 문장이 결국 커밋), 아니면 좌석은 남의 것(좌석 상실 · 자동 환불)
+        const cv3 = await orderTicketConverted(admin, userId, oid);
+        if (cv3.found === true) return { ok: true, purchaseId: cv3.purchaseId || pid };
+        if (cv3.found === null) return { ok: false, reason: 'insert(retry): ' + m2 + ' (결과 확인 실패)', ambiguous: true };
+        return { ok: false, reason: 'insert(retry): ' + m2 };
+      }
+      if (dbRolledBack(e2)) return { ok: false, reason: 'insert(retry): ' + m2 };   // 분명히 거절(매진 등) — 좌석 상실
+      console.error('[toss-confirm] 폴백 INSERT 재시도도 결과 모름', oid, m2);
+      return { ok: false, reason: 'insert(retry): ' + m2, ambiguous: true };
+    }
     if (rc) return rc;
     return { ok: false, reason: String(insErr.message || insErr).slice(0, 200) };
   }
   return { ok: true, purchaseId: pid };
+}
+// 🆕 2026-11-21 (S1R3-MONEY-02) 이 회원·이 회차에 살아 있는 「같은 회차 추가」 구매 규정 예외가 있나 — true · false · null(못 읽음).
+//   표가 없는 DB(구매 규정 예외 전)는 false. service_role 은 RLS 를 지나 읽는다
+async function dupExceptionOpen(admin: ReturnType<typeof createClient>, userId: string, tid: string): Promise<boolean | null> {
+  if (!tid) return false;
+  try {
+    const { data, error } = await admin.from('purchase_rule_exceptions').select('allow_dup, expires_at, revoked_at')
+      .eq('user_id', userId).eq('ticket_product_id', tid).eq('allow_dup', true).limit(20);
+    if (error) {
+      const c = String((error as Record<string, unknown>).code || '');
+      return (c === '42P01' || c === 'PGRST205') ? false : null;
+    }
+    const now = Date.now();
+    return (Array.isArray(data) ? data : []).some((x: Record<string, unknown>) =>
+      !x.revoked_at && (!x.expires_at || !(Date.parse(String(x.expires_at)) <= now)));
+  } catch (_e) { return null; }
 }
 
 // 토스 결제 취소 (좌석 상실 시 환불)
@@ -1025,8 +1087,13 @@ async function alertAdmins(
     body = head + (stale
       ? ' — 카드는 승인됐는데 예치금 차감·좌석 확정 처리의 결과가 기록되지 않았습니다(3분 넘게 결과 없음).'
       : ' — 카드는 승인됐고 예치금(' + depTxt + ')도 빠졌는데 좌석 확정 결과를 확인하지 못했습니다(아무것도 되돌리지 않았습니다).')
-      + ' 먼저 구매 내역 · 회원 원장(이 주문의 예치금 차감·환원 줄) · 토스 상점관리자(이 결제의 취소 여부)를 확인하세요 —'
-      + ' 티켓이 없고 카드가 아직 승인 상태면 승인취소, 이 주문으로 빠진 예치금이 아직 남아 있으면 「예치금 부여」로 돌려주세요(이미 처리된 것은 다시 하지 마세요).';
+      // 🔧 2026-11-21 (적대 리뷰 3차 S1R3-MONEY-01) 「티켓이 있나」는 **이 주문번호로 확정된 티켓**만 센다 — 회원이 같은 회차를 뒤 주문으로 다시 사면
+      //   그 회원에게 티켓이 생겨, 종전 문구(「티켓이 없고 …면 승인취소」)대로면 이 주문의 카드·예치금을 그대로 두게 됐다(두 번 청구)
+      + ' 먼저 이 주문(' + String(order?.order_id || '') + ')으로 확정된 티켓이 있는지(티켓 extra_data.order_id 가 이 주문번호 — 같은 회차를 뒤 주문으로 다시 산 티켓은 이 주문의 티켓이 아닙니다) ·'
+      + ' 회원 원장(이 주문의 예치금 차감·환원 줄) · 토스 상점관리자(이 결제의 취소 여부)를 확인하세요 —'
+      + ' 이 주문의 티켓이 없고 카드가 아직 승인 상태면 승인취소, 이 주문으로 빠진 예치금이 아직 남아 있으면 「예치금 부여」로 돌려주세요(이미 처리된 것은 다시 하지 마세요).'
+      + ' 손으로 처리하려면 토스 승인취소를 먼저 하세요 — 잡은 지 10분이 지나면 회원이 결제를 다시 확인하거나 같은 회차를 다시 결제하려 할 때 서버가 이 주문을 이어받아'
+      + ' 승인된 결제는 좌석 확정(또는 좌석 상실 → 자동 취소·환원)으로 마치고, 이미 취소된 결제는 닫기만 합니다(남은 예치금은 자동으로 돌려주지 않습니다).';
   } else if (!cardFailed) {
     kind = refundUnknown ? 'deposit_refund_unknown' : dep === 'unknown' ? 'deposit_unknown' : dep === 'failed' ? 'deposit_refund_failed' : 'close_unrecorded';
     title = refundUnknown ? '⚠ 예치금 환원 결과 모름 — 원장 확인 필요'
@@ -1149,4 +1216,125 @@ async function notifyAdmins(
       });
     } catch (_e) { /* 한쪽 실패해도 다른 쪽은 보낸다 */ }
   }
+}
+
+// ── 티켓 부족분 카드 결제의 정산(예치금 차감 → 좌석 전환 → 끝 표시 지움) ──
+//   🔧 2026-11-21 (적대 리뷰 3차 S1R3-MONEY-01) 승인 직후(handle)와 멈춘 주문 이어받기(healStuckOrder)가 같은 길을 쓰게 함수로 뺐다.
+//   takenBefore = 이 주문으로 이미 빠진 예치금(원장 · 이어받기) — 있으면 다시 빼지 않고 그 몫으로 확정·환원한다. null 이면 종전대로 deposit_used 를 뺀다.
+type SettleCtx = { secretKey: string; tk: string; approved: number; expected: number; orderCur: string; mark: string | null; takenBefore: { fromMem: number; fromGen: number } | null };
+async function settleTopup(
+  admin: ReturnType<typeof createClient>, userId: string, order: Record<string, any>, orderId: string, c: SettleCtx,
+): Promise<Response> {
+  const user = { id: userId };
+  const { secretKey, tk, approved, expected, orderCur, mark } = c;
+  const meta = (order.metadata || {}) as Record<string, unknown>;
+  const total = Number(meta.total || 0);
+  const depositUsed = Math.max(0, Number(meta.deposit_used || 0));
+  const holdId = String(meta.hold_purchase_id || '');
+  // 원화 쪽 정산 금액 — 외화 주문은 승인액(expected)이 $·¥ 라서 그대로 쓰면
+  // 원장이 통째로 어긋난다. 주문 생성 때 얼려둔 settle_krw 를 쓴다.
+  const cardPaid = (orderCur === 'KRW') ? expected : (Number(order.settle_krw) || 0);
+
+  // ① 예치금 사용분 차감 (있으면). 결제 진행 중 잔액이 줄었을 수 있으니
+  //   실제 잔액을 다시 읽어 그만큼만 뺀다 (음수 방지 · 회원 불리 방지).
+  let deductedDeposit = 0;
+  let deductedParts = { fromMem: 0, fromGen: 0 };
+  if (c.takenBefore) {
+    // 🆕 2026-11-21 (S1R3-MONEY-01) 이어받기 — 앞 호출이 이미 뺀 예치금(원장)으로 확정한다(다시 빼지 않는다 · 좌석 상실이면 이 몫을 돌려준다)
+    deductedParts = { fromMem: Math.max(0, Number(c.takenBefore.fromMem) || 0), fromGen: Math.max(0, Number(c.takenBefore.fromGen) || 0) };
+    deductedDeposit = deductedParts.fromMem + deductedParts.fromGen;
+  } else if (depositUsed > 0) {
+    const ded = await deductDeposit(admin, user.id, depositUsed, {
+      purchase_id: holdId, ticket_id: meta.ticket_id, restaurant_name: meta.restaurant_name,
+      party_size: meta.pax, order_id: orderId,
+    });
+    deductedDeposit = ded.deducted;
+    deductedParts = { fromMem: ded.fromMem, fromGen: ded.fromGen };
+    if (ded.unknown || ded.deducted < depositUsed) {
+      // 🔒 2026-09-13: 덜 냈으면 확정하지 않는다. 종전에는 부족분을 경고만 남기고
+      //   정가(total)로 티켓을 붙여, 예치금이 결제 중에 줄어든 회원이 덜 내고 확정됐다.
+      //   좌석 상실과 같은 처리 — 뺀 예치금 환원 · 카드 승인 취소 · 주문 canceled.
+      // 🔧 2026-11-16 (S1-MONEY-02) 차감 응답을 잃었으면 원장으로 다시 센 값이 ded 다(deductDeposit) — 원장도 못 읽었으면 ded.unknown:
+      //   빠졌는지 모른다. 카드는 취소하고 「예치금 차감 결과 모름」으로 슈퍼어드민에게 알린다(종전엔 0 으로 보고 「전액 환불」이라 했다)
+      // 🔧 2026-11-16 (S1-MONEY-01) 예치금 환원이 실패하면 삼키지 않는다 — 사유에 _dep_failed · 슈퍼어드민 알림 · deposit_refunded:false
+      console.warn('[toss-confirm] 예치금 부족(결제 중 변동) — 확정 취소', ded.deducted, '/', depositUsed, ded.unknown ? '(차감 결과 모름)' : '', orderId);
+      let dep: 'ok' | 'failed' | 'unknown' = 'ok';
+      if (ded.unknown) dep = 'unknown';
+      else if (ded.deducted > 0) dep = await refundDepositChecked(admin, user.id, ded, orderId, holdId, '예치금 부족 취소 · 예치금 환원');
+      const canceled = await cancelTossPayment(secretKey, tk, '예치금 부족으로 구매 불가');
+      // 🔧 2026-11-16 (적대 리뷰 2차 S1R2-MONEY-05) 닫는 쓰기를 확인하며 다시 한다 — 못 쓰면 처리 중 표시가 남아 나중에 읽은 쪽이 「결과 모름」을 말하고
+      //   슈퍼어드민에게 이미 돌려준 돈을 돌려주라고 했다. 끝내 못 쓰면 실제 결과를 담아 알린다(recorded:false)
+      const recorded = await writeOrderClose(admin, orderId, { status: canceled ? 'canceled' : 'paid', fail_reason: closeReason('deposit_short', canceled, dep) });
+      // 🆕 2026-11-16 자동 취소(카드) · 예치금 환원 중 하나라도 안 됐다 — 슈퍼어드민이 손으로 처리해야 한다
+      if (!canceled || dep !== 'ok' || !recorded) await alertAdmins(admin, order, 'deposit_short', approved, { canceled, dep, depAmt: ded.deducted, depPhase: ded.unknown ? 'deduct' : 'refund', unrecorded: !recorded }).catch(() => {});
+      return json({ ok: false, error: 'deposit_short', refunded: canceled && dep === 'ok', card_refunded: canceled, deposit_refunded: dep === 'ok', orderId,
+                    deducted: ded.deducted, needed: depositUsed });
+    }
+  }
+
+  // ② 좌석 홀드를 실제 구매로 전환
+  let conv = await convertHoldToActive(admin, user.id, holdId, order, total, cardPaid, deductedDeposit);
+
+  if (!conv.ok) {
+    // 🔧 2026-11-16 (S1-MONEY-03) 환불·취소하기 전에 이 주문의 전환이 실제로 됐는지 본다 — 전환 문장이 커밋됐는데 응답만 잃었으면
+    //   종전엔 좌석 상실로 보고 예치금을 돌려주고 카드도 취소해 회원이 공짜 좌석을 가졌다. 못 읽으면(null) 아무것도 돌려주지 않는다(아래 「결과 모름」)
+    const cv = await orderTicketConverted(admin, user.id, orderId);
+    if (cv.found === true) {
+      console.warn('[toss-confirm] 전환 응답은 실패였지만 이 주문의 티켓이 있다 — 확정으로 잇는다', orderId, conv.reason);
+      conv = { ok: true, purchaseId: cv.purchaseId || holdId };
+    } else if (conv.ambiguous || cv.found === null) {
+      // 결과를 모른다 — 카드·예치금을 그대로 두고(되돌리면 공짜 좌석이 될 수 있다) 처리 중 표시에 ':alerted' 를 붙이고 슈퍼어드민에게 바로 알린다.
+      //   읽는 쪽(크롬 · 앱 · 다시 부름)은 「처리 결과 모름」(stale) — 티켓이 보이면 paidOrderReply ① 이 표시를 지우고 「이미」로 끝낸다
+      console.error('[toss-confirm] 좌석 전환 결과를 확인하지 못했다 — 카드·예치금 그대로 · 슈퍼어드민 알림', orderId, conv.reason);
+      if (mark) {
+        await admin.from('payment_orders').update({ fail_reason: (mark + ':alerted').slice(0, 300) })
+          .eq('order_id', orderId).eq('status', 'paid').eq('fail_reason', mark);
+      }
+      await alertAdmins(admin, order, 'convert_unknown', approved, { depAmt: deductedDeposit }).catch(() => {});
+      return json({ ok: false, error: 'processing', paid: true, stale: true, orderId,
+                    reason: '카드 결제는 승인됐는데 처리 결과를 확인하지 못했습니다 — 구매 내역을 확인해 주시고, 없으면 TAAM 에 문의해 주세요' });
+    }
+  }
+
+  if (!conv.ok) {
+    // 좌석이 사라졌다(홀드 만료 등). 돈을 그냥 삼킬 수 없으므로:
+    //   차감한 예치금을 되돌리고 · 카드 결제를 취소하고 · 회원에게 알린다.
+    // 🔧 2026-11-16 (S1-MONEY-01) 예치금 환원 실패를 삼키지 않는다 — 사유 seat_lost_dep_failed_* · 슈퍼어드민 알림 · deposit_refunded:false
+    const dep = deductedDeposit > 0 ? await refundDepositChecked(admin, user.id, deductedParts, orderId, holdId) : 'ok';
+    const canceled = await cancelTossPayment(secretKey, tk, '좌석 만료로 구매 불가');
+    // 🔧 2026-11-16 (S1R2-MONEY-05) 닫는 쓰기를 확인하며 다시 한다 · 끝내 못 쓰면 실제 결과를 담아 알린다
+    const recorded = await writeOrderClose(admin, orderId, { status: canceled ? 'canceled' : 'paid', fail_reason: closeReason('seat_lost', canceled, dep) });
+    if (!canceled || dep !== 'ok' || !recorded) await alertAdmins(admin, order, 'seat_lost', approved, { canceled, dep, depAmt: deductedDeposit, depPhase: 'refund', unrecorded: !recorded }).catch(() => {});   // 🆕 2026-11-16 자동 취소·환원 실패 — 손으로 처리해야 한다
+    console.error('[toss-confirm] 승인 후 좌석 상실', orderId, conv.reason, 'card_cancel=', canceled, 'deposit=', dep);
+    return json({ ok: false, error: 'seat_lost', refunded: canceled && dep === 'ok', card_refunded: canceled, deposit_refunded: dep === 'ok', orderId });
+  }
+
+  // 🔧 2026-11-16 (RC-S1-01) 결과가 났다(티켓 확정) — 처리 중 표시를 지운다. 그 사이 「오래됨」으로 ':alerted' 가 붙었어도 지운다.
+  //   못 지우면 한 번 더 · 그래도 남으면 읽는 쪽이 이 주문의 티켓을 보고 지운다(paidOrderReply ① · 앱도 티켓을 근거로 완료라 한다)
+  if (mark) {
+    for (let a = 0; a < 2; a++) {
+      const { error: clrErr } = await admin.from('payment_orders').update({ fail_reason: null })
+        .eq('order_id', orderId).eq('status', 'paid').in('fail_reason', [mark, mark + ':alerted']);
+      if (!clrErr) break;
+      console.warn('[toss-confirm] 처리 중 표시 지우기 실패', orderId, String(clrErr.message || '').slice(0, 120));
+    }
+  }
+
+  // 🆕 구매 성공 → 슈퍼어드민 푸시.
+  //   예치금 결제는 클라이언트(completePurchase)가 보내지만, 카드 결제는
+  //   승인이 서버에서 끝나므로 여기서 보내야 한다 — 안 보내면 카드 구매만
+  //   조용히 지나간다 (실제로 그랬다).
+  notifyAdmins(admin, user.id, {
+    rest: String(meta.restaurant_name || '티켓'),
+    pax: Number(meta.pax || 0),
+    amount: cardPaid,
+    purchaseId: conv.purchaseId,
+  }).catch((e) => console.warn('[toss-confirm] 관리자 푸시 실패(구매는 정상):', e));
+
+  return json({
+    ok: true, orderId, amount: expected, purpose: 'ticket_topup',
+    total, depositUsed: deductedDeposit, cardPaid,
+    purchaseId: conv.purchaseId,
+    ticket: meta,
+  });
 }
