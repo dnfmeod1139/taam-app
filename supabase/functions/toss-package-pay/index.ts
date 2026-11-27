@@ -78,6 +78,10 @@ function sqlCode(m: string): string {
     [/INSUFFICIENT_DEPOSIT/, 'deposit_short'], [/PRICE_CHANGED|PRICE_NOT_SET/, 'price_changed'], [/GROUP_CLOSED|GROUP_NOT_FOUND/, 'group_closed'],
     [/ORDER_SUPERSEDED/, 'superseded'], [/ORDER_NOT_PAID|ORDER_NOT_FOUND/, 'order_not_found'], [/FORBIDDEN|내 예약이 아닙니다/, 'forbidden'],
     [/RATE_LIMITED/, 'rate_limited'], [/ROUND_CLOSED/, 'round_closed'], [/PAYMENT_PENDING/, 'payment_pending'],
+    // 2026-11-21 — 이 회원에게 숨긴 회차가 든 묶음(카드 주문 입구 가드 · 20261120_ticket_hide.sql E-2). 이유는 말하지 않는다 — 앱이 중립 문구로.
+    //   P0001 · 우리 코드라 확정 단계에서 나도 「분명한 거절」(롤백됨 → 주문 닫고 승인 취소) — 수정 5차부터 카드 확정(taam_package_confirm_card)도
+    //   이 가드를 탄다(카드 주문 뒤 결제창이 떠 있는 사이에 건 제한 · 좌석 없음 · 카드 전액 취소 · 앱은 「지금은 예약할 수 없는 패키지」).
+    [/TICKET_NOT_AVAILABLE/, 'unavailable'],
   ];
   for(const [re, c] of map) if(re.test(m)) return c;
   return 'confirm_failed';
