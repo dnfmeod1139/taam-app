@@ -1,6 +1,9 @@
 # 카드 결제 크롬 마무리 출시 · 되돌리기 절차 (2026-11-21)
 
-> 출시 후보 `rel/card-chrome`(main 41c9949 + 1단계 웹·서버 + 2단계 앱 1.04). 웹 빌드 `2026.11.27-a`.
+> 출시 후보 `rel/card-chrome`(main dd19031 — 티켓 숨기기까지 합침 + 1단계 웹·서버 + 2단계 앱 1.04). 웹 빌드 `2026.11.27-b`.
+> ⚠ 2026-11-27 출시 검토 3차(R3-COMBO-STALE-01 · R3-DEPLOY-01/02): 후보가 41c9949 에서 갈라진 채 main 이 티켓 숨기기(dd19031 · 빌드 `2026.11.27-a`)로 나아가
+>   ① `supabase/` 통째 덮어쓰기가 toss-package-pay 의 숨김 거절 코드를 되돌리고 · ② 머지가 index.html 에서 충돌하고 · 빌드 번호가 라이브와 같아 확인이 안 됐다.
+>   → 후보에 origin/main(dd19031)을 합쳤고(두 충돌 모두 양쪽 유지) · 빌드를 `2026.11.27-b` 로 올렸고 · ① 은 카드 결제 파일만 옮긴다(아래).
 > 신고: 「예치금 부족 → 카드 → 카카오페이가 크롬에서 열리고, 카카오톡에서 돌아오면 결제도 안 되고 홀드가 풀린다 · 크롬은 로그인이 없다」.
 > 이 문서는 **올리는 순서**와 **문제가 생겼을 때 되돌리는 순서**만 적는다(출시 검토 DEPLOY-ORD-01 · RB-01 · RB-02).
 
@@ -17,10 +20,21 @@
 
 ```bash
 git checkout main && git pull
-git checkout rel/card-chrome -- supabase/
+# 0) 후보가 지금 main 을 품고 있는지 — 실패하면 멈추고 후보에 main 을 먼저 합친다(main 이 또 움직였다)
+git merge-base --is-ancestor origin/main rel/card-chrome && echo OK-후보가-main-을-품음
+# 1) 카드 결제 파일만 옮긴다 — supabase/ 통째로 덮지 않는다(main 의 더 새 파일 · 예: toss-package-pay 숨김 거절 코드를 되돌린다)
+git checkout rel/card-chrome -- \
+  supabase/functions/toss-confirm supabase/functions/toss-order supabase/functions/toss-return supabase/functions/send-push \
+  supabase/config.toml supabase/migrations/20261116_card_hold_keep.sql
+# 2) 바뀐 것이 이 여섯뿐인지 본다
+git diff --cached --stat
 git commit -m "카드 결제 크롬 마무리 — 서버(SQL 지킴 E 판 · toss-confirm · toss-order · toss-return · send-push)"
+# 3) 푸시 전에 배포 대상이 정확히 넷인지 — 마지막 줄이 list=send-push toss-confirm toss-order toss-return 이어야 한다
+EV=push BEFORE=$(git rev-parse origin/main) SHA=HEAD bash .github/scripts/supabase_pick.sh | tail -1
 git push origin main
 ```
+
+- `git diff --cached --stat` 에 위 여섯 경로 밖의 파일이 있으면 멈춘다. 특히 `toss-package-pay` 가 보이면 **절대 올리지 않는다**(숨김 거절이 「애매」로 바뀌어 카드 자동 취소가 안 된다).
 
 - 푸시 **전에** 라이브 본문이 저장소 판인지 본다(SQL Editor · 읽기만):
   `select md5(prosrc) from pg_proc where oid = to_regprocedure('public.taam_expire_seat_holds()');`
@@ -29,7 +43,7 @@ git push origin main
   Codemagic iOS 도 안 돈다(changeset 밖).
 - 확인 — **Actions 초록불이 아니라 로그로**:
   - ① SQL 잡: `20261116_card_hold_keep.sql` 확인 표 ①~③-3 ✅(③-3 = 알림 중복 막기 표 `taam_card_alert_log`) · `state=ok`
-  - ② Edge 잡: `Deployed Functions … send-push toss-confirm toss-order toss-return`
+  - ② Edge 잡: `배포 대상` 이 **정확히** `send-push toss-confirm toss-order toss-return` · `Deployed Functions` 도 같은 넷(toss-package-pay 가 끼면 즉시 확인 — main 판을 다시 올린다)
   - 크롬 경로(서버) — 로그인 없이 부른다:
     ```bash
     curl -s -X POST https://edfsmzbcixfnqabrsvut.supabase.co/functions/v1/toss-return \
@@ -43,11 +57,14 @@ git push origin main
 ### ② 그다음 나머지(index.html · native · codemagic · www/error.html)
 
 ```bash
-git merge rel/card-chrome    # 또는 PR 머지 — supabase/ 는 이미 같다
+git merge-base --is-ancestor origin/main rel/card-chrome && echo OK   # ① 과 같은 확인 — 실패면 후보에 main 을 먼저 합친다
+git merge rel/card-chrome    # 또는 PR 머지 — 후보가 main 을 품고 있어 충돌이 없어야 한다
 git push origin main
 ```
 
-- Vercel: 그 커밋이 **Production · Ready** 인지 + 시크릿창(창을 전부 닫고 하나만)에서 빌드 번호 `2026.11.27-a`.
+- 머지가 충돌하면 **한쪽만 고르지 않는다** — 멈추고 후보에 main 을 다시 합쳐 검토한다. 특히 `openTdPayPopup` 입구(숨긴 회차 `_thHidden` 가드 + 카드 결제 대기·승인 확인 블록 둘 다)와
+  `_taamBusyNow` 목록(`'mhidPopup'` · `'tuSchedPop'` · `'tossRetOverlay'` · `'tkPayWaitSheet'` 넷 다)은 양쪽을 다 남겨야 한다.
+- Vercel: 그 커밋이 **Production · Ready** 인지 + 시크릿창(창을 전부 닫고 하나만)에서 빌드 번호 `2026.11.27-b`(라이브 티켓 숨기기 판은 `2026.11.27-a` — 같으면 아직 안 닿은 것).
 - Codemagic iOS 는 main 푸시로 **TestFlight 까지만** 자동(App Store 제출은 사람이). 안드로이드는 손으로 돌린다(`TAAM Android Play Build`).
   - 각 워크플로 끝 「출시 다음 단계」가 실기기 확인 목록과 `app_version` SQL 을 찍는다 — **스토어에 실제로 나간 뒤에만** 올린다.
   - 앱 1.04 확인 목록에 「카카오톡 승인 뒤 돌아오는 순간 비행기 모드 → 「결제 확인 다시 시도」로 결제 완료」(두 플랫폼)가 있다.
@@ -64,9 +81,12 @@ production 배포가 **두 번**(배포 훅 + Git 연동) 생기고, 문서만 �
 
 **옛 배포를 다시 production 으로 올린다:**
 
-- Vercel → taam-app → Deployments → `dpl_EG68xwiyKEBFkDUPP7q1iwMTfrrV`(커밋 41c9949 · 빌드 `2026.11.20-a`) → **Redeploy → Production**
-  (또는 CLI `vercel redeploy dpl_EG68xwiyKEBFkDUPP7q1iwMTfrrV --target production` · 하루 100건 한도 1건)
-- 확인: 시크릿창(전부 닫고 하나)에서 빌드 `2026.11.20-a`.
+- Vercel → taam-app → Deployments → `dpl_Cn2ni59bXmvAgnGJBMsQV1Wqk9Gb`(커밋 dd19031 · 티켓 숨기기 · 빌드 `2026.11.27-a` — 출시 직전 production) → **Redeploy → Production**
+  (또는 CLI `vercel redeploy dpl_Cn2ni59bXmvAgnGJBMsQV1Wqk9Gb --target production` · 하루 100건 한도 1건)
+- 확인: 시크릿창(전부 닫고 하나)에서 빌드 `2026.11.27-a`.
+- ⚠ **티켓 숨기기 앞(41c9949 · `dpl_EG68…` · 빌드 `2026.11.20-a`)으로 되돌리지 않는다** — 그 마이그레이션(20261120_ticket_hide.sql)과 서버 가드가 라이브라
+  웹만 옛 판이 되면 숨긴 회차가 회원 화면에 다시 보이고 구매가 서버에서 거절만 된다(회원 화면·슈퍼어드민 제한 화면 없음).
+  출시 전에 main 이 또 움직였으면 그 직전 production 배포 id 로 이 줄을 고친다.
 - ⚠ Redeploy 는 Instant Rollback 과 달리 production 도메인 자동 배정을 잠그지 않는다 — **고칠 때까지 main 에 아무것도 푸시하지 않는다**
   (문서 커밋 하나도 출시 후보 웹을 다시 올린다).
 - main·Supabase·Codemagic 은 건드리지 않는다. 새 Edge(toss-confirm · toss-order)는 옛 웹과 그대로 맞는다(회원 JWT 경로 — 출시 검토 FW-A).

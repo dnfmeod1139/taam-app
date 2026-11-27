@@ -26,7 +26,7 @@ const fs = require('fs');
 const ITEMS = [
   ['예약 초대 발송',      'openReservationInviteScreen()', 'closeReservationInviteScreen()'],
   ['티켓 오픈 알림 발송',  'openTicketBroadcastScreen()',   'closeTicketBroadcastScreen()'],
-  ['티켓 접근권한',       'openTicketAccessMgmt()',        'closeTicketAccessMgmt()'],
+  ['이용 제한 · 숨긴 티켓', 'mhidOpen({})',                  'mhidClose()'],   // 2026-11-20 옛 「티켓 접근권한」 모달(openTicketAccessMgmt)은 지웠다
   ['메인 팝업 발행',      'popAdminOpen()',                "_acOverlayClose('popAdmin')"],
   ['이벤트 발행 내역',     'popHistoryOpen()',              "_acOverlayClose('popHistory')"],
   ['판매 오픈 관리',      'tkSaleMgrOpen()',               "_acOverlayClose('tkSaleMgr')"],
