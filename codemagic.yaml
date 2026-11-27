@@ -31,7 +31,11 @@ workflows:
         #     ("The train version '1.02' is closed for new build submissions").
         #     1.02 는 그대로 출시하고, allowNavigation(결제창을 앱 안에서 열기)이
         #     들어간 이 빌드를 1.03 으로 낸다.
-        MARKETING_VERSION: "1.03"
+        #
+        #   🆕 2026-11-16: 1.04 — 결제 내비게이션(TaamPayNav 플러그인 · @capacitor/app).
+        #     카카오페이 등 결제가 브라우저로 새던 것을 앱 안에서 끝낸다. 1.03 의 기차가
+        #     닫혀 있어도 올라가도록 올린다 (아직 1.03 이 심사 전이어도 더 높은 번호는 받는다).
+        MARKETING_VERSION: "1.04"
       node: 22
       xcode: latest
 
@@ -56,6 +60,9 @@ workflows:
           - 'codemagic.yaml'
           - 'capacitor.config.json'
           - 'assets/**'
+          - 'native/ios/**'              # 🆕 2026-11-16 결제 내비게이션 플러그인(Swift)
+          - 'scripts/ios_paynav*'
+          - 'www/error.html'             # 🆕 2026-11-16 네이티브 오류 화면(server.errorPath) — 결제 도중 「이전 화면으로」
 
     scripts:
       - name: STEP A — print versions
@@ -286,6 +293,19 @@ workflows:
           set -e
           python3 scripts/ios_push_appdelegate.py
 
+      # 🆕 2026-11-16: 결제를 앱 안에서 끝낸다 (native/ios/TaamPayNavPlugin.swift)
+      #   토스 결제창에서 카카오페이를 고르면 카카오 결제 페이지가 allowNavigation 밖이라
+      #   Safari 로 빠졌고, successUrl 도 Safari(로그인 안 됨)에서 열려 승인이 막혔다.
+      #   플러그인이 결제 흐름(앱이 아닌 페이지에서 출발한 이동)을 앱 WebView 안에 붙잡고,
+      #   결제 앱 스킴은 앱으로(없으면 App Store) 연다. 앱 화면의 외부 링크는 종전대로 Safari.
+      #   ⚠ cap sync 뒤(packageClassList) · 구글 로그인 스텝 뒤(CFBundleURLTypes:0) 여야 한다.
+      - name: 결제 내비게이션 (TaamPayNav 플러그인 · playtaam:// · 결제 앱 스킴)
+        script: |
+          set -e
+          gem list -i xcodeproj >/dev/null 2>&1 || gem install xcodeproj --no-document
+          python3 scripts/ios_paynav.py
+          ruby scripts/ios_paynav_xcodeproj.rb
+
       - name: 네이티브 앱 아이콘 생성 (TAAM — assets/icon.png 1024)
         script: |
           set -e
@@ -372,6 +392,55 @@ workflows:
           fi
           exit 0
 
+      # 🆕 2026-11-16: 결제 내비게이션이 서명된 앱에 「실제로」 들어갔는지 — 빠졌으면 TestFlight 에 올리지 않는다.
+      #   파일만 있고 타깃·목록에서 빠지면 빌드는 멀쩡히 끝나는데 플러그인이 조용히 안 올라간다
+      #   (그러면 카카오페이가 다시 Safari 로 샌다).
+      - name: 결제 내비게이션 포함 확인 (IPA)
+        script: |
+          set +e
+          cd "$CM_BUILD_DIR"
+          IPA=$(ls build/ios/ipa/*.ipa 2>/dev/null | head -1)
+          if [ -z "$IPA" ]; then echo "IPA 없음 — 빌드 실패했을 것"; exit 0; fi
+          rm -rf /tmp/ipapay && mkdir -p /tmp/ipapay
+          unzip -q "$IPA" -d /tmp/ipapay
+          APP=$(ls -d /tmp/ipapay/Payload/*.app 2>/dev/null | head -1)
+          if [ -z "$APP" ]; then echo ".app 을 찾지 못함"; exit 1; fi
+          EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist" 2>/dev/null)
+          FAIL=0
+          if grep -q '"TaamPayNavPlugin"' "$APP/capacitor.config.json"; then echo "✅ packageClassList 에 TaamPayNavPlugin"; else echo "❌ packageClassList 에 TaamPayNavPlugin 없음"; FAIL=1; fi
+          if grep -q '"AppPlugin"' "$APP/capacitor.config.json"; then echo "✅ packageClassList 에 AppPlugin(@capacitor/app)"; else echo "❌ AppPlugin 없음"; FAIL=1; fi
+          if [ -n "$EXE" ] && grep -a -q "TaamPayNavPlugin" "$APP/$EXE"; then echo "✅ 실행 파일에 TaamPayNavPlugin 클래스"; else echo "❌ 실행 파일에 TaamPayNavPlugin 클래스 없음 (exe=$EXE)"; FAIL=1; fi
+          # 2026-11-16 적대 리뷰 S2-IOS-1 — 결제 중 앱 안에 뜬 다른 사이트가 네이티브 플러그인을 못 부르게 하는 문지기
+          if [ -n "$EXE" ] && grep -a -q "TaamBridgeGate" "$APP/$EXE"; then echo "✅ 실행 파일에 TaamBridgeGate(브리지 문지기)"; else echo "❌ 실행 파일에 TaamBridgeGate 없음 (exe=$EXE)"; FAIL=1; fi
+          # 2026-11-16 적대 리뷰 3차 S2-IOS-R2-1 — 결제 페이지 오류 화면의 뒤로가 Safari 로 빠지지 않게 · 취소 오류 무시 · 웹 권한 거름
+          if [ -n "$EXE" ] && grep -a -q "TaamWebViewProxy" "$APP/$EXE"; then echo "✅ 실행 파일에 TaamWebViewProxy(이동 실패 · 웹 권한)"; else echo "❌ 실행 파일에 TaamWebViewProxy 없음 (exe=$EXE)"; FAIL=1; fi
+          if grep -q "pay=1" "$APP/public/error.html" 2>/dev/null; then echo "✅ error.html 결제 안내(?pay=1)"; else echo "❌ error.html 에 결제 안내(?pay=1) 없음 — www 복사 확인"; FAIL=1; fi
+          # 2026-11-20 적대 리뷰 4차 S2R3-IOS-1 · S2R3-IOS-2 — 결제 복귀 주소 실패 화면(결제 확인 다시 시도) · CapacitorCookies 프롬프트 거름
+          if grep -q 'id="rk"' "$APP/public/error.html" 2>/dev/null; then echo "✅ error.html 결제 확인 다시 시도(?pay=1&ret=)"; else echo "❌ error.html 에 결제 확인 다시 시도(rk) 없음 — www 복사 확인"; FAIL=1; fi
+          if [ -n "$EXE" ] && grep -a -q "runJavaScriptTextInputPanelWithPrompt" "$APP/$EXE"; then echo "✅ 실행 파일에 프롬프트 거름(CapacitorCookies 통로)"; else echo "❌ 실행 파일에 프롬프트 거름 없음 (exe=$EXE)"; FAIL=1; fi
+          if /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes" "$APP/Info.plist" | grep -q "playtaam"; then echo "✅ playtaam:// URL 스킴"; else echo "❌ playtaam:// URL 스킴 없음"; FAIL=1; fi
+          if /usr/libexec/PlistBuddy -c "Print :LSApplicationQueriesSchemes" "$APP/Info.plist" | grep -q "kakaotalk"; then echo "✅ LSApplicationQueriesSchemes"; else echo "❌ LSApplicationQueriesSchemes 없음"; FAIL=1; fi
+          exit $FAIL
+
+      # 🆕 2026-11-16: 출시 다음 단계 — 이 워크플로는 TestFlight 까지만 간다(App Store 제출은 사람이).
+      #   그리고 스토어에 나가도 옛 앱(1.03)에는 업데이트 안내가 안 뜬다 — taamCheckAppUpdate 는
+      #   app_config.app_version 의 빌드 번호만 보는데 그 값은 손으로 올려야 한다(적대 리뷰 S2-BUILD-3).
+      #   여기 찍는 번호 = 위 「빌드 버전을 User-Agent 에 새김」의 APP_UA_BUILD 와 같은 식(앱이 읽는 숫자).
+      - name: 출시 다음 단계 (수동 — App Store 제출 · 업데이트 안내 번호)
+        script: |
+          set +e
+          B=$(($BUILD_NUMBER + 1))
+          echo "════ 출시 다음 단계 (iOS $MARKETING_VERSION · 빌드 $B) ════"
+          echo "① TestFlight 에서 확인: 로그인 · 푸시 · 소셜 로그인 · 카카오페이 결제(카카오톡 승인 → 앱 복귀 → 결제 완료)"
+          echo "   · 결제 페이지에서 바깥 링크로 간 뒤 그 페이지가 네이티브 브리지를 못 부르는지(콘솔: TaamPayNav 앱 밖 출처의 브리지 호출을 버림)"
+          echo "   · 결제 페이지에서 연결이 끊기면 「결제 페이지에 연결할 수 없습니다」 → 「이전 화면으로 · 결제 계속」이 Safari 가 아니라 앱 안으로 가는지"
+          echo "   · 카카오톡 승인 뒤 돌아오는 순간 연결을 끊으면(비행기 모드) 「결제 확인을 마치지 못했습니다」 → 연결 후 「결제 확인 다시 시도」로 결제가 완료되는지"
+          echo "② App Store Connect 에서 이 빌드를 제출·출시한다 (이 워크플로는 제출하지 않는다)"
+          echo "③ 스토어에 실제로 출시된 뒤에만 — sql/app_version_force_update.sql 정책(min_build = latest_build = 새 빌드번호):"
+          echo "   update public.app_config set value = jsonb_set(jsonb_set(value, '{ios,min_build}', '$B'::jsonb), '{ios,latest_build}', '$B'::jsonb), updated_at = now() where key = 'app_version';"
+          echo "   (강제 없이 권장만 하려면 latest_build 만 올린다)"
+          exit 0
+
     artifacts:
       - build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log
@@ -420,12 +489,15 @@ workflows:
         # 🆕 2026.08: iOS(MARKETING_VERSION)와 같은 표시 버전을 쓴다.
         #   두 스토어의 버전 표기가 갈리면 "안드로이드는 몇 버전이냐" 를 매번 따로 확인해야 한다.
         #   versionCode 는 아래에서 BUILD_NUMBER 로 계속 올라가므로 Play 업로드에는 지장 없다.
-        MARKETING_VERSION: "1.03"
+        #   🆕 2026-11-16: 1.04 — 결제 내비게이션(TaamPayNav 플러그인 · @capacitor/app). iOS 와 같이 올린다.
+        MARKETING_VERSION: "1.04"
       node: 22
       java: 21          # ⚠ Capacitor 8 안드로이드 = JDK 21 필수 (미지정 시 invalid source release: 21)
 
     # ⚠ keystore 업로드 전엔 실패하므로 자동 트리거 없음 — 준비 후 'Start new build'로 수동 실행.
     #   (안정화되면 위 ios 처럼 triggering 추가 가능)
+    #   ⚠ 2026-11-16: 그래서 main 에 머지해도 결제 내비게이션(1.04)은 안드로이드 회원에게 가지 않는다 —
+    #     이 워크플로를 손으로 돌리고 AAB 를 Play 에 손으로 올린다(맨 끝 「출시 다음 단계」 스텝이 순서·번호를 찍는다).
 
     scripts:
       - name: npm install (prod only)
@@ -483,6 +555,12 @@ workflows:
       #   ⚠ 도메인의 /.well-known/assetlinks.json 과 서명 지문이 맞아야 검증된다.
       #     틀리면 조용히 실패한다(그냥 크롬으로 감) — 오류가 안 뜬다.
       #     확인: adb shell pm get-app-links com.playtaam.app
+      #   🔧 2026-11-16(적대 리뷰 3차 APPLINK-PATHS): 경로를 루트 「/」 하나로 좁힌다(android:path="/").
+      #     종전엔 두 호스트의 모든 경로를 앱이 받았는데 앱은 결제 복귀(/?toss_pay= · /?toss_done=) 밖의 링크를 버렸다 —
+      #     문자·카톡으로 보낸 결제 링크 /pay/?t= 와 /card/ 를 누르면 앱 첫 화면만 열리고 결제 페이지가 사라졌다.
+      #     이제 /pay/ · /card/ · /legal/ … 는 종전(2026-08-29 전)처럼 브라우저에서 열린다. 루트 링크(?invite= · ?ticket=)는
+      #     앱이 받아 index.html 의 _taamRouteAppLink 가 그 주소로 연다. 토스 successUrl·failUrl 과 크롬 「TAAM 앱 열기」
+      #     (intent://taam-app.vercel.app/?toss_done=…)은 모두 「/」 라 그대로 앱으로 온다.
       - name: App Links intent-filter 주입
         script: |
           set -ex
@@ -500,6 +578,7 @@ workflows:
           # 검증 대상에서 뺀다 (2026-09-07). www 링크를 다시 쓰려면 리다이렉트부터 풀어야 한다.
           hosts = ['taam-app.vercel.app', 'playtaam.com']
           data = '\n'.join('                <data android:scheme="https" android:host="%s" />' % h for h in hosts)
+          data += '\n                <data android:path="/" />'   # 루트만 — /pay/ · /card/ 는 브라우저로 (위 머리말)
           filt = ('\n            <intent-filter android:autoVerify="true">\n'
                   '                <action android:name="android.intent.action.VIEW" />\n'
                   '                <category android:name="android.intent.category.DEFAULT" />\n'
@@ -556,6 +635,25 @@ workflows:
           PY
           echo "==== AndroidManifest ===="; cat android/app/src/main/AndroidManifest.xml
           python3 -c "import xml.dom.minidom,sys; xml.dom.minidom.parse('android/app/src/main/AndroidManifest.xml'); print('✅ XML 파싱 OK')"
+
+      # 🆕 2026-11-16: 결제를 앱 안에서 끝낸다 (native/android/TaamPayNavPlugin.java)
+      #   무슨 일이 있었나
+      #     토스 결제창은 앱 안에서 뜨는데(allowNavigation), 카카오페이를 누르면 카카오 결제
+      #     페이지가 allowNavigation 밖이라 Capacitor 가 크롬으로 던졌다. 회원은 카카오톡에서
+      #     결제하고 앱으로 돌아오는데 결제는 크롬에 남아 승인이 안 되고 홀드만 풀렸다.
+      #     크롬으로 가면 successUrl 이 로그인 안 된 크롬에서 열려 「로그인이 필요합니다」.
+      #   무엇이 바뀌나
+      #     · 결제 흐름(앱이 아닌 페이지에서 출발한 이동)은 전부 앱 WebView 안에 머문다
+      #     · intent:// · 결제 앱 스킴은 앱으로 정확히 띄운다(없으면 Play 스토어)
+      #     · 결제 페이지에서만 뒤로 버튼 = WebView 뒤로가기 · 앱 화면의 외부 링크는 종전대로 크롬
+      #     · playtaam:// (결제 앱 → 앱 복귀) · @capacitor/app (appUrlOpen — App Links 복귀)
+      #   ⚠ cap sync 뒤여야 한다(capacitor.plugins.json 확인). 실패하면 빌드를 세운다.
+      - name: 결제 내비게이션 (TaamPayNav 플러그인 · playtaam://)
+        script: |
+          set -e
+          python3 scripts/android_paynav.py
+          grep -n "playtaam\|autoVerify" android/app/src/main/AndroidManifest.xml
+          python3 -c "import xml.dom.minidom; xml.dom.minidom.parse('android/app/src/main/AndroidManifest.xml'); print('✅ XML 파싱 OK')"
 
       # 🆕 2026.08: versionCode 자동 증가 (Play 는 같은 versionCode 재업로드를 거부)
       #   Capacitor 가 생성하는 build.gradle 은 항상 versionCode 1 → 두 번째 업로드부터 실패.
@@ -725,6 +823,67 @@ workflows:
             exit 1
           fi
           echo "✅ AD_ID 권한 없음 — Play 광고 ID 선언 '아니요' 와 일치"
+
+      # 🆕 2026-11-16: 결제 내비게이션이 산출물에 「실제로」 들어갔는지 — 선언이 아니라 결과를 본다.
+      - name: 결제 내비게이션 포함 확인 (APK · 병합 매니페스트)
+        script: |
+          set -e
+          APK=$(find android/app/build/outputs/apk -name '*release*.apk' 2>/dev/null | head -1)
+          if [ -z "$APK" ]; then echo "❌ 릴리스 APK 를 찾지 못함"; exit 1; fi
+          echo "검사 대상: $APK"
+          FAIL=0
+          for C in "Lcom/playtaam/app/TaamPayNavPlugin;" "Lcom/playtaam/app/TaamPayNavPlugin\$PayWebViewClient;" "Lcom/playtaam/app/TaamPayNavPlugin\$PayChromeClient;" "Lcom/capacitorjs/plugins/app/AppPlugin;"; do
+            if unzip -p "$APK" 'classes*.dex' | grep -a -q -F "$C"; then echo "✅ $C"; else echo "❌ $C 없음"; FAIL=1; fi
+          done
+          # 2026-11-16 적대 리뷰 S2-BUILD-2 — 다시 만들어진 앱이 처음 연 결제 복귀 링크를 또 받지 않게(MainActivity 가 부른다)
+          if unzip -p "$APK" 'classes*.dex' | grep -a -q -F "resetStaleLaunchIntent"; then echo "✅ MainActivity 처음 인텐트 정리(resetStaleLaunchIntent)"; else echo "❌ resetStaleLaunchIntent 없음"; FAIL=1; fi
+          # 2026-11-20 적대 리뷰 4차 S2R3-AND-RECREATE — 결제 도중 앱이 다시 만들어지면 앱 안 결제 페이지를 되살린다(MainActivity 가 부른다)
+          for M in savePaymentPage restorePaymentPage; do
+            if unzip -p "$APK" 'classes*.dex' | grep -a -q -F "$M"; then echo "✅ 결제 페이지 저장·되살림($M)"; else echo "❌ $M 없음 — 결제 도중 앱이 내려가면 결제 페이지가 사라진다"; FAIL=1; fi
+          done
+          if unzip -p "$APK" assets/capacitor.plugins.json | grep -q "com.capacitorjs.plugins.app.AppPlugin"; then echo "✅ capacitor.plugins.json 에 AppPlugin"; else echo "❌ capacitor.plugins.json 에 AppPlugin 없음"; FAIL=1; fi
+          if unzip -p "$APK" assets/capacitor.config.json | grep -q '"disableBackButtonHandler": *true'; then echo "✅ 뒤로 버튼 종전 동작(disableBackButtonHandler)"; else echo "❌ disableBackButtonHandler 없음 — 앱 화면에서 뒤로 버튼이 먹통이 된다"; FAIL=1; fi
+          MERGED=$(find android/app/build/intermediates -name AndroidManifest.xml -path '*merged_manifest*release*' 2>/dev/null | head -1)
+          [ -n "$MERGED" ] || MERGED=$(find android/app/build/intermediates -name AndroidManifest.xml -path '*merged_manifest*' 2>/dev/null | head -1)
+          if [ -n "$MERGED" ] && grep -q 'android:scheme="playtaam"' "$MERGED"; then echo "✅ playtaam:// intent-filter ($MERGED)"; else echo "❌ playtaam:// intent-filter 없음"; FAIL=1; fi
+          # 2026-11-16 적대 리뷰 3차 OPEN_TAAM — 푸시 탭(FCM click_action)을 받는 화면 · APPLINK-PATHS — App Links 는 루트만
+          if [ -n "$MERGED" ] && grep -q 'android:name="OPEN_TAAM"' "$MERGED"; then echo "✅ 푸시 탭 OPEN_TAAM intent-filter"; else echo "❌ OPEN_TAAM intent-filter 없음 — 푸시를 눌러도 앱이 안 열린다"; FAIL=1; fi
+          if [ -n "$MERGED" ] && python3 - "$MERGED" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          A = '{http://schemas.android.com/apk/res/android}'
+          ok = False
+          for f in ET.parse(sys.argv[1]).getroot().iter('intent-filter'):
+              if f.get(A + 'autoVerify') != 'true':
+                  continue
+              d = f.findall('data')
+              paths = [x.get(A + 'path') for x in d if x.get(A + 'path') is not None]
+              other = [x for x in d if x.get(A + 'pathPrefix') is not None or x.get(A + 'pathPattern') is not None or x.get(A + 'pathAdvancedPattern') is not None]
+              ok = paths == ['/'] and not other
+          sys.exit(0 if ok else 1)
+          PY
+          then echo "✅ App Links 는 루트(/)만 — /pay/ · /card/ 는 브라우저"; else echo "❌ App Links 경로가 루트 하나가 아니다"; FAIL=1; fi
+          exit $FAIL
+
+      # 🆕 2026-11-16: 출시 다음 단계 — 이 워크플로는 main 머지로 돌지 않고(triggering 없음) Play 에 올리지도 않는다
+      #   (google_play 꺼짐). 카카오페이가 크롬으로 새던 신고는 안드로이드였다 — 이 빌드를 손으로 돌리고 AAB 를
+      #   손으로 올려야 회원에게 간다. 그리고 옛 앱(1.03)에 업데이트 안내를 띄우려면 app_config.app_version 을
+      #   손으로 올린다(적대 리뷰 S2-BUILD-3). 여기 찍는 번호 = versionCode = APP_UA_BUILD(앱이 읽는 숫자).
+      #   ⚠ 1단계(웹·서버 — 크롬으로 빠진 결제를 로그인 없이 마무리)를 먼저 내보낸다 — 1.03 회원은 그것에만 기댄다.
+      - name: 출시 다음 단계 (수동 — Play 업로드 · 업데이트 안내 번호)
+        script: |
+          set +e
+          B=$((1000 + $BUILD_NUMBER))
+          echo "════ 출시 다음 단계 (Android $MARKETING_VERSION · versionCode $B) ════"
+          echo "① 위 「결제 내비게이션 포함 확인」이 전부 ✅ 인지 본다"
+          echo "② APK 로 실기기 확인: 카카오페이 결제(카카오톡 승인 → 앱 복귀 → 결제 완료) · 결제 페이지에서 뒤로 · 앱 화면 외부 링크는 크롬"
+          echo "   · 앱을 뒤로 보낸 채 TAAM 푸시를 눌러 그 화면이 열리는지(OPEN_TAAM) · 결제 링크 문자(/pay/?t=)는 브라우저로 열리는지(App Links 루트만)"
+          echo "   · 카카오톡 승인 뒤 돌아오는 순간 연결을 끊으면(비행기 모드) 「결제 확인을 마치지 못했습니다」 → 연결 후 「결제 확인 다시 시도」로 결제가 완료되는지(일반 오류 화면 「다시 시도」로 떨어지면 안 된다)"
+          echo "   · 결제 도중 「개발자 옵션 → 활동 유지 안함」을 켜고 카카오톡을 다녀와도 결제 페이지가 되살아나 결제가 완료되는지"
+          echo "③ AAB(android/app/build/outputs/bundle/release/*.aab)를 Play Console 에 손으로 올린다 (google_play 자동 게시 꺼짐)"
+          echo "④ Play 에 실제로 출시된 뒤에만 — sql/app_version_force_update.sql 정책(min_build = latest_build = 새 빌드번호):"
+          echo "   update public.app_config set value = jsonb_set(jsonb_set(value, '{android,min_build}', '$B'::jsonb), '{android,latest_build}', '$B'::jsonb), updated_at = now() where key = 'app_version';"
+          echo "   (강제 없이 권장만 하려면 latest_build 만 올린다)"
+          exit 0
 
     artifacts:
       - android/app/build/outputs/**/*.aab

@@ -214,7 +214,14 @@
   //   → 폴백 CDN 으로 한 번 더 시도하고, 그래도 실패하면 사용자에게 알린다.
   function _initSb(){
     if (typeof supabase === 'undefined' || !supabase || !supabase.createClient) return false;
-    window.sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+    // 🔒 2026-11-20(적대 리뷰 4차 S2R3-PIPE-01 · 02) 네이티브 앱은 주소(#access_token= · ?access_token=)로 세션을 받지 않는다.
+    //   supabase-js 기본(detectSessionInUrl · implicit)은 열린 주소에 토큰이 있으면 그 세션으로 갈아 끼운다 — 앱(1.04)이 App Link·푸시
+    //   주소를 그대로 다시 열면서 남이 만든 링크 한 번으로 회원 앱이 그 사람 계정으로 바뀔 수 있었다. 앱의 로그인은 OTP·비밀번호·
+    //   네이티브 소셜(id_token)뿐이라 주소 감지를 쓰지 않는다(웹의 소셜 리다이렉트 복귀만 쓴다 — 웹은 그대로).
+    var _nat = false;
+    try { _nat = !!(window.Capacitor && (typeof window.Capacitor.isNativePlatform === 'function' ? window.Capacitor.isNativePlatform() : (typeof window.Capacitor.getPlatform === 'function' && window.Capacitor.getPlatform() !== 'web'))); } catch(_ne){ _nat = false; }
+    window.sb = _nat ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { detectSessionInUrl: false } })
+                     : supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
     return true;
   }
   function _sbFailNotice(){
@@ -9752,6 +9759,10 @@ var _PMX_ACQ = { READY: '매입 대기', REQUESTED: '매입 요청됨', COMPLETE
 var _PMX_TST = { DONE: '결제 완료', CANCELED: '전액 취소', PARTIAL_CANCELED: '부분 취소', ABORTED: '승인 실패', EXPIRED: '만료', WAITING_FOR_DEPOSIT: '입금 대기', IN_PROGRESS: '진행 중', READY: '준비' };
 var _PMX_FAIL = { seat_lost_refunded: '좌석 만료 — 자동 전액 취소', deposit_short_refunded: '예치금 부족 — 자동 전액 취소',
   seat_lost_refund_failed: '⚠ 좌석 만료 — 자동 취소 실패', deposit_short_refund_failed: '⚠ 예치금 부족 — 자동 취소 실패',
+  // 🆕 2026-11-16(적대 리뷰 1차 S1-MONEY-01 · 02) 카드는 자동 취소했는데 쓴 예치금을 돌려주지 못했다(_dep_failed) · 빠졌는지 모른다(_dep_unknown)
+  seat_lost_dep_failed_refunded: '좌석 만료 — 카드 자동 취소 · ⚠ 예치금 환원 실패', seat_lost_dep_failed_refund_failed: '⚠ 좌석 만료 — 자동 취소 · 예치금 환원 모두 실패',
+  deposit_short_dep_failed_refunded: '예치금 부족 — 카드 자동 취소 · ⚠ 예치금 환원 실패', deposit_short_dep_failed_refund_failed: '⚠ 예치금 부족 — 자동 취소 · 예치금 환원 모두 실패',
+  deposit_short_dep_unknown_refunded: '예치금 변동 — 카드 자동 취소 · ⚠ 예치금 차감 결과 모름', deposit_short_dep_unknown_refund_failed: '⚠ 예치금 변동 — 자동 취소 실패 · 예치금 차감 결과 모름',
   // 🆕 2026-11-13 초대 「예치금 + 카드」(toss-invite-pay) — 확정이 거절돼 카드를 자동 취소한 사유
   invite_closed_refunded: '초대 취소·만료 — 자동 전액 취소', invite_closed_refund_failed: '⚠ 초대 취소·만료 — 자동 취소 실패',
   hold_gone_refunded: '초대 좌석 없음 — 자동 전액 취소', hold_gone_refund_failed: '⚠ 초대 좌석 없음 — 자동 취소 실패',
@@ -9858,6 +9869,7 @@ function _pmxCardView(r){
   v.pendingOpen = open;
   if (open > 0.004 && !full) v.state = 'pending';
   if (r.src === 'order' && /refund_failed/.test(r.fail || '')) v.flags.push('⚠ 자동 취소 실패 — 카드 결제는 남았는데 좌석이 없습니다(상점관리자에서 취소 필요)');
+  if (r.src === 'order' && /_dep_(failed|unknown)_/.test(r.fail || '')) v.flags.push('⚠ 쓴 예치금을 자동으로 돌려주지 못했습니다(또는 빠졌는지 모릅니다) — 회원 원장에서 이 주문의 차감 줄을 확인하고 「예치금 부여」로 돌려주세요');
   if (v.liveOld) v.flags.push('토스 정보가 앱 처리보다 먼저 읽은 것입니다 — 「이 결제 토스 새로고침」으로 지금 상태를 보세요');
   if (liveOk && tc != null) {
     var extra = tc - app - (pend - open);
@@ -10681,11 +10693,21 @@ function _tossAmountSane(cur, amt, ord){
 //   MID 설정 문제가 아니라 호출 옵션이 빠진 것이었다.
 //
 //   ⚠ 원화에는 켜지 않는다. 켜면 국내 카드로 결제할 수 없게 된다.
+//   🆕 2026-11-16 card.appScheme = 'playtaam://' — ISP/페이북 등 결제 앱이 결제 뒤 **우리 앱으로** 돌아오게 한다(토스 SDK v2 CardPaymentRequest.card.appScheme).
+//     결제 내비게이션 플러그인(TaamPayNav · 앱 1.04 · playtaam:// 스킴 등록)이 있는 앱에서만 싣는다 — 옛 앱·웹에는 그 스킴이 없어
+//     결제 앱이 열 곳 없는 주소로 돌아가려 한다. 모든 카드 결제창(티켓 부족분 · 원화 재주문 · 초대 · 패키지 · 예치금 충전)이 이 함수를 쓴다.
+function _tossHasPayNav(){
+  try { return _tossIsNative() && !!(window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.TaamPayNav); } catch(_e){ return false; }
+}
 function _tossCardOpts(cur){
+  var o;
   if (String(cur) !== 'KRW') {
-    return { flowMode: 'DEFAULT', useCardPoint: false, useInternationalCardOnly: true };
+    o = { flowMode: 'DEFAULT', useCardPoint: false, useInternationalCardOnly: true };
+  } else {
+    o = { useEscrow: false, flowMode: 'DEFAULT', useCardPoint: false, useAppCardOnly: false };
   }
-  return { useEscrow: false, flowMode: 'DEFAULT', useCardPoint: false, useAppCardOnly: false };
+  if (_tossHasPayNav()) o.appScheme = 'playtaam://';
+  return o;
 }
 async function _tossPaymentsCtx(currency){
   var res = await window.sb.auth.getUser();
@@ -10801,7 +10823,7 @@ function _tossRestoreViewport(){
 // ── 결제창 왕복 표시 ──
 //   PWA(standalone)에서는 결제창→복귀 시 앱이 reload 되어 window 변수가 날아가므로
 //   reload 를 견디는 sessionStorage 에도 표시. 취소-닫기(파라미터 없는 복귀)까지 커버.
-function _tossMarkTrip(orderId){
+function _tossMarkTrip(orderId, uid){
   window._tossPending = true;
   try {
     sessionStorage.setItem('toss_trip', '1');
@@ -10814,6 +10836,208 @@ function _tossMarkTrip(orderId){
     else sessionStorage.removeItem('toss_trip_order');
     sessionStorage.setItem('toss_trip_at', String(Date.now()));
   } catch(_e){}
+  // 🆕 2026-11-16 티켓 부족분 카드 결제(taamtkt_)는 localStorage 에도 남긴다 — 위 sessionStorage 표시는 복귀 3.5초 뒤 뷰포트 복원이 지우고,
+  //   카카오페이처럼 결제가 다른 앱·크롬으로 빠지는 동안 안드로이드가 앱을 내리면(메모리) sessionStorage 째로 사라진다.
+  //   돌아왔을 때 「아직 결제 중인 주문」을 알아야 좌석을 섣불리 풀지 않는다(_tossRecoverTrip · _tkCardWait*).
+  //   🔧 2026-11-16(적대 리뷰 D2) 결제가 다른 앱·브라우저로 갈라질 수 있는 기기에서만 — PC(결제창이 이 화면 위에 뜬다)·휴대폰 브라우저 탭(한 브라우저 안에서 끝난다)은 종전대로
+  try {
+    if (orderId && /^taamtkt_/.test(String(orderId)) && _tkCardSplitPossible()) _tkCardTripSet(String(orderId), uid);
+    else if (orderId) _tkCardTripClear();   // 다른 결제(패키지·초대)를 새로 시작했다 — 앞 티켓 결제의 기억은 낡았다(크롬에서 마치면 서버가 그대로 승인한다)
+  } catch(_te){}
+}
+// 🆕 2026-11-16(적대 리뷰 D2) 결제가 이 화면 밖(크롬·사파리)으로 갈라질 수 있나 — 네이티브 앱, 또는 홈 화면에 설치한 웹앱(휴대폰).
+//   PC 는 토스 결제창이 이 화면 위에 뜨고, 휴대폰 브라우저 탭은 카카오톡 승인 뒤 같은 탭으로 돌아와 successUrl 이 그 탭(로그인 상태)에서 열린다 — 갈라질 일이 없다.
+function _tkCardSplitPossible(){
+  try {
+    // 🔧 2026-11-16(적대 리뷰 S2-BUILD-1) 결제 내비게이션이 있는 앱(1.04 · TaamPayNav)은 결제가 처음부터 끝까지 앱 안 WebView 에서 돈다 —
+    //   failUrl·뒤로가기 복귀는 그 시도의 끝이다(다른 브라우저에 successUrl 이 갈 일이 없다). 「크롬으로 돌아가 마무리」 안내·12분 홀드 대기·
+    //   재결제 막기를 하지 않고 종전(취소 안내 · 좌석 반납)대로. 플러그인이 없는 옛 앱(1.03)만 갈라질 수 있다로 본다.
+    try { if (_tossHasPayNav()) return false; } catch(_p){}
+    if (_tossIsNative()) return true;
+    if (_tossUaKind() === 'other') return false;
+    var sa = false;
+    try { sa = !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches); } catch(_m){}
+    try { if (window.navigator && window.navigator.standalone === true) sa = true; } catch(_n){}
+    return sa;
+  } catch(_e){ return false; }
+}
+// 🆕 2026-11-16 티켓 카드 결제 왕복 기억 — {oid, at, uid} · 15분이 지나면 버린다(토스 인증은 약 10분이면 끝난다)
+//   🔧 2026-11-16(적대 리뷰 1차 S1-RG-02 · S1-SPLIT-03) 계정을 적는다 — 이 기억은 localStorage 라 로그아웃을 넘고 기기의 모든 계정이 본다.
+//     다른 계정이 15분 안에 로그인하면 남의 주문으로 「결제를 마무리해 주세요」를 띄우고 그 계정의 결제·좌석 반납을 12분 막았다.
+//     읽는 쪽(_tkCardTripMine)은 지금 로그인한 계정의 기억만 쓰고, 로그아웃·강제 로그아웃·탈퇴는 지운다(_tkCardTripWipe).
+var TK_CARD_TRIP_KEY = 'taam_tkt_trip';
+var TK_CARD_WAIT_MS = 12 * 60 * 1000;   // 이 안의 미결제(pending) 주문은 「다른 앱·브라우저에서 결제 중일 수 있다」로 본다 — 서버도 주문 12분까지 홀드를 지킨다
+var TK_CARD_HOLD_CAP_MS = 30 * 60 * 1000;   // 🆕 2026-11-16(적대 리뷰 1차 S1-SPLIT-05 · HK-03) 서버가 카드 결제 중 홀드를 지키는 절대 상한(홀드 시각 + 30분 — 20261116_card_hold_keep.sql C 판 · 종전 20분)
+//   🔧 2026-11-21(출시 검토 REL1-COMBO-01) 슈퍼어드민 안내 셋(판매 재개 · 일정 삭제 · 「지금 결제 중」 띠)의 「카드 결제 중이면 최대 N분」도 이 값에서 센다 — 종전 20분 글자가 줄마다의 「최대 HH:MM」(30분)과 어긋났다
+// 🆕 2026-11-21(적대 리뷰 3차 S1R3-SEC-02) 결제창마다 무작위 복귀 토큰(16진 32자 · 128비트) — toss-order 는 해시만 적고, successUrl 에 실려 크롬의 결제 완료 화면이 toss-return 에 보낸다.
+//   남이 자기 카드로 이 주문의 결제창을 열어도 이 토큰은 모른다(로그인 없는 승인은 토큰이 맞을 때만). 만들지 못하면 ''(옛 판과 같다 — 토큰 없이 종전대로)
+function _tkCardNewRt(){
+  try {
+    var c = window.crypto || window.msCrypto;
+    if (!c || typeof c.getRandomValues !== 'function') return '';
+    var a = new Uint8Array(16); c.getRandomValues(a);
+    return Array.prototype.map.call(a, function(b){ return ('0' + b.toString(16)).slice(-2); }).join('');
+  } catch(_e){ return ''; }
+}
+// 🆕 2026-11-21(적대 리뷰 3차 S1R3-SPLIT-04) 주문별 기기 시계 − 서버 시계(ms) — 서버가 적은 시각(주문 · 표시 · 거절)을 기기 시계로 옮겨 홀드 지킴 끝을 센다.
+//   toss-order 가 주는 serverNow(새 판)와 그 호출의 기기 시각 가운데로 잰다. 기기 시계가 몇 분 틀린 회원에게 서버가 지키는 좌석을 「끝났다」로 보고 앱이 스스로 풀던 것.
+var TK_ORDER_CLOCK_KEY = 'taam_tkt_oclock';
+function _tkOrderClockSet(oid, rec){
+  try {
+    if (!oid || !rec) return;
+    var m = JSON.parse(localStorage.getItem(TK_ORDER_CLOCK_KEY) || '{}') || {};
+    m[String(oid)] = rec;
+    var ks = Object.keys(m).filter(function(k){ return m[k] && Date.now() - Number(m[k].dev || 0) < 3 * 3600 * 1000; });
+    ks.sort(function(a, b){ return Number(m[b].dev || 0) - Number(m[a].dev || 0); });
+    var o = {}; ks.slice(0, 12).forEach(function(k){ o[k] = m[k]; });
+    localStorage.setItem(TK_ORDER_CLOCK_KEY, JSON.stringify(o));
+  } catch(_e){}
+}
+// toss-order 응답을 받은 때 — {off}(serverNow 가 있으면) 또는 {dev}(옛 판 — 나중에 주문의 created_at 과 견준다)
+function _tkOrderClockNote(ord, t0){
+  try {
+    if (!ord || !ord.ok || !ord.orderId) return;
+    var t1 = Date.now(), mid = Math.round((Number(t0 || t1) + t1) / 2);
+    var sn = Date.parse(ord.serverNow || '');
+    _tkOrderClockSet(ord.orderId, isFinite(sn) && sn > 0 ? { off: mid - sn, dev: t1 } : { off: null, dev: t1 });
+  } catch(_e){}
+}
+// 기기 − 서버(ms) · 모르면 null. createdSrvMs = 그 주문의 서버 created_at(옛 toss-order 처럼 serverNow 가 없을 때 주문 때 기기 시각과 견준다)
+function _tkOrderOff(oid, createdSrvMs){
+  try {
+    var m = JSON.parse(localStorage.getItem(TK_ORDER_CLOCK_KEY) || '{}') || {};
+    var r = m[String(oid)];
+    if (r && isFinite(Number(r.off)) && r.off !== null && r.off !== undefined) return Number(r.off);
+    if (r && Number(r.dev) > 0 && createdSrvMs > 0) return Number(r.dev) - createdSrvMs;
+    var v = _tkCardTripGet();
+    if (v && v.oid === String(oid) && createdSrvMs > 0) return v.at - createdSrvMs;   // 결제창을 연 때(기기) ≈ 주문 시각(서버)
+  } catch(_e){}
+  return null;
+}
+// 서버 규칙(taam_expire_seat_holds C 판)대로 이 주문이 홀드를 지키는 끝 — 기기 시각 · {end, trusted} · 지키지 않으면 null
+//   미결제(표시 없음) = 주문 시각 + 12분 · 처리 표시(unknown:* — 승인 요청 나감 · 처리 중) = 표시를 단 때(updated_at) + 12분 · 크롬 승인 거절(failed · refused_at) = 거절한 때 + 12분
+//   o = payment_orders 줄(order_id · status · fail_reason · created_at · updated_at · metadata) 또는 _tkCardRow 의 같은 모양({st, fr, ca, ua, refused})
+function _tkOrderKeepEndDev(o){
+  try {
+    if (!o) return null;
+    var st = String(o.status != null ? o.status : (o.st || '')), fr = String((o.fail_reason != null ? o.fail_reason : o.fr) || '');
+    var md = (o.metadata && typeof o.metadata === 'object') ? o.metadata : {};
+    var refused = !!(md.refused_at || o.refused);
+    var ca = Date.parse(o.created_at || o.ca || '') || 0, ua = Date.parse(o.updated_at || o.ua || '') || 0;
+    var ref = 0;
+    if (st === 'pending' && !fr) ref = ca;
+    else if ((st === 'pending' || st === 'paid') && /^unknown:/.test(fr)) ref = ua || ca;
+    else if (st === 'failed' && refused) ref = ua || ca;
+    if (!ref) return null;
+    var off = _tkOrderOff(o.order_id || o.oid || '', ca);
+    return { end: ref + (off === null ? 0 : off) + TK_CARD_WAIT_MS, trusted: off !== null };
+  } catch(_e){ return null; }
+}
+function _tkCardTripSet(oid, uid){
+  var at = Date.now();
+  try { localStorage.setItem(TK_CARD_TRIP_KEY, JSON.stringify({ oid: String(oid), at: at, uid: uid ? String(uid) : '' })); } catch(_e){}
+  if (uid) return;
+  // 계정을 모르고 불렸다(옛 호출) — 세션에서 채운다(같은 기억일 때만)
+  try {
+    if (window.sb && window.sb.auth && typeof window.sb.auth.getSession === 'function') {
+      window.sb.auth.getSession().then(function(r){
+        var u = r && r.data && r.data.session && r.data.session.user;
+        if (!u) return;
+        var v = _tkCardTripGet();
+        if (v && v.oid === String(oid) && v.at === at && !v.uid) localStorage.setItem(TK_CARD_TRIP_KEY, JSON.stringify({ oid: v.oid, at: v.at, uid: String(u.id) }));
+      }).catch(function(){});
+    }
+  } catch(_e2){}
+}
+function _tkCardTripGet(){
+  try {
+    var v = JSON.parse(localStorage.getItem(TK_CARD_TRIP_KEY) || 'null');
+    if (!v || !/^taamtkt_/.test(String(v.oid || '')) || !(Number(v.at) > 0)) return null;
+    if (Date.now() - Number(v.at) > 15 * 60 * 1000 || Date.now() - Number(v.at) < -60000) { localStorage.removeItem(TK_CARD_TRIP_KEY); return null; }
+    return { oid: String(v.oid), at: Number(v.at), uid: String(v.uid || '') };
+  } catch(_e){ return null; }
+}
+// 지금 로그인한 계정 id — 세션(기기에 저장된 것)으로만 본다 · 없으면 ''
+async function _tkCardSessUid(){
+  try {
+    if (!window.sb || !window.sb.auth) return '';
+    if (typeof window.sb.auth.getSession === 'function') {
+      var g = await window.sb.auth.getSession();
+      var ss = g && g.data && g.data.session;
+      if (!ss) return '';   // 세션이 없다 = 로그인 전(로그아웃 · 강제 로그아웃)
+      if (ss.user && ss.user.id) return String(ss.user.id);
+    }
+    var r = await window.sb.auth.getUser();
+    return (r && r.data && r.data.user) ? String(r.data.user.id || '') : '';
+  } catch(_e){ return ''; }
+}
+// 🆕 2026-11-16(S1-RG-02) 이 기억이 지금 로그인한 계정 것인가 — 계정이 적혀 있으면 같아야 하고, 로그인 전이면 아니다.
+//   계정이 안 적힌 옛 기억은 주문을 읽어 가린다(남의 주문은 RLS 로 안 보인다 → 'none' → 내 것이 아니다)
+function _tkCardTripMine(v, uid){
+  if (!v || !uid) return false;
+  return !v.uid || v.uid === String(uid);
+}
+// 로그아웃·강제 로그아웃·탈퇴 — 결제 왕복 기억과 대기 시트를 지운다(다음 계정에 남지 않게)
+function _tkCardTripWipe(){
+  try { localStorage.removeItem(TK_CARD_TRIP_KEY); } catch(_e){}
+  try { localStorage.removeItem(TK_CARD_APPR_KEY); } catch(_ea){}   // 🆕 2026-11-27(R2-S2W-APPRLOST-01) 승인 결과를 기다리는 주문 기억도
+  try { if (typeof _tkCardWaitStop === 'function') _tkCardWaitStop(); } catch(_e2){}
+}
+window._tkCardTripWipe = _tkCardTripWipe;
+function _tkCardTripClear(oid){
+  try {
+    if (oid) { var v = _tkCardTripGet(); if (v && v.oid !== String(oid)) return; }
+    localStorage.removeItem(TK_CARD_TRIP_KEY);
+  } catch(_e){}
+}
+// 🆕 2026-11-27(출시 검토 2차 R2-S2W-APPRLOST-01 · R2-APP-02 · R2-COMBO-APPR-01) 승인 결과를 기다리는 티켓 카드 주문 기억 — {oid, uid, pk, amt, rt, hold, end, at}
+//   승인 요청이 나갔는데 결과가 애매한 주문(pending + unknown:*)·처리 중(paid + unknown:*)이 있는 동안 남긴다(localStorage — 페이지를 옮겨도 · 앱이 다시 만들어져도).
+//   종전엔 이 상태가 메모리의 대기 시트(_tkCardWait)뿐이라, 앱 1.04(결제가 갈라지지 않아 결제 왕복 기억 taam_tkt_trip 을 안 남긴다)에서 푸시 탭 · 안드로이드의 앱 다시 만들기로
+//   페이지가 새로 뜨면 지킴이 사라졌다 — 부팅 복구가 홀드를 다시 물고, 상세를 닫거나 다른 회차를 결제하면 그 좌석이 반납돼, 뒤늦게 승인되면 좌석 상실·자동 취소(매진 회차면 전 회원 취소표 푸시).
+//   · 결제키(pk)는 이 화면이 승인을 직접 요청한 결제일 때만 — 대기 시트가 같은 결제키로 승인을 다시 요청한다(같은 멱등 키 · 두 번 청구되지 않는다 · 회원은 자기 주문의 결제키를 읽을 수 있다)
+//   · end = 서버가 그 좌석을 지키는 끝(기기 시각) — 그 뒤로는 지키지 않는다(서버도 푼다) · 홀드 시각 + 30분을 넘지 않는다
+//   · 로그아웃·강제 로그아웃·탈퇴는 지운다(_tkCardTripWipe) · 결과가 나면 지운다(_tkCardFinish · _tkCardVerdictAct · _tossTicketPaidUi)
+var TK_CARD_APPR_KEY = 'taam_tkt_appr';
+var TK_CARD_REDRIVE_MS = 25 * 1000;   // 승인 결과가 애매한 결제를 같은 결제키로 다시 요청하는 간격
+function _tkApprGet(){
+  try {
+    var v = JSON.parse(localStorage.getItem(TK_CARD_APPR_KEY) || 'null');
+    if (!v || !/^taamtkt_/.test(String(v.oid || '')) || !(Number(v.at) > 0)) return null;
+    var now = Date.now();
+    if (now - Number(v.at) > TK_CARD_HOLD_CAP_MS + 120000 || now - Number(v.at) < -60000 || (Number(v.end) > 0 && now > Number(v.end) + 120000)) { localStorage.removeItem(TK_CARD_APPR_KEY); return null; }
+    return { oid: String(v.oid), uid: String(v.uid || ''), pk: String(v.pk || ''), amt: Number(v.amt) || 0, rt: String(v.rt || ''), hold: String(v.hold || ''), end: Number(v.end) || 0, at: Number(v.at) };
+  } catch(_e){ return null; }
+}
+function _tkApprSet(oid, o){
+  try {
+    oid = String(oid || ''); o = o || {};
+    if (!/^taamtkt_/.test(oid)) return;
+    var p = _tkApprGet(); if (p && p.oid !== oid) p = null;
+    var rec = { oid: oid, uid: String(o.uid || (p && p.uid) || ''), pk: String(o.pk || (p && p.pk) || ''), amt: Number(o.amt || (p && p.amt) || 0) || 0,
+                rt: String(o.rt || (p && p.rt) || ''), hold: String(o.hold || (p && p.hold) || ''), end: Number(o.end || (p && p.end) || 0) || 0, at: (p && p.at) || Date.now() };
+    if (!/^PAYH-/.test(rec.hold)) rec.hold = '';
+    localStorage.setItem(TK_CARD_APPR_KEY, JSON.stringify(rec));
+    if (!rec.uid) {   // 계정은 세션에서 채운다(부팅 복구가 다른 계정의 기억을 쓰지 않게)
+      _tkCardSessUid().then(function(uid){
+        if (!uid) return;
+        var v = _tkApprGet();
+        if (v && v.oid === oid && !v.uid) { v.uid = uid; localStorage.setItem(TK_CARD_APPR_KEY, JSON.stringify(v)); }
+      }).catch(function(){});
+    }
+  } catch(_e){}
+}
+function _tkApprClear(oid){
+  try { var v = _tkApprGet(); if (oid && v && v.oid !== String(oid)) return; localStorage.removeItem(TK_CARD_APPR_KEY); } catch(_e){}
+}
+// 이 홀드는 승인 결과를 기다리는 주문의 좌석인가(동기 — 상세 닫기 · 다른 회차 결제 · 반납이 바로 묻는다) · 홀드를 모르면 어느 PAYH- 홀드든 지킨다(끝까지만)
+function _tkApprHolds(pid){
+  try {
+    if (!pid || !/^PAYH-/.test(String(pid))) return false;
+    var v = _tkApprGet();
+    if (!v) return false;
+    if (v.end > 0 && Date.now() > v.end + 60000) return false;
+    return !v.hold || v.hold === String(pid);
+  } catch(_e){ return false; }
 }
 function _tossClearTrip(){
   window._tossPending = false;
@@ -10945,16 +11169,19 @@ async function _tossPayTicketShortageInner(shortage, useSavedCard){
 
   // ── 서버에서 주문 생성 (금액은 서버가 정한다) ──
   var ord;
+  var _rt = useSavedCard ? '' : _tkCardNewRt();   // 🆕 2026-11-21(S1R3-SEC-02) 복귀 토큰 — 결제창(successUrl)에만 쓴다
+  var _ordAt0 = Date.now();
   try {
     var _r = await window.sb.functions.invoke('toss-order', {
       // 🆕 결제하기 시점에 잡아둔 홀드를 함께 넘긴다.
       //   서버는 이 홀드가 본인 것이면 좌석 재검증을 건너뛴다 (자기 홀드 때문에
       //   "매진"으로 잘못 거절되는 것을 막는다).
       body: { ticketId: String(t.id), pax: pax, currency: _reqCur,
-              holdPurchaseId: window._tkSeatHoldId || null }
+              holdPurchaseId: window._tkSeatHoldId || null, returnToken: _rt || undefined }
     });
     if (_r && _r.error) throw _r.error;
     ord = _r && _r.data;
+    _tkOrderClockNote(ord, _ordAt0);   // 🆕 2026-11-21(S1R3-SPLIT-04) 이 주문의 기기 − 서버 시계
   } catch(e){
     console.warn('[toss-order] 호출 실패:', e);
     // 🆕 잡아둔 좌석을 즉시 반납한다. 안 그러면 5분간 좌석이 묶여
@@ -10969,16 +11196,40 @@ async function _tossPayTicketShortageInner(shortage, useSavedCard){
   if (ord && !ord.ok && ord.error === 'currency_not_open' && _reqCur !== 'KRW') {
     console.warn('[toss-order] ' + _reqCur + ' 미오픈 — KRW 로 폴백');
     try {
+      var _ordAt1 = Date.now();
       var _r2 = await window.sb.functions.invoke('toss-order', {
         body: { ticketId: String(t.id), pax: pax, currency: 'KRW',
-                holdPurchaseId: window._tkSeatHoldId || null }
+                holdPurchaseId: window._tkSeatHoldId || null, returnToken: _rt || undefined }
       });
-      if (_r2 && !_r2.error && _r2.data) ord = _r2.data;
+      if (_r2 && !_r2.error && _r2.data) { ord = _r2.data; _tkOrderClockNote(ord, _ordAt1); }
     } catch(_fe){ console.warn('[toss-order] KRW 폴백 실패:', _fe); }
   }
 
   if (!ord || !ord.ok) {
     var _c = (ord && ord.error) || 'unknown';
+    // 🆕 2026-11-21(적대 리뷰 3차 S1R3-MONEY-01) 같은 좌석(또는 회차)의 앞 카드 결제가 아직 끝나지 않았다 — 서버가 새 주문을 막았다(두 번 청구 방지).
+    //   좌석은 반납하지 않는다(앞 결제가 그 좌석으로 확정될 수 있다). 앞 결제가 승인됐으면 그 결과를 확인해 마무리한다(오래 멈췄으면 서버가 이어받는다)
+    if (_c === 'payment_pending' || _c === 'order_lookup_failed') {
+      var _SP = _tossRetStr();
+      if (_c === 'payment_pending') showToast('⏳', _SP.pend_t, _SP.pend_m, { raw: true });
+      else showToast('⚠', '결제 준비 실패', '잠시 후 다시 시도해주세요');
+      console.warn('[toss-order] 막힘(좌석 그대로):', _c, ord && ord.pendingOrderId);
+      if (_c === 'payment_pending' && ord && /^taamtkt_/.test(String(ord.pendingOrderId || ''))) {
+        try {
+          var _pst = await _tkCardOrderStatus(ord.pendingOrderId);
+          if (_pst === 'paid' || _pst === 'processing' || _pst === 'canceled' || _pst === 'refund_wait') await _tkCardStatusAct(ord.pendingOrderId, _pst);
+          // 🆕 2026-11-21(출시 검토 R1-APP-01) 앞 결제의 승인을 기다린다(pending + 표시 · 서버가 결과를 모름) — 대기 시트로 그 좌석을 지키고 결과를 자동으로 본다.
+          //   종전엔 토스트만 띄우고 끝나 아무것도 좌석을 지키지 않았다(상세를 닫으면 반납 → 뒤늦은 승인이 좌석 상실 · 매진 회차면 전 회원 취소표 푸시)
+          else if (_pst === 'pending' && _tkCardApproving(ord.pendingOrderId)) _tkCardWaitArm(ord.pendingOrderId);
+        } catch(_pe){}
+      }
+      return;
+    }
+    // 🆕 2026-11-21(S1R3-MONEY-01) 멈춰 있던 앞 결제를 서버가 이어받아 이 회차를 확정했다 — 새로 결제하지 않는다
+    if (_c === 'already_paid') {
+      try { await _tkCardFinish(String((ord && ord.pendingOrderId) || ''), 'paid'); } catch(_ae){}
+      return;
+    }
     var _msg = {
       sold_out:          '죄송합니다 — 남은 좌석이 없습니다',
       not_enough_seats:  '남은 좌석 ' + (ord && ord.left) + '석입니다. 인원을 줄여 다시 시도해주세요',
@@ -11036,22 +11287,30 @@ async function _tossPayTicketShortageInner(shortage, useSavedCard){
       }
       var ctx = await _tossPaymentsCtx(_cur); if(!ctx) return;
       var oid = ord.orderId;
-      _tossMarkTrip(oid);   // 결제창 왕복 표시 + 어느 주문인지 (복귀 시 결과 확인용)
+      _tossMarkTrip(oid, ctx.user && ctx.user.id);   // 결제창 왕복 표시 + 어느 주문인지 (복귀 시 결과 확인용) · 🔧 2026-11-16 계정도(S1-RG-02)
+      window._tkCardWindowAt = Date.now();   // 🆕 2026-11-16 PC 는 결제창이 이 화면 위에 뜬다(주소가 안 바뀐다) — 그동안 탭을 오가도 「결제 안 됨」으로 단정하지 않게
       await ctx.pay.requestPayment({
         method: 'CARD',
         amount: { currency: ctx.currency, value: amt },
         orderId: oid,
         orderName: orderName,
-        successUrl: location.origin + '/?toss_pay=success',
+        successUrl: location.origin + '/?toss_pay=success' + (_rt ? '&rt=' + _rt : ''),   // 🆕 2026-11-21(S1R3-SEC-02) 복귀 토큰 — 토스는 그 뒤에 paymentKey · orderId · amount 를 붙인다
         failUrl: location.origin + '/?toss_pay=fail',
         customerEmail: ctx.user.email || undefined,
         customerName: (typeof _currentUserName !== 'undefined' && _currentUserName) || undefined,
         card: _tossCardOpts(ctx.currency)
       });
+      window._tkCardWindowAt = 0;
       _tossRestoreViewport();
     } catch(e){
+      window._tkCardWindowAt = 0;
       _tossRestoreViewport();   // 취소/오류로 닫혀도 화면 배치 복원
-      if (e && e.code === 'USER_CANCEL') return;
+      // 🔧 2026-11-16(적대 리뷰 2차 S1R2-NORM-01 · SPLIT-D) 결제창 요청이 거절되면(어떤 코드든) 이 결제는 시작도 안 됐다 —
+      //   갈라질 수 있는 기기(앱·설치 웹앱)는 결제창이 페이지 이동이라, 거절이 돌아왔다는 것은 창이 열리지 않았다는 뜻이다.
+      //   종전엔 USER_CANCEL 만 기억을 지워, 「결제창 오류」 뒤 다음 탭 전환·부팅이 시작도 안 한 결제로 「크롬에서 마무리해 주세요」 시트를 띄우고
+      //   12분 동안 좌석 반납·다른 결제를 막았다. 아래 원화 재주문 갈래가 창을 다시 열면 그때 새 주문으로 다시 남긴다
+      try { _tkCardTripClear(oid); } catch(_tc){}
+      if (e && e.code === 'USER_CANCEL') return;   // 🔧 2026-11-16(D2) 결제창을 닫았다 — 이 결제는 끝났다
 
       // ── 🆕 2026.08: 토스가 통화를 거부하면("잘못된 통화 값입니다") 결제가 통째로 막힌다 ──
       //   해외 MID 가 아직 그 통화로 열려 있지 않을 때 나는데, 회원 입장에서는
@@ -11063,11 +11322,13 @@ async function _tossPayTicketShortageInner(shortage, useSavedCard){
       if (_cur !== 'KRW' && /통화|currency/i.test(_emsg)) {
         console.warn('[toss] ' + _cur + ' 통화 거부 — KRW 로 재주문:', _emsg);
         try {
+          var _ordAtK = Date.now();
           var _rk = await window.sb.functions.invoke('toss-order', {
             body: { ticketId: String(t.id), pax: pax, currency: 'KRW',
-                    holdPurchaseId: window._tkSeatHoldId || null }
+                    holdPurchaseId: window._tkSeatHoldId || null, returnToken: _rt || undefined }
           });
           var _ok = (_rk && !_rk.error && _rk.data) || null;
+          _tkOrderClockNote(_ok, _ordAtK);
           // 🔧 2026.08-28: 서버가 정말 원화로 바꿔줬는지 확인하고 연다.
           //   여기서 통화를 'KRW' 로 못 박고 _ok.amount 를 그대로 쓰던 것이 ₩892 사고였다.
           //   toss-order 는 profiles.currency 를 클라이언트 요청보다 우선한다(통화
@@ -11087,13 +11348,13 @@ async function _tossPayTicketShortageInner(shortage, useSavedCard){
               && _tossAmountSane('KRW', _okAmt, _ok)) {
             var _ctx2 = await _tossPaymentsCtx('KRW');
             if (_ctx2) {
-              _tossMarkTrip(_ok.orderId);
+              _tossMarkTrip(_ok.orderId, _ctx2.user && _ctx2.user.id);
               await _ctx2.pay.requestPayment({
                 method: 'CARD',
                 amount: { currency: 'KRW', value: _okAmt },
                 orderId: _ok.orderId,
                 orderName: orderName,
-                successUrl: location.origin + '/?toss_pay=success',
+                successUrl: location.origin + '/?toss_pay=success' + (_rt ? '&rt=' + _rt : ''),
                 failUrl: location.origin + '/?toss_pay=fail',
                 customerEmail: _ctx2.user.email || undefined,
                 customerName: (typeof _currentUserName !== 'undefined' && _currentUserName) || undefined,
@@ -11107,6 +11368,8 @@ async function _tossPayTicketShortageInner(shortage, useSavedCard){
           console.warn('[toss] KRW 재주문 거절:', _ok && _ok.error);
         } catch(_re2){
           _tossRestoreViewport();
+          // 🔧 2026-11-16(S1R2-NORM-01 · SPLIT-D) 원화 재주문의 결제창 요청도 어떤 거절이든 시작도 안 된 결제다 — 그 주문의 기억을 지운다
+          try { _tkCardTripClear((_ok && _ok.orderId) ? _ok.orderId : undefined); } catch(_tc2){}
           if (_re2 && _re2.code === 'USER_CANCEL') return;
           console.warn('[toss] KRW 재시도 실패:', _re2);
         }
@@ -11239,15 +11502,101 @@ function showDepositShortageGuide(shortage){
     + '</div>';
   document.body.appendChild(el);
 }
+// 🆕 2026-11-16 같은 결제키로 승인 확인을 동시에 두 번 돌리지 않는다 — 로드 때 한 번 + 앱 링크 복귀(appUrlOpen) + 「다시 확인」 연타가 겹칠 수 있다.
+//   (토스는 멱등 키로 두 번 승인하지 않지만, 한쪽이 확정하는 동안 다른 쪽이 「실패」를 보고 엉뚱한 안내를 띄운다)
+window._tossPkBusy = window._tossPkBusy || {};
+function _tossPkTake(pk){
+  pk = String(pk || '');
+  if (!pk) return true;
+  var at = window._tossPkBusy[pk];
+  if (at && Date.now() - at < 120000) return false;   // 2분이 지나면 매달린 호출로 보고 놓아 준다
+  window._tossPkBusy[pk] = Date.now();
+  return true;
+}
+function _tossPkDone(pk){ try { delete window._tossPkBusy[String(pk || '')]; } catch(_e){} }
+// 앱(Capacitor) 안인가 — 아니면 결제 완료 화면이 크롬·사파리(앱 밖)에서 열린 것이다
+function _tossIsNative(){
+  try { return !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()); } catch(_e){ return false; }
+}
+function _tossUaKind(){
+  try {
+    var ua = String(navigator.userAgent || '');
+    if (/Android/i.test(ua)) return 'android';
+    if (/iPhone|iPad|iPod/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'ios';
+  } catch(_e){}
+  return 'other';
+}
+// 리다이렉트 직후에는 세션 복원이 아직 안 끝났을 수 있다 — 최대 5초 기다린다.
+//   저장된 세션이 아예 없으면(크롬 · 로그인 전) 1.5초 만에 「없음」으로 본다 — 결제 완료 화면이 오래 멈춰 있지 않게
+async function _tossWaitUser(){
+  if (!window.sb || !window.sb.auth) return null;
+  var none = 0;
+  for (var i = 0; i < 10; i++) {
+    var hasSess = true;
+    try {
+      if (typeof window.sb.auth.getSession === 'function') {
+        var gs = await window.sb.auth.getSession();
+        hasSess = !!(gs && gs.data && gs.data.session);
+      }
+    } catch(_se){ hasSess = true; }
+    if (hasSess) {
+      none = 0;
+      try { var r = await window.sb.auth.getUser(); var u = r && r.data && r.data.user; if (u) return u; } catch(_e){}
+    } else if (++none >= 3) {
+      return null;
+    }
+    await new Promise(function(res){ setTimeout(res, 500); });
+  }
+  return null;
+}
+
+// 🆕 2026-11-21(적대 리뷰 3차 S1R3-NORM-01) 기기에 저장된 세션의 사용자 — 서버에 묻지 않는다(인증 조회 /auth/v1/user 가 잠깐 실패해도 로그인한 회원인지 안다).
+//   없으면 null(정말 로그인 전 — 크롬의 결제 완료 화면). Edge 함수가 JWT 를 다시 확인하므로 이것을 신원으로 쓰지는 않는다 — 「로그인 없는 화면」으로 갈지만 가른다
+async function _tossStoredSessUser(){
+  try {
+    if (!window.sb || !window.sb.auth || typeof window.sb.auth.getSession !== 'function') return null;
+    var g = await window.sb.auth.getSession();
+    var ss = g && g.data && g.data.session;
+    return (ss && ss.user && ss.user.id) ? ss.user : null;
+  } catch(_e){ return null; }
+}
+// 🆕 2026-11-21(적대 리뷰 3차 S1R3-SPLIT-01) 결제 완료 복귀를 끝낼 때까지 sessionStorage 에 둔다 — 그 사이 페이지가 다시 그려져도(옛 로그인의 「로그인이 필요합니다」 새로고침 ·
+//   뷰포트 복원 새로고침) 이어서 승인을 마친다(주소의 결제키는 이미 지웠다). 결과가 났거나 15분이 지나면 버린다 · 같은 복귀를 3번까지만 다시 잇는다
+var TOSS_RET_PEND_KEY = 'taam_tossret_pend';
+function _tossRetPendSet(p){ try { sessionStorage.setItem(TOSS_RET_PEND_KEY, JSON.stringify({ pk: String(p.pk || ''), oid: String(p.oid || ''), amt: p.amt || 0, rt: String(p.rt || ''), at: Date.now(), n: Number(p.n || 0) })); } catch(_e){} }
+function _tossRetPendGet(){
+  try {
+    var v = JSON.parse(sessionStorage.getItem(TOSS_RET_PEND_KEY) || 'null');
+    if (!v || !v.pk || !v.oid || !(Date.now() - Number(v.at || 0) < 15 * 60000)) { if (v) sessionStorage.removeItem(TOSS_RET_PEND_KEY); return null; }
+    return v;
+  } catch(_e){ return null; }
+}
+function _tossRetPendClear(pk){ try { var v = _tossRetPendGet(); if (!pk || !v || v.pk === String(pk)) sessionStorage.removeItem(TOSS_RET_PEND_KEY); } catch(_e){} }
+
 // ── 🆕 2026.08: 토스 승인 요청 (Edge Function toss-confirm) ──
 //   토스 V2 는 ① 결제창 인증(브라우저) → ② 서버 승인(시크릿 키) 2단계다.
 //   ②를 호출하지 않으면 회원이 카드 인증을 마쳐도 미승인 건으로 자동 취소된다.
 //   금액은 서버(payment_orders.amount)가 기준이며, 여기서 보내는 amount 는 대조용이다.
-async function _tossConfirmPayment(paymentKey, orderId, amount){
+async function _tossConfirmPayment(paymentKey, orderId, amount, rt){
+  if (!_tossPkTake(paymentKey)) { console.warn('[toss] 같은 결제의 승인 확인이 이미 도는 중 — 건너뜀'); return; }
+  try { return await _tossConfirmPaymentRun(paymentKey, orderId, amount, rt); }
+  finally { _tossPkDone(paymentKey); }
+}
+async function _tossConfirmPaymentRun(paymentKey, orderId, amount, rt){
+  var _ext = !_tossIsNative();   // 🆕 2026-11-16 앱 밖(크롬)에서 열렸을 수 있다 — 카카오페이 등이 크롬으로 빠진 결제
   // 🆕 2026-10-29 패키지 주문(taampkg_)은 새 Edge toss-package-pay 가 승인·확정한다 — 옛 toss-confirm 은 좌석 없이 승인만 하고 끝낸다(DB 가 그 확정을 막는다)
   if (/^taampkg_/.test(String(orderId || ''))) {
     window._tossConfirmRunning = true;
     try {
+      // 🆕 2026-11-16 로그인 없는 브라우저(크롬) — 패키지 확정은 회원 세션이 있어야 한다. 앱에서 마무리하라고 안내한다(승인 안 된 결제는 청구되지 않는다)
+      if (_ext) {
+        _tossRetPaint('checking', { pk: paymentKey, oid: orderId, amt: amount });
+        // 🔧 2026-11-21(적대 리뷰 3차 S1R3-NORM-01) 「로그인 없는 화면」은 기기에 세션이 정말 없을 때만 — 인증 조회가 잠깐 실패해도(세션은 있다) 종전대로 확정 함수로 넘긴다
+        //   (그쪽이 저장된 JWT 로 부르고 애매하면 다시 묻는다 · 끝내 모르면 「확인이 늦어지고 있어요」로 기억해 둔다). 종전엔 그런 웹 회원의 인증까지 마친 결제를 버렸다
+        if (!(await _tossWaitUser()) && !(await _tossStoredSessUser())) { _tossRetPendClear(paymentKey); _tossRetPaint('use_app', { pk: paymentKey, oid: orderId, amt: amount }); return; }
+        _tossRetClose();
+      }
+      _tossRetPendClear(paymentKey);   // 🆕 2026-11-21(S1R3-SPLIT-01) 패키지는 자기 기억(taam_pkg_unresolved)이 있다
       if (typeof _pkConfirmReturn === 'function') return await _pkConfirmReturn(paymentKey, orderId, amount);
       var _pr = await window.sb.functions.invoke('toss-package-pay', { body: { action: 'confirm', orderId: orderId, paymentKey: paymentKey, amount: amount } });
       var _pd = _pr && _pr.data;
@@ -11259,6 +11608,13 @@ async function _tossConfirmPayment(paymentKey, orderId, amount){
   if (/^taaminv_/.test(String(orderId || ''))) {
     window._tossConfirmRunning = true;
     try {
+      if (_ext) {   // 🆕 2026-11-16 패키지와 같다 — 초대 확정도 회원 세션이 있어야 한다
+        _tossRetPaint('checking', { pk: paymentKey, oid: orderId, amt: amount });
+        // 🔧 2026-11-21(S1R3-NORM-01) 패키지와 같다 — 세션이 정말 없을 때만 「앱에서」
+        if (!(await _tossWaitUser()) && !(await _tossStoredSessUser())) { _tossRetPendClear(paymentKey); _tossRetPaint('use_app', { pk: paymentKey, oid: orderId, amt: amount }); return; }
+        _tossRetClose();
+      }
+      _tossRetPendClear(paymentKey);   // 초대는 자기 기억(taam_inv_unresolved)이 있다
       if (typeof _riCardConfirmReturn === 'function') return await _riCardConfirmReturn(paymentKey, orderId, amount);
       var _ir = await window.sb.functions.invoke('toss-invite-pay', { body: { action: 'confirm', orderId: orderId, paymentKey: paymentKey, amount: amount } });
       var _id = _ir && _ir.data;
@@ -11269,70 +11625,441 @@ async function _tossConfirmPayment(paymentKey, orderId, amount){
     } finally { window._tossConfirmRunning = false; }
   }
   window._tossConfirmRunning = true;   // 승인 중에는 뷰포트 가드가 reload 하지 않는다
-  if (!window.sb) { window._tossConfirmRunning = false; return; }
-  if (typeof showToast === 'function') showToast('⏳','결제 확인 중','잠시만 기다려주세요');
-
-  // 리다이렉트 직후에는 세션 복원이 아직 안 끝났을 수 있다 — 최대 5초 대기
-  var u = null;
-  for (var i = 0; i < 10; i++) {
-    try { var r = await window.sb.auth.getUser(); u = r && r.data && r.data.user; } catch(_e){}
-    if (u) break;
-    await new Promise(function(res){ setTimeout(res, 500); });
-  }
-  if (!u) {
-    window._tossConfirmRunning = false;   // 🔧 2026.09.14: 여기서 나가면 뷰포트 가드가 영영 멈춰 있었다
-    showToast('⚠','로그인이 필요합니다','다시 로그인하시면 결제가 자동으로 확인됩니다');
-    return;
-  }
-
   try {
-    var res = await window.sb.functions.invoke('toss-confirm', {
-      body: { paymentKey: paymentKey, orderId: orderId, amount: amount }
-    });
-    if (res && res.error) throw res.error;
-    var d = res && res.data;
+    // 🆕 2026-11-16 결제 결과(successUrl)를 받았다 — 「결과를 모르는 왕복」 기억·결제 대기 안내는 여기서 끝낸다(아래 승인 확인이 결과를 말한다)
+    try { _tkCardTripClear(orderId); _tkCardWaitStop(orderId); } catch(_tc){}
+    // 🆕 2026-11-16 앱 밖이면 세션을 기다리는 동안 「결제 확인 중」 화면을 먼저 덮는다 — 크롬에서는 그 아래가 로그인·초대 화면이다
+    if (_ext) _tossRetPaint('checking', { pk: paymentKey, oid: orderId, amt: amount, rt: rt });
+    else if (typeof showToast === 'function') showToast('⏳','결제 확인 중','잠시만 기다려주세요');
 
-    if (d && d.ok) {
-      // 🔧 2026-10-22 서버가 홀드를 구매로 바꿨다 — 기억한 홀드 id 를 지운다(남기면 같은 회차 재결제가 이미 확정된 행을 「홀드」로 다시 확정하려 든다 · 등록 카드 경로는 이미 지운다)
-      try { window._tkSeatHoldId = null; window._tkSeatHoldPax = 0; } catch(_hc){}
-      // 🆕 카드 결제 = 티켓 직접 구매. 서버가 예치금 차감·좌석 확정까지 끝냈으므로
-      //   여기서는 DB 에서 최신 상태만 다시 읽어 화면에 반영한다 (재구매 없음).
-      showToast('✅', d.already ? '이미 처리된 결제입니다' : '결제 완료',
-        d.already ? '이 결제는 이미 처리되었습니다' : '티켓 구매가 완료되었습니다', { category: 'ticket' });
-      try { if (typeof loadDeposit === 'function') loadDeposit(); } catch(_le){}
-      try { if (typeof loadPurchase === 'function') await loadPurchase(); } catch(_pe){}
-      try { if (typeof ticketHistRender === 'function') ticketHistRender(0); } catch(_re){}
-      try { if (typeof renderTicketList === 'function') renderTicketList(); } catch(_re2){}
-      try { if (typeof _refreshUserGrade === 'function') _refreshUserGrade(); } catch(_ge){}
+    // 리다이렉트 직후에는 세션 복원이 아직 안 끝났을 수 있다 — 최대 5초 대기
+    var u = await _tossWaitUser();
+    if (!u) {
+      // 🆕 2026-11-16 로그인이 없다 — 카카오페이 등이 크롬으로 빠져 결제 완료 화면이 크롬에서 열렸다(크롬은 로그인 전이다).
+      //   종전엔 「로그인이 필요합니다」만 띄우고 끝나 승인이 안 됐다(토스는 약 10분 뒤 결제를 버리고 좌석 홀드는 풀린다).
+      //   크롬에서 로그인하면 단일 기기 규칙으로 앱이 튕기므로 로그인을 시키지 않는다 — 서버(toss-return)가 주문을 다시 보고 주인으로 승인한다.
+      // 🔧 2026-11-21(적대 리뷰 3차 S1R3-NORM-01) 기기에 세션은 있는데 인증 조회만 실패했다(로그인한 웹 회원) — 승인은 같은 서버 길(toss-return · 로그인 없이 된다)로 하되
+      //   「TAAM 앱으로 돌아가」 전체 화면이 아니라 종전 웹 안내(토스트 · 결제 완료 화면 갱신)로 끝낸다
+      var _su = _ext ? await _tossStoredSessUser() : null;
+      if (_su) _tossRetClose();
+      await _tossReturnViaServer(paymentKey, orderId, amount, false, rt, !!_su);
       return;
     }
-
-    var code = (d && d.error) || 'unknown';
-    if (code === 'order_not_found' || code === 'order_forbidden') {
-      // 이 앱이 만든 주문이 아니다 (구버전 캐시·직접 URL 진입 등)
-      showToast('⚠','결제가 반영되지 않았습니다',
-        '주문 정보를 찾을 수 없습니다 — 출금된 금액이 있다면 문의해 주세요');
-    } else if (code === 'seat_lost') {
-      // 결제 중 좌석이 만료돼 구매를 못 했다. 서버가 카드 결제를 취소했다.
-      showToast('⚠', d.refunded ? '좌석이 매진되어 결제가 취소되었습니다' : '좌석이 매진되었습니다',
-        d.refunded ? '결제하신 금액은 전액 환불됩니다' : '결제 취소 처리 중입니다 — 출금 시 문의해 주세요');
-    } else if (code === 'credit_failed') {
-      showToast('⚠','결제는 완료되었습니다',
-        '반영이 지연되고 있어요 — 잠시 후 확인되지 않으면 문의해 주세요');
-    } else if (code === 'amount_mismatch' || code === 'amount_mismatch_toss') {
-      showToast('⚠','금액이 일치하지 않습니다','결제가 취소되었습니다 — 다시 시도해주세요');
-    } else {
-      showToast('⚠','결제 승인 실패',
-        (d && d.reason) || '결제가 완료되지 않았습니다 — 출금된 금액이 있다면 문의해 주세요');
+    if (_ext) {
+      _tossRetClose();
+      if (typeof showToast === 'function') showToast('⏳','결제 확인 중','잠시만 기다려주세요');
     }
-    console.warn('[toss-confirm] 실패:', code, d);
-  } catch(e) {
-    console.warn('[toss-confirm] 예외:', e);
-    showToast('⚠','결제 확인 실패','네트워크 확인 후 마이페이지에서 잔액을 확인해주세요');
+
+    try {
+      // 🔧 2026-11-16(적대 리뷰 S1-RV-01) 승인 결과가 애매하면(같은 결제의 승인이 겹쳐 토스가 「처리 중」 · 5xx · 네트워크) 서버는 주문을 건드리지 않고
+      //   {retry:true} 를 준다 — 같은 결제키로 몇 번 더 부른다(같은 멱등 키라 토스는 한 번만 승인한다 · 앞 호출이 끝나면 「이미」).
+      var res, d, _cfTry = 0;
+      for (;;) {
+        try {
+          res = await window.sb.functions.invoke('toss-confirm', {
+            body: { paymentKey: paymentKey, orderId: orderId, amount: amount }
+          });
+          if (res && res.error) throw res.error;
+        } catch(_ie) {
+          // 🆕 2026-11-27(출시 검토 2차 R2-APP-01) 게이트웨이 5xx · 실행 시간 초과(504·546) · 연결 끊김 = 승인 결과를 모른다(서버는 이미 토스에 승인을 요청했을 수 있다) —
+          //   티켓 결제면 같은 결제키로 몇 번 더 부른다(같은 멱등 키 · 두 번 승인되지 않는다). 401 · 403 은 아래(서버 대리 승인)로
+          //   주문이 이미 승인 결과를 기다리는 중(서버가 표시를 달았다)이면 바로 대기 시트로 좌석을 지킨다(대기가 같은 결제키로 25초마다 다시 요청한다) · 아니면(요청이 서버에 안 닿았을 수 있다) 몇 번 더
+          var _is = (_ie && _ie.context && typeof _ie.context.status === 'number') ? _ie.context.status : 0;
+          if (_is !== 401 && _is !== 403 && /^taamtkt_/.test(String(orderId || ''))) {
+            var _armedT = false;
+            try { _armedT = await _tkCardAmbiguousAct(orderId, paymentKey, amount, rt); } catch(_ta){}
+            if (_armedT) { console.warn('[toss-confirm] 전송 실패 — 승인 결과를 기다리는 주문으로 이어 지킨다:', _is || (_ie && _ie.name)); return; }
+            if (_cfTry < 3) {
+              await new Promise(function(r){ setTimeout(r, [3000, 5000, 8000][_cfTry]); });
+              _cfTry++;
+              continue;
+            }
+          }
+          throw _ie;
+        }
+        d = res && res.data;
+        // 🆕 2026-11-16(재검증 RC-S1-01) processing = 승인은 됐고 다른 호출이 예치금·좌석을 처리하는 중(서버가 약 10초 기다려도 안 끝났다) — 같이 다시 묻는다.
+        //   stale(3분 넘게 결과 없음)은 다시 물어도 소용없다 — 아래에서 「구매 내역 확인 · TAAM 문의」
+        if (d && !d.ok && d.retry && !d.stale && (d.error === 'confirm_retry' || d.error === 'order_update_failed' || d.error === 'processing') && _cfTry < 3) {
+          await new Promise(function(r){ setTimeout(r, [3000, 5000, 8000][_cfTry]); });
+          _cfTry++;
+          continue;
+        }
+        break;
+      }
+
+      if (d && d.ok) {
+        // 🆕 카드 결제 = 티켓 직접 구매. 서버가 예치금 차감·좌석 확정까지 끝냈으므로
+        //   여기서는 DB 에서 최신 상태만 다시 읽어 화면에 반영한다 (재구매 없음).
+        // 🔧 2026-11-16(재검증 RC-S1-01) 「이미 처리됨」은 이 주문의 티켓을 보고 믿는다 — 옛 서버는 다른 호출이 처리하는 중(1~3초)에도 already 라고 했다
+        if (d.already) {
+          var _av = await _tkCardPaidCheck(orderId, 'paid');
+          if (_av !== 'paid') { await _tkCardVerdictAct(orderId, _av); return; }
+        }
+        await _tossTicketPaidUi(!!d.already, orderId);
+        return;
+      }
+      if (d && d.error === 'processing') {
+        // 🆕 2026-11-16(재검증 RC-S1-01) 카드는 승인됐고 결과를 아직 모른다 — 좌석은 그대로 두고, 3분 넘게 모르면 「구매 내역 확인 · TAAM 문의」(서버가 슈퍼어드민에게 알렸다)
+        await _tkCardVerdictAct(orderId, d.stale ? 'stale' : 'processing');
+        console.warn('[toss-confirm] 처리 중:', d.stale ? 'stale' : 'young', d);
+        return;
+      }
+
+      var code = (d && d.error) || 'unknown';
+      if (code === 'order_forbidden') {
+        // 🆕 2026-11-16 이 브라우저는 다른 계정으로 로그인돼 있다(가족 기기 · 웹) — 결제한 회원의 주문이라면 서버가 그 주인으로 승인한다
+        await _tossReturnViaServer(paymentKey, orderId, amount, false, rt);
+        return;
+      }
+      if (code === 'order_not_found') {
+        // 이 앱이 만든 주문이 아니다 (구버전 캐시·직접 URL 진입 등)
+        showToast('⚠','결제가 반영되지 않았습니다',
+          '주문 정보를 찾을 수 없습니다 — 출금된 금액이 있다면 문의해 주세요');
+      } else if (code === 'seat_lost' && d.card_refunded === true && d.deposit_refunded === false) {
+        // 🆕 2026-11-16(적대 리뷰 1차 S1-MONEY-01) 카드는 취소됐는데 쓴 예치금을 자동으로 돌려주지 못했다 — TAAM 이 확인해 돌려준다(슈퍼어드민에게 알림이 갔다)
+        var _S0 = _tossRetStr();
+        showToast('⚠', _S0.seat_t, _S0.dep_wait, { raw: true });
+      } else if (code === 'seat_lost') {
+        // 결제 중 좌석이 만료돼 구매를 못 했다. 서버가 카드 결제를 취소했다.
+        showToast('⚠', d.refunded ? '좌석이 매진되어 결제가 취소되었습니다' : '좌석이 매진되었습니다',
+          d.refunded ? '결제하신 금액은 전액 환불됩니다' : '결제 취소 처리 중입니다 — 출금 시 문의해 주세요');
+      } else if (code === 'deposit_short' || code === 'order_closed') {
+        // 🆕 2026-11-16 승인 뒤 예치금이 바뀌었거나(deposit_short) 주문이 이미 닫혀 있어(order_closed) 서버가 카드 승인을 취소했다
+        //   🔧 2026-11-16(S1-MONEY-01) 카드 취소와 예치금 환원을 따로 본다
+        var _S1 = _tossRetStr();
+        showToast('⚠', code === 'deposit_short' ? _S1.deposit_t : _S1.canceled_t,
+          d.card_refunded === false ? _S1.refund_wait : d.deposit_refunded === false ? _S1.dep_wait : d.refunded === false ? _S1.refund_wait : _S1.refund_ok, { raw: true });
+      } else if (code === 'confirm_retry' || code === 'order_update_failed') {
+        // 🆕 2026-11-16 몇 번 다시 물어도 결과가 애매하다 — 「실패」라 하지 않는다(승인됐을 수 있다)
+        var _S2 = _tossRetStr();
+        // 🆕 2026-11-21(출시 검토 R1-APP-01) 티켓 결제면 그 주문을 본다 — 승인 요청이 나가 결과를 기다리는 중이면 대기 시트로 좌석을 지키며 자동으로 확인한다
+        //   (종전엔 토스트만 — 상세를 닫거나 다른 회차를 열면 그 좌석이 반납돼, 뒤늦게 승인되면 좌석 상실 · 매진 회차면 전 회원 취소표 푸시)
+        //   🔧 2026-11-27(출시 검토 2차 R2-APP-02 · R2-COMBO-APPR-01) 이 화면이 쥔 결제키를 대기에 넘긴다 — 대기가 같은 결제키로 승인을 다시 요청한다(늦게 승인돼도 확정)
+        var _armed = await _tkCardAmbiguousAct(orderId, paymentKey, amount, rt);
+        if (!_armed) showToast('⏳', _S2.retry_t, _S2.later_m, { raw: true });
+      } else if (code === 'credit_failed') {
+        showToast('⚠','결제는 완료되었습니다',
+          '반영이 지연되고 있어요 — 잠시 후 확인되지 않으면 문의해 주세요');
+      } else if (code === 'amount_mismatch' || code === 'amount_mismatch_toss') {
+        showToast('⚠','금액이 일치하지 않습니다','결제가 취소되었습니다 — 다시 시도해주세요');
+      } else if (code !== 'confirm_failed' && code !== 'missing_params' && code !== 'deposit_charge_disabled' && code !== 'order_not_pending'
+                 && await _tkCardAmbiguousAct(orderId, paymentKey, amount, rt)) {
+        // 🆕 2026-11-27(출시 검토 2차 R2-APP-01) exception · 모르는 코드 — 승인이 나갔을 수 있다. 주문이 승인 결과를 기다리는 중(또는 결과가 났다)이면 그대로 잇는다(「결제 승인 실패」라 하지 않는다)
+      } else {
+        showToast('⚠','결제 승인 실패',
+          (d && d.reason) || '결제가 완료되지 않았습니다 — 출금된 금액이 있다면 문의해 주세요');
+      }
+      console.warn('[toss-confirm] 실패:', code, d);
+    } catch(e) {
+      // 🆕 2026-11-16 401(이 브라우저의 로그인이 서버에서 끊겼다) · 403(남의 주문 — 다른 계정으로 로그인된 브라우저)은 supabase-js 가 오류로 던진다.
+      //   본문을 읽어 서버 대리 승인(toss-return)으로 넘긴다 — 결제한 회원의 주문이면 서버가 그 주인으로 승인한다
+      var _es = 0, _ec = '';
+      try {
+        if (e && e.context && typeof e.context.status === 'number') {
+          _es = e.context.status;
+          var _eb = (typeof e.context.clone === 'function') ? await e.context.clone().json().catch(function(){ return null; }) : null;
+          _ec = String((_eb && _eb.error) || '');
+        }
+      } catch(_pe){}
+      if (_es === 401 || (_es === 403 && _ec === 'order_forbidden')) {
+        await _tossReturnViaServer(paymentKey, orderId, amount, false, rt);
+        return;
+      }
+      console.warn('[toss-confirm] 예외:', e);
+      // 🆕 2026-11-27(출시 검토 2차 R2-APP-01) 결과를 모르는 실패(게이트웨이 5xx · 시간 초과 · 연결 끊김) — 주문이 승인 결과를 기다리는 중이면 대기 시트로 좌석을 지키며 다시 요청한다
+      //   (종전엔 토스트뿐 — 상세를 닫거나 다른 인원으로 다시 결제하면 그 좌석이 반납돼, 뒤늦게 승인되면 좌석 상실 · 자동 취소 · 매진 회차면 전 회원 취소표 푸시)
+      var _amb = false;
+      try { _amb = await _tkCardAmbiguousAct(orderId, paymentKey, amount, rt); } catch(_ae){}
+      if (!_amb) showToast('⚠','결제 확인 실패','네트워크 확인 후 마이페이지에서 잔액을 확인해주세요');
+    }
   } finally {
     window._tossConfirmRunning = false;   // 승인이 끝나야 뷰포트 가드가 다시 움직인다
+    // 🆕 2026-11-21(S1R3-SPLIT-01) 결과가 났으면 복귀 기억을 지운다 — 로그인 없는 화면이 「다시 확인」·「처리 중」에 머물면 남긴다(다시 그려져도 그 결제를 잇는다)
+    try { if (!window._tossRetKeepPend) _tossRetPendClear(paymentKey); window._tossRetKeepPend = false; } catch(_pc){}
   }
 }
+// 티켓 카드 결제가 끝났다(서버가 예치금 차감·좌석 확정까지 했다) — 화면만 새로 읽는다
+async function _tossTicketPaidUi(already, orderId){
+  // 🔧 2026-10-22 서버가 홀드를 구매로 바꿨다 — 기억한 홀드 id 를 지운다(남기면 같은 회차 재결제가 이미 확정된 행을 「홀드」로 다시 확정하려 든다 · 등록 카드 경로는 이미 지운다)
+  try { window._tkSeatHoldId = null; window._tkSeatHoldPax = 0; } catch(_hc){}
+  try { _tkCardTripClear(orderId); _tkCardWaitStop(orderId); _tkApprClear(orderId); } catch(_tc){}   // 🆕 2026-11-16 결제 대기 안내·자동 확인을 닫는다 · 🆕 2026-11-27 승인 대기 기억도
+  showToast('✅', already ? '이미 처리된 결제입니다' : '결제 완료',
+    already ? '이 결제는 이미 처리되었습니다' : '티켓 구매가 완료되었습니다', { category: 'ticket' });
+  try { if (typeof loadDeposit === 'function') loadDeposit(); } catch(_le){}
+  try { if (typeof loadPurchase === 'function') await loadPurchase(); } catch(_pe){}
+  try { if (typeof ticketHistRender === 'function') ticketHistRender(0); } catch(_re){}
+  try { if (typeof renderTicketList === 'function') renderTicketList(); } catch(_re2){}
+  try { if (typeof _refreshUserGrade === 'function') _refreshUserGrade(); } catch(_ge){}
+}
+
+// ═══════════════════════════════════════════════════════════════
+// 🆕 2026-11-16 앱 밖(크롬)으로 빠진 카드 결제 — 로그인 없이 승인을 마무리한다 (Edge toss-return)
+//
+// 무슨 일이 있었나 (안드로이드 · 카카오페이)
+//   앱(WebView)이 토스 결제창을 연 뒤 카카오페이를 고르면 카카오 주소는 앱의 허용 주소가 아니라 Capacitor 가 크롬으로 넘긴다.
+//   카카오톡에서 승인하고 크롬으로 돌아가면 토스가 successUrl 을 **크롬 안에서** 연다 — 크롬은 로그인 전이라 종전엔
+//   「로그인이 필요합니다」만 뜨고 승인이 안 됐다. 크롬에서 로그인하면 단일 기기 규칙으로 앱이 튕긴다.
+//
+// 무엇을 하나
+//   로그인이 없으면 toss-return(로그인 없이 부르는 함수)을 부른다. 서버가 주문(티켓 부족분 · pending · 금액 · 60분)을 다시 보고
+//   toss-confirm 을 서버 토큰으로 불러 주문의 주인으로 승인한다 — 예치금 차감·좌석 전환·자동 취소는 종전과 같다.
+//   크롬에서는 화면 전체를 덮는 안내(결제 확인 중 → 결제 완료 — TAAM 앱으로 돌아가 주세요)를 띄운다. 회원 정보는 아무것도 보이지 않는다.
+//   패키지·초대 주문은 회원 세션이 있어야 확정된다 → 「TAAM 앱에서 마무리해 주세요」.
+// ═══════════════════════════════════════════════════════════════
+// 문구 — 아래 t('tossret.…') 는 지역 t 다(전역 t 가 아직 없을 때도 한국어로). 키는 i18nshot 이 세 언어로 본다
+function _tossRetStr(){
+  var t = (typeof window.t === 'function') ? window.t : function(k, fb){ return fb; };
+  return {
+    checking_t: t('tossret.checking_t', '결제 확인 중'),
+    checking_m: t('tossret.checking_m', '잠시만 기다려 주세요 — 이 화면을 닫지 마세요'),
+    done_t: t('tossret.done_t', '결제가 완료되었습니다'),
+    done_m: t('tossret.done_m', 'TAAM 앱으로 돌아가 구매 내역에서 예약을 확인해 주세요'),
+    hint_android: t('tossret.hint_android', '아래 버튼을 누르거나, 이 창을 닫고 TAAM 앱을 열어 주세요'),
+    hint_ios: t('tossret.hint_ios', '이 창은 닫으셔도 됩니다 — 홈 화면에서 TAAM 앱을 열어 주세요'),
+    open_app: t('tossret.open_app', 'TAAM 앱 열기'),
+    retry_btn: t('tossret.retry_btn', '다시 확인'),
+    close: t('tossret.close', '닫기'),
+    seat_t: t('tossret.seat_t', '좌석이 매진되어 결제가 취소되었습니다'),
+    deposit_t: t('tossret.deposit_t', '예치금 잔액이 바뀌어 결제가 취소되었습니다'),
+    refund_ok: t('tossret.refund_ok', '결제하신 금액은 자동으로 전액 취소됩니다'),
+    refund_wait: t('tossret.refund_wait', '결제 취소를 처리하고 있습니다 — 출금되었다면 TAAM 에 문의해 주세요'),
+    fail_t: t('tossret.fail_t', '결제가 완료되지 않았습니다'),
+    fail_m: t('tossret.fail_m', '승인되지 않은 결제는 청구되지 않습니다 — TAAM 앱으로 돌아가 「다시 결제하기」로 다시 시도해 주세요'),
+    retry_t: t('tossret.retry_t', '결제 확인이 늦어지고 있습니다'),
+    retry_m: t('tossret.retry_m', '잠시 후 「다시 확인」을 눌러 주세요 — 확인되지 않은 결제는 청구되지 않습니다'),
+    later_m: t('tossret.later_m', '잠시 후 구매 내역을 확인해 주세요'),
+    useapp_t: t('tossret.useapp_t', '이 결제는 여기서 마칠 수 없어요'),
+    useapp_m: t('tossret.useapp_m', '이 결제는 승인되지 않아 청구되지 않습니다 — TAAM 앱에서 다시 결제해 주세요'),
+    rate_m_s: t('tossret.rate_m_s', '확인 요청이 많아요 — {n}초 뒤 「다시 확인」을 눌러 주세요. 확인되지 않은 결제는 청구되지 않습니다'),
+    rate_m_min: t('tossret.rate_m_min', '확인 요청이 많아요 — 약 {n}분 뒤 「다시 확인」을 눌러 주세요. 확인되지 않은 결제는 청구되지 않습니다'),
+    rate_m0: t('tossret.rate_m0', '확인 요청이 많아요 — 잠시 후 「다시 확인」을 눌러 주세요. 확인되지 않은 결제는 청구되지 않습니다'),
+    failed_m: t('tossret.failed_m', '카드 결제가 승인되지 않았어요(청구되지 않습니다) — 「다시 결제하기」로 같은 좌석으로 다시 결제하거나, 「결제 취소하고 좌석 반납」을 눌러 주세요'),
+    wait_t: t('tossret.wait_t', '결제를 마무리해 주세요'),
+    wait_fail_t: t('tossret.wait_fail_t', '결제가 완료되지 않았어요'),
+    wait_m: t('tossret.wait_m', '크롬(브라우저)에서 카카오페이 등으로 결제하던 중이면 그 화면에서 『결제 완료』까지 마쳐 주세요(「다시 확인」 버튼이 보이면 눌러 주세요) — 끝나면 여기에 자동으로 반영됩니다. 결제가 안 됐다면 「다시 결제하기」를 눌러 주세요'),
+    wait_m_ios: t('tossret.wait_m_ios', '사파리(브라우저)에서 카카오페이 등으로 결제하던 중이면 그 화면에서 『결제 완료』까지 마쳐 주세요(「다시 확인」 버튼이 보이면 눌러 주세요) — 끝나면 여기에 자동으로 반영됩니다. 결제가 안 됐다면 「다시 결제하기」를 눌러 주세요'),
+    wait_status: t('tossret.wait_status', '결제 상태를 자동으로 확인하고 있어요'),
+    wait_btn: t('tossret.wait_btn', '기다리기'),
+    wait_cancel: t('tossret.wait_cancel', '결제 취소하고 좌석 반납'),
+    wait_bg: t('tossret.wait_bg', '결제가 끝나면 자동으로 반영됩니다'),
+    released_t: t('tossret.released_t', '좌석을 반납했어요'),
+    released_m: t('tossret.released_m', '브라우저에서 결제를 마치지 않으면 청구되지 않습니다'),
+    timeout_m: t('tossret.timeout_m', '잡아둔 좌석은 풀었어요 — 다시 시도하실 수 있어요'),
+    paid_t: t('tossret.paid_t', '결제가 완료되었어요'),
+    paid_m: t('tossret.paid_m', '구매 내역에서 확인하실 수 있어요'),
+    canceled_t: t('tossret.canceled_t', '결제가 취소되었습니다'),
+    canceled_m: t('tossret.canceled_m', '승인된 금액이 있다면 자동으로 취소됩니다 — 구매 내역을 확인해 주세요'),
+    unknown_t: t('tossret.unknown_t', '결제 결과를 확인하지 못했어요'),
+    unknown_m: t('tossret.unknown_m', '구매 내역을 확인해 주세요'),
+    wait_first: t('tossret.wait_first', '앞의 카드 결제가 아직 진행 중이에요 — 마무리하거나 「다시 결제하기」 또는 「결제 취소하고 좌석 반납」을 누른 뒤 다시 시도해 주세요'),
+    // 🆕 2026-11-16(재검증 RC-S1-01) 카드는 승인됐고 서버가 예치금·좌석을 처리하는 중 · 그 결과를 3분 넘게 모름
+    proc_t: t('tossret.proc_t', '결제를 확인하고 있어요'),
+    proc_m: t('tossret.proc_m', '카드 결제는 승인됐어요 — 예약을 확정하고 있으니 잠시만 기다려 주세요. 끝나면 여기에 자동으로 반영됩니다'),
+    stale_t: t('tossret.stale_t', '결제 처리 결과를 확인하지 못했어요'),
+    stale_m: t('tossret.stale_m', '카드 결제는 승인됐어요 — 구매 내역에서 예약을 확인해 주시고, 없으면 TAAM 에 문의해 주세요(TAAM 에도 알렸습니다)'),
+    check_m: t('tossret.check_m', '구매 내역에서 예약을 확인해 주세요 — 예약이 없는데 출금되었다면 TAAM 에 문의해 주세요'),
+    // 🆕 2026-11-16(적대 리뷰 1차) 같은 좌석으로 다시 결제(S1-SPLIT-01) · 크롬 확인 화면(S1-SPLIT-06·07) · 예치금 환원 대기(S1-MONEY-01) · 반납 실패(S1-SPLIT-02)
+    retry_pay: t('tossret.retry_pay', '다시 결제하기'),
+    retry_go: t('tossret.retry_go', '같은 좌석으로 다시 결제하실 수 있어요'),
+    retry_hint: t('tossret.retry_hint', '결제 확인은 이 화면의 「다시 확인」으로 마쳐 주세요'),
+    proc_m_ext: t('tossret.proc_m_ext', '카드 결제는 승인됐어요 — 예약을 확정하고 있으니 잠시 후 「다시 확인」을 눌러 주세요'),
+    dep_wait: t('tossret.dep_wait', '카드 결제는 취소됐어요 — 사용하신 예치금은 TAAM 이 확인해 돌려드립니다(TAAM 에도 알렸습니다)'),
+    release_fail_t: t('tossret.release_fail_t', '좌석 반납 실패'),
+    release_fail_m: t('tossret.release_fail_m', '통신 오류로 지금 반납하지 못했어요 — 잠시 뒤 자동으로 풀립니다'),
+    // 🆕 2026-11-21(적대 리뷰 3차 S1R3-MONEY-01) 같은 좌석의 앞 카드 결제가 끝나지 않았다(toss-order payment_pending)
+    pend_t: t('tossret.pend_t', '앞 카드 결제를 확인하고 있어요'),
+    pend_m: t('tossret.pend_m', '같은 좌석의 앞 결제가 아직 끝나지 않아 두 번 결제되지 않게 잠시 막았어요 — 잠시 후 다시 시도해 주시고, 계속되면 TAAM 에 문의해 주세요'),
+    // 🆕 2026-11-21(출시 검토 R1-APP-01 · 02) 승인 요청이 나가 결과를 기다리는 중(pending + 표시)
+    appr_t: t('tossret.appr_t', '결제 승인을 확인하고 있어요'),
+    appr_m: t('tossret.appr_m', '결제창에서 결제를 마치셨어요 — 지금 승인 결과를 기다리고 있어요. 브라우저(크롬·사파리)에 「다시 확인」 버튼이 보이면 눌러 주세요. 결과가 나면 여기에 자동으로 반영되고, 그동안 좌석은 그대로 지켜요'),
+    // 🆕 2026-11-27(출시 검토 2차 R2-S2W-APPRTEXT-02) 결제가 이 화면에서 끝나는 기기(앱 1.04 · PC · 휴대폰 브라우저 탭) — 「브라우저의 다시 확인」이 없다
+    appr_m_here: t('tossret.appr_m_here', '결제창에서 결제를 마치셨어요 — 지금 승인 결과를 기다리고 있어요. 이 화면이 승인 결과를 자동으로 계속 확인해 여기에 반영하고, 그동안 좌석은 그대로 지켜요. 이 안내를 닫아도 확인은 계속돼요'),
+    appr_block: t('tossret.appr_block', '결제 승인을 확인하는 중이라 지금은 다시 결제하거나 좌석을 반납할 수 없어요 — 결과가 나면 자동으로 반영됩니다'),
+    appr_timeout_m: t('tossret.appr_timeout_m', '잡아둔 좌석은 풀었어요 — 승인 결과는 아직 확인하지 못했어요. 카드가 청구됐다면 TAAM 이 확인해 처리합니다(다시 결제하시면 앞 결제를 먼저 확인합니다)')
+  };
+}
+function _tossRetEsc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]; }); }
+// 「TAAM 앱 열기」 — 안드로이드 인텐트(앱의 App Links 필터가 받는다 · 지금 앱은 열리기만 하고, @capacitor/app 이 들어간 앱은 이 주소를 읽는다)
+function _tossRetIntent(q){
+  return 'intent://taam-app.vercel.app/' + q + '#Intent;scheme=https;package=com.playtaam.app;end';
+}
+//   🔧 2026-11-16(적대 리뷰 1차 S1-SPLIT-04) 실패 화면의 버튼은 ?toss_done=fail — 앱이 「크롬으로 돌아가 마무리해 주세요」 대신 대기를 끝내고 다시 결제할 수 있게 한다
+function _tossRetQs(c, full, failed){
+  var oid = String((c && c.oid) || '');
+  if (full) return '?toss_pay=success' + ((c && c.rt) ? '&rt=' + encodeURIComponent(String(c.rt)) : '') + '&paymentKey=' + encodeURIComponent(String((c && c.pk) || '')) + '&orderId=' + encodeURIComponent(oid) + '&amount=' + encodeURIComponent(String((c && c.amt) || ''));
+  return '?toss_done=' + (failed ? 'fail' : '1') + (oid ? '&orderId=' + encodeURIComponent(oid) : '');
+}
+var _tossRetCtx = null;   // 지금 덮은 안내의 결제 {pk, oid, amt} — 「다시 확인」이 쓴다
+function _tossRetClose(){ try { var el = document.getElementById('tossRetOverlay'); if (el) el.remove(); } catch(_e){} }
+function _tossRetPaint(state, c){
+  try {
+    c = c || {};
+    _tossRetCtx = { pk: c.pk || (_tossRetCtx && _tossRetCtx.pk) || '', oid: c.oid || (_tossRetCtx && _tossRetCtx.oid) || '', amt: c.amt || (_tossRetCtx && _tossRetCtx.amt) || '', rt: c.rt || (_tossRetCtx && _tossRetCtx.rt) || '' };
+    var S = _tossRetStr(), d = c.d || {}, ua = _tossUaKind();
+    if (!document.getElementById('tossRetStyle')) {
+      var stl = document.createElement('style'); stl.id = 'tossRetStyle';
+      stl.textContent = '@keyframes tossRetSpin{to{transform:rotate(360deg)}}'
+        + '#tossRetOverlay .trb{display:block;width:100%;box-sizing:border-box;height:48px;line-height:48px;border-radius:13px;border:none;font-size:14.5px;font-weight:800;text-decoration:none;cursor:pointer;margin-top:10px;font-family:inherit}'
+        + '#tossRetOverlay .trb.p{background:#5C0A14;color:#fff}#tossRetOverlay .trb.s{background:#f1ece4;color:#5C0A14}';
+      (document.head || document.documentElement).appendChild(stl);
+    }
+    var el = document.getElementById('tossRetOverlay');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'tossRetOverlay';
+      el.setAttribute('data-no-tx', '');
+      el.setAttribute('role', 'dialog');
+      el.setAttribute('aria-modal', 'true');
+      el.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#faf8f4;display:flex;align-items:center;justify-content:center;'
+        + 'padding:24px 16px;box-sizing:border-box;overflow:auto;-webkit-overflow-scrolling:touch;'
+        + "font-family:'Noto Sans KR',-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo',sans-serif;";
+      (document.body || document.documentElement).appendChild(el);
+    }
+    el.setAttribute('data-state', state);
+    var icon = '', title = '', msg = '', btns = '', hint = '';
+    var appBtn = function(full, failed, sec){ return ua === 'android' ? '<a class="trb ' + ((full || sec) ? 's' : 'p') + '" id="tossRetApp" href="' + _tossRetEsc(_tossRetIntent(_tossRetQs(_tossRetCtx, full, failed))) + '">' + _tossRetEsc(S.open_app) + '</a>' : ''; };
+    var appHint = function(){ return ua === 'android' ? S.hint_android : S.hint_ios; };
+    if (state === 'checking') {
+      icon = '<div style="width:44px;height:44px;margin:0 auto;border:4px solid #eadfd0;border-top-color:#5C0A14;border-radius:50%;animation:tossRetSpin .9s linear infinite"></div>';
+      title = S.checking_t; msg = S.checking_m;
+    } else if (state === 'done') {
+      icon = '<div style="font-size:44px;line-height:1;color:#2e7d4f">✓</div>';
+      title = S.done_t; msg = S.done_m; btns = appBtn(false); hint = appHint();
+    } else if (state === 'seat_lost' || state === 'deposit_short' || state === 'closed') {
+      icon = '<div style="font-size:40px;line-height:1">⚠</div>';
+      title = state === 'seat_lost' ? S.seat_t : state === 'deposit_short' ? S.deposit_t : S.canceled_t;
+      // 🔧 2026-11-16(적대 리뷰 1차 S1-MONEY-01) 카드는 취소됐는데 예치금 환원이 안 됐다(deposit_refunded false) — 「전액 취소」라 하지 않는다
+      msg = (d && d.card_refunded === false) ? S.refund_wait : (d && d.deposit_refunded === false) ? S.dep_wait : (d && d.refunded === false) ? S.refund_wait : S.refund_ok;
+      btns = appBtn(false); hint = appHint();
+    } else if (state === 'retry') {
+      icon = '<div style="font-size:40px;line-height:1">⏳</div>';
+      title = S.retry_t; msg = S.retry_m;
+      // 🆕 2026-11-16(적대 리뷰 2차 S1R2-SEC-02) 확인 요청이 많아 서버가 잠시 막았다 — 남은 시간을 말한다(그 전에 눌러도 다시 막힌다)
+      if (d && d.error === 'rate_limited') {
+        var _ra = parseInt(d.retry_after, 10) || 0;
+        msg = _ra <= 0 ? S.rate_m0 : _ra <= 90 ? String(S.rate_m_s).replace('{n}', String(_ra)) : String(S.rate_m_min).replace('{n}', String(Math.ceil(_ra / 60)));
+      }
+      // 🔧 2026-11-16(적대 리뷰 1차 S1-SPLIT-07) 「TAAM 앱 열기」를 두지 않는다 — 지금 스토어 앱은 열리기만 하고 결제키를 못 받아 승인을 이어 가지 못한다.
+      //   이 결제의 확인은 이 화면의 「다시 확인」으로 마친다
+      btns = '<button type="button" class="trb p" id="tossRetRetry" onclick="_tossRetRetry()">' + _tossRetEsc(S.retry_btn) + '</button>';
+      hint = S.retry_hint;
+    } else if (state === 'processing') {   // 🆕 2026-11-16(적대 리뷰 1차 S1-SPLIT-06) 카드는 승인됐고 서버가 예약을 확정하는 중 — 「청구되지 않습니다」라 하지 않는다
+      icon = '<div style="font-size:40px;line-height:1">⏳</div>';
+      title = S.proc_t; msg = S.proc_m_ext;
+      btns = '<button type="button" class="trb p" id="tossRetRetry" onclick="_tossRetRetry()">' + _tossRetEsc(S.retry_btn) + '</button>' + appBtn(false, false, true);
+      hint = appHint();
+    } else if (state === 'stale') {   // 🆕 2026-11-16(RC-S1-01) 카드는 승인됐는데 처리 결과를 확인하지 못했다 — 「완료」도 「실패」도 아니다
+      icon = '<div style="font-size:40px;line-height:1">⚠</div>';
+      title = S.stale_t; msg = S.stale_m; btns = appBtn(false); hint = appHint();
+    } else if (state === 'use_app') {
+      // 🔧 2026-11-16(적대 리뷰 2차 S1R2-SPLIT-B) 결제키를 실은 「TAAM 앱 열기」를 두지 않는다 — 지금 스토어 앱(1.03)은 그 주소를 읽지 못해(@capacitor/app 없음)
+      //   승인을 이어 갈 길이 없다(종전 문구 「TAAM 앱에서 마무리해 주세요」는 있지도 않은 길을 약속했다). 사실대로 — 이 결제는 승인되지 않아 청구되지 않는다 ·
+      //   앱에서 다시 결제. 버튼은 앱만 연다(?toss_done=fail · 결제키 없음)
+      icon = '<div style="font-size:40px;line-height:1">📱</div>';
+      title = S.useapp_t; msg = S.useapp_m; btns = appBtn(false, true); hint = appHint();
+    } else {   // fail
+      icon = '<div style="font-size:40px;line-height:1">⚠</div>';
+      title = S.fail_t; msg = S.fail_m; btns = appBtn(false, true); hint = appHint();
+    }
+    // PC(안드로이드·iOS 가 아님)에서는 닫고 웹으로 돌아갈 수 있게 — 휴대폰 크롬에서는 닫으면 로그인 화면이라 두지 않는다(로그인하면 앱이 튕긴다)
+    if (state !== 'checking' && state !== 'retry' && state !== 'processing' && ua === 'other') btns += '<button type="button" class="trb s" onclick="_tossRetClose()">' + _tossRetEsc(S.close) + '</button>';
+    el.innerHTML = '<div style="width:100%;max-width:380px;background:#fff;border-radius:22px;padding:30px 22px 24px;text-align:center;box-shadow:0 10px 40px rgba(60,20,20,.10);box-sizing:border-box;">'
+      + '<div style="font-size:12px;font-weight:900;letter-spacing:.34em;color:#5C0A14;margin-bottom:22px;">TAAM</div>'
+      + icon
+      + '<div style="font-size:18px;font-weight:800;color:#1a1a18;margin-top:16px;line-height:1.45;word-break:keep-all;">' + _tossRetEsc(title) + '</div>'
+      + '<div style="font-size:13.5px;color:#6b6358;margin-top:10px;line-height:1.7;word-break:keep-all;">' + _tossRetEsc(msg) + '</div>'
+      + (btns ? '<div style="margin-top:20px;">' + btns + '</div>' : '')
+      + (hint ? '<div style="font-size:11.5px;color:#a49a8c;margin-top:14px;line-height:1.6;word-break:keep-all;">' + _tossRetEsc(hint) + '</div>' : '')
+      + '</div>';
+  } catch(e){ console.warn('[toss-return] 안내 화면 실패:', e && e.message); }
+}
+// toss-return 호출 — 로그인 없이(anon 키만) · 50초 제한 · 응답을 못 읽으면 「다시 확인」 갈래
+async function _tossRetCall(pk, oid, amt, rt){
+  var ctl = null, tm = null;
+  try { ctl = (typeof AbortController === 'function') ? new AbortController() : null; } catch(_ce){}
+  if (ctl) tm = setTimeout(function(){ try { ctl.abort(); } catch(_ae){} }, 50000);
+  try {
+    var r = await fetch(String(window.SUPABASE_URL || '') + '/functions/v1/toss-return', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'apikey': String(window.SUPABASE_ANON_KEY || '') },
+      body: JSON.stringify({ paymentKey: String(pk || ''), orderId: String(oid || ''), amount: amt ? String(amt) : '', rt: rt ? String(rt) : undefined }),   // 🆕 2026-11-21(S1R3-SEC-02) 복귀 토큰
+      signal: ctl ? ctl.signal : undefined
+    });
+    var d = null;
+    try { d = await r.json(); } catch(_je){}
+    if (!d || typeof d !== 'object') return { ok: false, error: 'http_' + r.status, retry: true };
+    return d;
+  } catch(e){
+    return { ok: false, error: 'network', retry: true };
+  } finally { if (tm) clearTimeout(tm); }
+}
+function _tossRetState(d){
+  if (!d) return 'retry';
+  if (d.ok) return 'done';
+  var c = String(d.error || '');
+  if (c === 'use_app') return 'use_app';
+  if (c === 'seat_lost') return 'seat_lost';
+  if (c === 'deposit_short') return 'deposit_short';
+  if (c === 'order_closed' || c === 'amount_mismatch_toss') return 'closed';   // 🆕 2026-11-16 승인 뒤 서버가 카드 승인을 취소했다(또는 취소 중)
+  if (c === 'processing') return d.stale ? 'stale' : 'processing';   // 🆕 2026-11-16(RC-S1-01) 카드는 승인됐고 처리 결과를 아직 모름 · stale = 3분 넘게 모름(TAAM 에 알렸다) · 🔧 (S1-SPLIT-06) 「다시 확인」 화면이 아니라 처리 중 화면
+  if (d.retry || /^(network|rate_limited|confirm_unreachable|confirm_retry|order_lookup_failed|exception|order_update_failed|server_not_configured|unauthorized|http_\d+)$/.test(c)) return 'retry';
+  return 'fail';
+}
+async function _tossReturnViaServer(pk, oid, amt, tap, rt, inApp){
+  rt = rt || (_tossRetCtx && _tossRetCtx.pk === pk ? _tossRetCtx.rt : '') || '';
+  var ext = !_tossIsNative() && !inApp;   // 🔧 2026-11-21(S1R3-NORM-01) inApp = 이 브라우저에 로그인 세션이 있다(웹 회원) — 전체 화면 대신 종전 웹 안내
+  if (ext) _tossRetPaint('checking', { pk: pk, oid: oid, amt: amt, rt: rt });
+  // 🔧 2026-11-16(적대 리뷰 S1-RV-01) 승인이 겹쳐 서버가 「아직 모른다」(confirm_retry)고 하면 몇 초 뒤 같은 결제키로 다시 묻는다 —
+  //   앞 승인이 끝나면 「이미 처리됨」이 온다. 오래 걸린 실패(연결 끊김·시간 초과)는 곧바로 「다시 확인」 화면으로
+  // 🔧 2026-11-16(적대 리뷰 2차 S1R2-SEC-02) 한 번에 세 번씩 묻지 않는다 — 화면이 열릴 때는 한 번 더(4초 뒤)까지, 「다시 확인」(tap)은 한 번.
+  //   서버의 주문 확인 횟수 제한을 회원 자신의 다시 확인이 다 써 버려, 토스가 돌아온 뒤에도 승인 기한을 넘기던 것
+  var d = null, _rn = 0, _rmax = tap ? 0 : 1;
+  for (;;) {
+    d = await _tossRetCall(pk, oid, amt, rt);
+    if (d && !d.ok && !d.stale && (d.error === 'confirm_retry' || d.error === 'order_update_failed' || d.error === 'processing') && _rn < _rmax) {
+      _rn++;
+      await new Promise(function(r){ setTimeout(r, 4000); });
+      continue;
+    }
+    break;
+  }
+  var st = _tossRetState(d);
+  console.warn('[toss-return] 결과:', st, d && d.error);
+  // 🆕 2026-11-21(S1R3-SPLIT-01) 「다시 확인」·「처리 중」에 머무는 동안은 복귀 기억을 남긴다(다시 그려져도 이 결제를 잇는다) · 결과가 났으면 지운다
+  if (st === 'retry' || st === 'processing') { window._tossRetKeepPend = true; _tossRetPendSet({ pk: pk, oid: oid, amt: amt, rt: rt, n: ((_tossRetPendGet() || {}).n || 0) }); }
+  else { window._tossRetKeepPend = false; _tossRetPendClear(pk); }
+  if (ext) { _tossRetPaint(st, { pk: pk, oid: oid, amt: amt, rt: rt, d: d }); return d; }
+  // 앱 안인데 로그인이 늦게 복원됐다 등 — 종전 토스트 규칙
+  var S = _tossRetStr();
+  if (st === 'done') { await _tossTicketPaidUi(!!(d && d.already), oid); return d; }
+  if (st === 'seat_lost' && d && d.card_refunded === true && d.deposit_refunded === false) {
+    showToast('⚠', S.seat_t, S.dep_wait, { raw: true });   // 🆕 2026-11-16(S1-MONEY-01) 카드는 취소됐는데 예치금 환원이 안 됐다
+  } else if (st === 'seat_lost') {
+    showToast('⚠', (d && d.refunded) ? '좌석이 매진되어 결제가 취소되었습니다' : '좌석이 매진되었습니다',
+      (d && d.refunded) ? '결제하신 금액은 전액 환불됩니다' : '결제 취소 처리 중입니다 — 출금 시 문의해 주세요');
+  } else if (st === 'deposit_short' || st === 'closed') {
+    showToast('⚠', st === 'closed' ? S.canceled_t : S.deposit_t, (d && d.card_refunded === false) ? S.refund_wait : (d && d.deposit_refunded === false) ? S.dep_wait : (d && d.refunded === false) ? S.refund_wait : S.refund_ok, { raw: true });
+  } else if (st === 'stale') {
+    showToast('⚠', S.stale_t, S.stale_m, { raw: true });
+  } else if (st === 'processing') {
+    showToast('⏳', S.proc_t, S.proc_m, { raw: true });
+  } else if (st === 'retry') {
+    showToast('⚠', S.retry_t, S.later_m, { raw: true });
+  } else {
+    showToast('⚠', S.fail_t, S.fail_m, { raw: true });
+  }
+  try { if (typeof _tkSyncFromServer === 'function') _tkSyncFromServer(true); } catch(_se){}
+  return d;
+}
+// 「다시 확인」 — 같은 결제키는 한 번에 하나만
+window._tossRetRetry = async function(){
+  var c = _tossRetCtx;
+  if (!c || !c.pk || !c.oid) return;
+  if (!_tossPkTake(c.pk)) return;
+  try { await _tossReturnViaServer(c.pk, c.oid, c.amt, true, c.rt); }
+  finally { _tossPkDone(c.pk); }
+};
 
 // ── 🆕 2026.08: 카드 등록 완료 (Edge Function toss-billing-issue) ──
 //   토스 빌링은 ① 브라우저 인증 → authKey / ② 서버가 시크릿 키로 빌링키 교환 2단계다.
@@ -11444,18 +12171,44 @@ window._taamLoadDefaultCard = _taamLoadDefaultCard;
 function _tossHandleReturn(qIn){
   try {
     var q = (typeof qIn === 'string' && qIn) ? qIn : (location.search || '');
+    // 🆕 2026-11-16 크롬의 결제 완료 화면 「TAAM 앱 열기」(?toss_done=1)로 돌아왔다 — 결제는 서버(toss-return)가 이미 승인했다. 주문을 보고 화면만 새로 읽는다
+    // 🔧 2026-11-16(적대 리뷰 1차 S1-SPLIT-04) ?toss_done=fail = 크롬에서 결제가 실패·취소됐다(그 화면의 「TAAM 앱 열기」) — 대기를 끝내고 다시 결제할 수 있게
+    var _dm = q.match(/[?&]toss_done=(1|fail)(?:&|$)/);
+    if (_dm) {
+      var _doid = '';
+      try { _doid = new URLSearchParams(q).get('orderId') || ''; } catch(_dq){}
+      try { history.replaceState(null, '', location.pathname); } catch(_dh){}
+      setTimeout(function(){ try { if (_dm[1] === 'fail') _tkCardDoneFail(_doid); else _tkCardDoneReturn(_doid); } catch(_de){} }, 1500);
+      return;
+    }
     var m = q.match(/[?&]toss_(pay|billing)=(success|fail)/);
-    if (!m) return;
+    if (!m) {
+      // 🆕 2026-11-21(적대 리뷰 3차 S1R3-SPLIT-01) 결제 완료 복귀를 처리하던 중에 페이지가 다시 그려졌다(크롬에 남은 옛 로그인이 서버에서 끊겨 「로그인이 필요합니다」 새로고침 등) —
+      //   주소의 결제키는 이미 지웠으니 sessionStorage 에 둔 그 결제를 이어서 확인한다(같은 결제키 · 멱등 — 두 번 승인되지 않는다). 3번까지만
+      if (!qIn) {
+        var _pv = (typeof _tossRetPendGet === 'function') ? _tossRetPendGet() : null;
+        if (_pv && Number(_pv.n || 0) < 3) {
+          _tossRetPendSet({ pk: _pv.pk, oid: _pv.oid, amt: _pv.amt, rt: _pv.rt, n: Number(_pv.n || 0) + 1 });
+          console.warn('[toss] 결제 완료 복귀를 이어서 확인한다(다시 그려짐):', String(_pv.oid).slice(0, 24));
+          window._tossReturnPendingAt = Date.now();
+          setTimeout(function(){ _tossConfirmPayment(_pv.pk, _pv.oid, _pv.amt, _pv.rt); }, 1200);
+        } else if (_pv) { try { _tossRetPendClear(); } catch(_pc){} }
+      }
+      return;
+    }
     var kind = m[1], ok = (m[2] === 'success');
     try { window._riCardWindowAt = 0; } catch(_rw){}   // 🆕 2026-11-13 결제창에서 돌아왔다(성공·실패) — 「초대 결제창이 떠 있다」 표시를 지운다
+    try { window._tkCardWindowAt = 0; } catch(_tw){}   // 🆕 2026-11-16 티켓 결제창도 같다
     // 쿼리를 지우기 전에 승인에 필요한 값을 먼저 챙긴다
-    var _pk = '', _oid = '', _amt = 0, _failMsg = '', _ck = '', _ak = '';
+    var _pk = '', _oid = '', _amt = 0, _failMsg = '', _failCode = '', _ck = '', _ak = '', _rtq = '';
     try {
       var _qs = new URLSearchParams(q);
       _pk  = _qs.get('paymentKey') || '';
       _oid = _qs.get('orderId') || '';
+      _rtq = String(_qs.get('rt') || '').toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 64);   // 🆕 2026-11-21(S1R3-SEC-02) 결제창을 연 앱이 실은 복귀 토큰
       _amt = parseInt(_qs.get('amount') || '0', 10) || 0;
       _failMsg = _qs.get('message') || '';
+      _failCode = _qs.get('code') || '';   // 🆕 2026-11-16(적대 리뷰 1차 S1-RG-01) 토스 실패 코드 — 결제창 안에서 끝난 실패(카드사 거절 등)인지 가른다
       // 🆕 2026.08: 빌링(카드 등록) 복귀 — 토스는 customerKey + authKey 만 돌려준다.
       //   authKey 는 짧게 만료되므로 여기서 챙겨 곧바로 서버에서 빌링키로 교환한다.
       _ck  = _qs.get('customerKey') || '';
@@ -11478,8 +12231,10 @@ function _tossHandleReturn(qIn){
     //   이 교환을 안 하면 회원이 카드 정보를 다 입력해도 저장되는 게 없다.
     if (kind === 'billing') {
       if (!ok) {
+        var _bfAt = window._tossFailReturnAt = Date.now();   // 🆕 2026-11-21(출시 검토 S2W-PUSHFAIL-01) 안내가 뜰 때까지 재생된 푸시 탭·App Link 가 옮기지 않게
         setTimeout(function(){
-          if (typeof showToast === 'function') showToast('⚠','카드 등록이 취소되었습니다', _failMsg || '');
+          try { if (typeof showToast === 'function') showToast('⚠','카드 등록이 취소되었습니다', _failMsg || ''); } catch(_te){}
+          if (window._tossFailReturnAt === _bfAt) window._tossFailReturnAt = 0;
         }, 1200);
         return;
       }
@@ -11499,17 +12254,51 @@ function _tossHandleReturn(qIn){
         }, 1200);
         return;
       }
-      setTimeout(function(){ _tossIssueBillingKey(_ck, _ak); }, 1200);
+      // 🔧 2026-11-20(적대 리뷰 4차 S2R3-PIPE-03) 교환이 끝날 때까지 「결제 확인 중」 — 그 사이 재생된 푸시 탭·App Link·뷰포트 가드·새 버전 새로고침이
+      //   페이지를 옮기면 한 번 쓰는 authKey 를 잃어 카드가 말없이 등록되지 않았다(_tossBillingExchange · 승인 복귀와 같은 표시)
+      var _bst = window._tossReturnPendingAt = Date.now();
+      setTimeout(function(){ _tossBillingExchange(_ck, _ak, _bst); }, 1200);
       return;
     }
 
     if (!ok) {
+      // 🆕 2026-11-21(출시 검토 S2W-PUSHFAIL-01) 실패·취소 복귀를 처리하는 동안(1.2초 뒤에 도는 아래 처리가 끝날 때까지 · 최대 15초) 재생된 푸시 탭·App Link 가
+      //   페이지를 옮기지 않게 — _npReturnStarting 이 이 표시를 본다. 종전엔 성공 복귀만 기다려, 결제 페이지에서 받아 둔 푸시 탭(Capacitor 가 다음 페이지에서
+      //   다시 보낸다 · 약 0.5초)이 「결제가 취소되었습니다」 안내 · 카드 결제 기억 정리 · 패키지 좌석 반납보다 먼저 페이지를 옮겼다
+      //   (_tossReturnPendingAt 은 쓰지 않는다 — _pkTripRelease · _tossRecoverTrip 이 그것을 「승인이 곧 돈다」로 읽어 반납하지 않는다)
+      var _frAt = window._tossFailReturnAt = Date.now(), _frN = 0;
+      var _frHold = function(){ _frN++; };
+      var _frDone = function(){ if (--_frN <= 0 && window._tossFailReturnAt === _frAt) window._tossFailReturnAt = 0; };
+      // 🔧 2026-11-21(출시 검토 S2W-PUSHFAIL-01) 함수가 있나는 **도는 때** 본다 — 부팅 때 이 블록이 읽히는 순간(_tossHandleReturn())에는 아래 스크립트 블록의
+      //   _pkTripRelease · _riCardTripClear 가 아직 없어(typeof → undefined) 종전엔 실패 복귀에서 패키지 좌석 반납 · 초대 기억 지우기가 한 번도 돌지 않았다
+      var _frLater = function(name, run){
+        _frHold();
+        var n = 0;
+        setTimeout(function again(){
+          var f = window[name];
+          if (typeof f !== 'function' && ++n < 20) { setTimeout(again, 500); return; }   // 아직 읽히지 않았다(느린 기기) — 10초까지
+          var pr = null;
+          try { if (typeof f === 'function') pr = run(f); } catch(_le){}
+          Promise.resolve(pr).then(_frDone, _frDone);
+        }, 1200);
+      };
       // 🆕 2026-10-29 패키지 결제창에서 실패·취소로 돌아왔다 — 잡아 둔 패키지 좌석을 돌려준다
-      if (/^taampkg_/.test(String(_oid || '')) && typeof _pkTripRelease === 'function') setTimeout(function(){ _pkTripRelease(); }, 1200);
+      if (/^taampkg_/.test(String(_oid || ''))) _frLater('_pkTripRelease', function(f){ return f(); });
       // 🆕 2026-11-13 초대 카드 결제창에서 실패·취소로 돌아왔다 — 왕복 기억만 지운다(풀 좌석은 없다 — 초대 좌석은 초대가 살아 있는 동안 그대로)
-      if (/^taaminv_/.test(String(_oid || '')) && typeof _riCardTripClear === 'function') { try { _riCardTripClear(); } catch(_ite){} }
+      if (/^taaminv_/.test(String(_oid || ''))) _frLater('_riCardTripClear', function(f){ return f(); });
+      // 🆕 2026-11-16 티켓 카드 결제 — 「취소되었습니다」라고 하기 전에 주문을 본다(크롬에서 카카오페이로 이미 끝났거나 아직 진행 중일 수 있다)
+      var _foid = String(_oid || '');
+      if (!_foid) { try { var _tt0 = _tkCardTripGet(); if (_tt0) _foid = _tt0.oid; } catch(_fe){} }
+      if (/^taamtkt_/.test(_foid)) {
+        window._tkCardFailAt = Date.now();   // 아래가 돌기 전 1.2초 동안 가시성 회복(_tossRecoverTrip)이 같은 주문을 따로 정리하지 않게
+        _frHold();
+        setTimeout(function(){ var _fp = null; try { _fp = _tkCardFailReturn(_foid, _failMsg, _failCode); } catch(_fe2){} Promise.resolve(_fp).then(_frDone, _frDone); }, 1200);
+        return;
+      }
+      _frHold();
       setTimeout(function(){
-        if (typeof showToast === 'function') showToast('⚠','결제가 취소되었습니다', _failMsg || '다시 시도해주세요');
+        try { if (typeof showToast === 'function') showToast('⚠','결제가 취소되었습니다', _failMsg || '다시 시도해주세요'); } catch(_te){}
+        _frDone();
       }, 1200);
       return;
     }
@@ -11524,13 +12313,317 @@ function _tossHandleReturn(qIn){
     // 승인 — 앱 부팅이 어느 정도 끝난 뒤 실행
     // 🔧 2026-10-29 그 1.2초 사이 가시성 복귀(_tossRecoverTrip)가 아직 pending 인 주문의 좌석을 풀지 않게 — 승인이 곧 돈다는 표시(App Links 복귀는 주소가 안 바뀐다)
     window._tossReturnPendingAt = Date.now();
-    setTimeout(function(){ _tossConfirmPayment(_pk, _oid, _amt); }, 1200);
+    if (kind === 'pay') { try { _tossRetPendSet({ pk: _pk, oid: _oid, amt: _amt, rt: _rtq, n: 0 }); } catch(_ps){} }   // 🆕 2026-11-21(S1R3-SPLIT-01) 다시 그려져도 잇는다
+    setTimeout(function(){ _tossConfirmPayment(_pk, _oid, _amt, _rtq); }, 1200);
   } catch(_e){}
 }
 window._tossHandleReturn = _tossHandleReturn;
 
 // 로드 시점(웹·PWA·앱 콜드스타트) — 종전 동작 그대로
 _tossHandleReturn();
+
+// ── 🆕 2026-11-16(적대 리뷰 3차 APPLINK-PATHS): 결제 복귀가 아닌 App Link ──
+//   앱(안드로이드 1.04)이 받는 링크는 루트(/) 뿐이다(codemagic 「App Links intent-filter 주입」 android:path="/" — /pay/ · /card/ 는
+//   브라우저). ?invite= · ?ticket= · ?ri_pay= … 는 부팅 경로가 주소(location.search)에서 읽으므로 그 주소로 다시 연다.
+//   종전엔 appUrlOpen 이 결제 복귀만 보고 나머지를 버려 앱 첫 화면만 열렸다(초대 코드 · 회차가 사라짐).
+//   결제 복귀가 도는 중이거나 편집·결제 화면이 떠 있으면 다시 열지 않는다(새로고침이 그것을 잃는다 — _tossPayPending · _taamBusyNow).
+//   돌려주는 값: 이 함수가 맡았으면 true(결제 복귀 처리로 넘기지 않는다).
+//   🔒 2026-11-20(적대 리뷰 4차 S2R3-PIPE-01) 링크 주소를 **그대로** 다시 열지 않는다 — 허용 키를 값 모양까지 맞춰 다시 만들고(_taamSafeAppQuery)
+//     조각(#…)과 그 밖의 매개변수는 버린다. 종전엔 ?ticket=1#access_token=<남의 토큰>&refresh_token=… 이 그대로 다시 열려 supabase-js 가
+//     그 세션으로 갈아 끼웠다(문자·웹의 TAAM 링크 한 번으로 회원 앱이 남의 계정으로 · 단일 기기 규칙도 비켜 감). ?logout=1 · ?debug= 같은
+//     부팅 매개변수도 같이 실려 갔다.
+//   🔧 2026-11-20(적대 리뷰 4차 S2R3-PIPE-04) 초대 링크는 상태별로 — 로그인한 회원은 열지 않고(가입 화면이 앱을 덮었다) · 초대 코드·번호
+//     입력 화면이 떠 있으면 새로고침 없이 그 자리에서 채우고(종전엔 「입력 중」이라 말없이 버렸다) · 로그아웃 상태에서 한가하면 다시 연다.
+//     바빠서 못 여는 링크는 말없이 버리지 않고 알린다.
+var _TAAM_LINK_KEYS = {
+  invite: /^[A-Za-z0-9]{4,16}$/,
+  ticket: /^[0-9A-Za-z_.:-]{1,64}$/,
+  ri_pay: /^[0-9A-Za-z-]{1,64}$/,
+  tchg: /^[0-9A-Za-z_.:-]{1,100}$/,
+  open_ticket_hist: /^[A-Za-z0-9]{1,8}$/,
+  open_deposit_hist: /^[A-Za-z0-9]{1,8}$/,
+  feedue: /^[A-Za-z0-9]{1,8}$/,
+  sent_invites: /^[A-Za-z0-9]{1,8}$/,
+  my_invites: /^[A-Za-z0-9]{1,8}$/
+};
+var TAAM_APPLINK_KEYS = ['invite', 'ticket', 'ri_pay', 'open_ticket_hist', 'open_deposit_hist', 'feedue'];
+var TAAM_PUSH_KEYS = ['ticket', 'ri_pay', 'open_ticket_hist', 'open_deposit_hist', 'tchg', 'feedue', 'sent_invites', 'my_invites'];
+// 허용 키(allow)만 · 키마다 첫 값 · 값 모양이 맞을 때만 다시 만든 쿼리('k=v&…' · '?' 없음) — 없으면 ''
+function _taamSafeAppQuery(search, allow){
+  try {
+    var sp = new URLSearchParams(String(search || '').replace(/^\?/, ''));
+    var out = [];
+    for (var i = 0; i < allow.length; i++) {
+      var k = allow[i];
+      if (!sp.has(k)) continue;
+      var v = String(sp.get(k) || ''), re = _TAAM_LINK_KEYS[k];
+      if (!re || !re.test(v)) continue;
+      out.push(k + '=' + encodeURIComponent(v));
+    }
+    return out.join('&');
+  } catch(_e){ return ''; }
+}
+window._taamSafeAppQuery = _taamSafeAppQuery;
+// 푸시 탭 주소 → 열 경로('/' 또는 '/?k=v…') · 같은 출처 http(s) 루트만 · 그 밖은 null (S2R3-PIPE-02)
+function _taamSafePushPath(url){
+  try {
+    var u = new URL(String(url), location.origin);
+    if (u.origin !== location.origin || !/^https?:$/.test(u.protocol)) return null;
+    if ((u.pathname || '/') !== '/') return '/';
+    var q = _taamSafeAppQuery(u.search, TAAM_PUSH_KEYS);
+    return '/' + (q ? '?' + q : '');
+  } catch(_e){ return null; }
+}
+window._taamSafePushPath = _taamSafePushPath;
+// 화면 언어로 고른 문구(ko · en · ja)
+function _pnL(ko, en, ja){
+  var l = window._tkCurrentLang || 'ko';
+  return l === 'en' ? en : (l === 'ja' ? ja : ko);
+}
+// 쌓였던 App Link 는 부팅 초반(토스트 함수가 아직 없을 때)에 올 수 있다 — 생길 때까지 잠깐(6초) 기다렸다 띄운다
+function _pnToast(icon, title, msg, n){
+  try {
+    if (typeof showToast === 'function') { showToast(icon, title, msg, { raw: true }); return; }
+    if ((n || 0) < 20) setTimeout(function(){ _pnToast(icon, title, msg, (n || 0) + 1); }, 300);
+  } catch(_e){}
+}
+// 로그인한 회원인가 — 부팅의 자동 로그인 표시와 같은 것(동기 · localStorage)
+function _taamAuthedNow(){
+  try { return localStorage.getItem('authedSession') === '1'; } catch(_e){ return false; }
+}
+// 초대 링크의 코드를 지금 화면에 채운다 — 새로고침 없이 종전 경로(_autoFillInviteFromUrl: 입력칸 · 코드 화면 · verify-invite 환영)를 태운다
+function _taamApplyInviteHere(code){
+  try {
+    if (typeof _pendingInviteCode !== 'undefined' && _pendingInviteCode && String(_pendingInviteCode.code || '').toUpperCase() === code) {
+      _pnToast('✓', _pnL('이 초대 코드로 가입하는 중이에요', 'You are already signing up with this invite', 'この招待コードで登録中です'), code);
+      return;
+    }
+    history.replaceState(null, '', location.pathname + '?invite=' + encodeURIComponent(code));
+    if (typeof _autoFillInviteFromUrl === 'function') _autoFillInviteFromUrl();
+  } catch(_e){}
+}
+function _taamRouteAppLink(u){
+  try {
+    var x = new URL(String(u));
+    if (x.protocol !== 'https:') return false;
+    var h = String(x.hostname || '').toLowerCase();
+    if (h !== 'taam-app.vercel.app' && h !== 'playtaam.com' && h !== String(location.hostname || '').toLowerCase()) return false;
+    if ((x.pathname || '/') !== '/') return false;
+    var raw = x.search || '';
+    if (!raw || /[?&]toss_(pay|billing|done)=/.test(raw)) return false;   // 결제 복귀 — 아래 종전 처리
+    var q = _taamSafeAppQuery(raw, TAAM_APPLINK_KEYS);
+    if (!q) return false;
+    var _pend = false, _busy = '';
+    // 🔧 2026-11-21(출시 후보 통합) 푸시 탭(_npOpenPushUrl)과 같은 기준 — 1단계의 「결제 완료 복귀 기억」(15분)만 남았을 때는 열어도 된다(다시 그려진 페이지가 이어 확인한다)
+    try { _pend = !!window._tossConfirmRunning || ((typeof _npReturnStarting === 'function') ? _npReturnStarting() : ((typeof _tossPayPending === 'function') && _tossPayPending())); } catch(_pe){ _pend = true; }
+    try { _busy = (typeof _taamBusyNow === 'function') ? (_taamBusyNow() || '') : ''; } catch(_be){ _busy = ''; }
+    var inv = new URLSearchParams(q).get('invite');
+    if (inv) {
+      var code = String(inv).toUpperCase();
+      if (_taamAuthedNow()) {
+        console.log('[applink] 로그인한 회원 — 초대 링크는 열지 않음');
+        _pnToast('ℹ️', _pnL('이미 로그인되어 있어요', 'You are already signed in', 'すでにログインしています'),
+                       _pnL('초대 링크는 가입할 때만 씁니다', 'Invite links are only for signing up', '招待リンクは新規登録の時だけ使います'));
+        return true;
+      }
+      if (!_pend && (_busy === 'codeScreen' || _busy === 'phoneScreen' || (_busy === '입력 중' && document.activeElement && document.activeElement.closest
+            && document.activeElement.closest('#codeScreen, #phoneScreen')))) {
+        console.log('[applink] 초대 코드 화면 — 그 자리에서 채움');
+        _taamApplyInviteHere(code);
+        return true;
+      }
+    }
+    if (_pend || _busy) {
+      console.warn('[applink] 결제·편집 중이라 링크를 열지 않음:', _busy || '결제 확인 중', q.slice(0, 60));
+      _pnToast('⚠', _pnL('지금은 링크를 열 수 없어요', 'Could not open the link now', '今はリンクを開けません'),
+                     _pnL('진행 중인 화면을 마친 뒤 링크를 다시 눌러 주세요', 'Finish what you are doing, then tap the link again', '操作を終えてからもう一度リンクを押してください'));
+      return true;
+    }
+    console.log('[applink] 링크 주소로 다시 엶:', q.slice(0, 80));
+    location.replace(location.origin + '/?' + q);
+    return true;
+  } catch(_e){ return false; }
+}
+window._taamRouteAppLink = _taamRouteAppLink;
+
+// ── 🆕 2026-11-20(적대 리뷰 4차 S2R3-PIPE-03) 카드 등록 복귀의 빌링키 교환 — 끝날 때까지 「결제 확인 중」 ──
+//   _tossPayPending · _taamBusyNow · 푸시 탭(_npOpenPushUrl) · App Link 가 이 표시를 보고 기다린다(승인 복귀와 같다).
+async function _tossBillingExchange(ck, ak, stamp){
+  var prev = !!window._tossConfirmRunning;
+  window._tossConfirmRunning = true;
+  try {
+    await _tossIssueBillingKey(ck, ak);
+  } finally {
+    if (!prev) window._tossConfirmRunning = false;
+    if (stamp && window._tossReturnPendingAt === stamp) window._tossReturnPendingAt = 0;
+  }
+}
+window._tossBillingExchange = _tossBillingExchange;
+
+// ── 🆕 2026-11-20(적대 리뷰 4차 S2R3-AND-RECREATE 웹 쪽) 결제 도중 앱이 다시 만들어졌을 때 ──
+//   결제 내비게이션 앱(1.04 · TaamPayNav)은 결제가 처음부터 끝까지 앱 안 WebView 에서 돈다. 카카오톡·카드 앱에 가 있는 동안 안드로이드가
+//   앱을 내리면(프로세스·렌더러 · 「활동 유지 안함」) 그 WebView 가 사라지고, 다시 뜬 앱은 첫 화면만 보였다 — 카드는 승인되지 않았는데
+//   아무 안내 없이 좌석 홀드만 풀렸다(처음 신고와 같은 모양). 네이티브가 결제 페이지를 되살리지만(TaamPayNavPlugin 머리말 10) 쿠키가 지워져
+//   이어지지 못할 수 있다. 그래서 웹도 기억한다:
+//   · 앱 화면이 결제창으로 떠나는 순간(pagehide · 방금 _tossMarkTrip 이 적은 주문) localStorage 에 {주문 · 시각 · 이 WebView 표시} 를 남긴다.
+//     WebView 표시는 sessionStorage 에 둔다 — 같은 WebView 안의 이동(결제창 ↔ 앱)에서는 이어지고, 다시 만들어진 WebView 에는 없다.
+//   · 앱이 뜰 때 그 기억이 있는데 표시가 다르면(= 다시 만들어진 WebView) 주문을 읽어 pending 이면 「결제가 끝나지 않았어요 —
+//     다시 결제하기」, paid 면 확정을 잇고, 그 밖이면 「완료되지 않았어요」. 같은 WebView 로 돌아왔으면(성공·실패 복귀 · 뒤로) 종전
+//     처리가 맡으므로 기억만 지운다. 「크롬으로 돌아가」 문구는 쓰지 않는다(이 앱은 결제가 갈라지지 않는다).
+//   · 결제 내비게이션이 없는 앱(1.03)·웹·PWA 에는 아무 일도 하지 않는다(종전 · 1단계의 taam_tkt_trip 이 맡는다).
+var PN_TRIP_KEY = 'taam_paynav_trip';
+var PN_TRIP_MAX_MS = 15 * 60 * 1000;   // 토스 인증 창(약 10분) + 여유
+function _pnPayNavApp(){
+  try { return !!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform()
+                  && window.Capacitor.Plugins && window.Capacitor.Plugins.TaamPayNav); } catch(_e){ return false; }
+}
+function _pnWvId(){
+  try {
+    var v = sessionStorage.getItem('taam_wv');
+    if (!v) { v = Date.now().toString(36) + '.' + Math.random().toString(36).slice(2, 10); sessionStorage.setItem('taam_wv', v); }
+    return v;
+  } catch(_e){ return ''; }
+}
+function _pnTripClear(){ try { localStorage.removeItem(PN_TRIP_KEY); } catch(_e){} }
+// 이 문서를 연 주소의 쿼리 — _tossHandleReturn 이 부팅 때 주소에서 결제키를 먼저 지우므로(history.replaceState) 처음 주소(내비게이션 기록)도 본다
+function _pnLoadQuery(){
+  var q = String(location.search || '');
+  try {
+    var ne = (window.performance && typeof performance.getEntriesByType === 'function') ? performance.getEntriesByType('navigation') : null;
+    if (ne && ne[0] && ne[0].name) q += ' ' + String(new URL(ne[0].name).search || '');
+  } catch(_e){}
+  return q;
+}
+window.addEventListener('pagehide', function(){
+  try {
+    if (!_pnPayNavApp()) return;
+    var oid = sessionStorage.getItem('toss_trip_order') || '';
+    var at = parseInt(sessionStorage.getItem('toss_trip_at') || '0', 10) || 0;
+    if (!/^taam(tkt|pkg|inv)_[A-Za-z0-9_-]{1,80}$/.test(oid) || !(at > 0) || Date.now() - at > 120000 || Date.now() - at < -60000) return;
+    var wv = _pnWvId();
+    if (!wv) return;
+    localStorage.setItem(PN_TRIP_KEY, JSON.stringify({ oid: oid, at: at, wv: wv }));
+  } catch(_e){}
+});
+(function _pnBoot(){
+  try {
+    if (!_pnPayNavApp()) return;
+    var had = false;
+    try { had = !!sessionStorage.getItem('taam_wv'); } catch(_s){}
+    var wv = _pnWvId();
+    var raw = null;
+    try { raw = localStorage.getItem(PN_TRIP_KEY); } catch(_l){}
+    if (!raw) return;
+    var rec = null;
+    try { rec = JSON.parse(raw); } catch(_j){ rec = null; }
+    if (!rec || typeof rec !== 'object') { _pnTripClear(); return; }
+    if (/[?&]toss_(pay|billing|done)=/.test(_pnLoadQuery()) || window._tossReturnPendingAt || window._tossConfirmRunning) { _pnTripClear(); return; }   // 결제 복귀(되살린 결제 페이지가 마쳤다) — 종전 처리가 맡는다
+    if (had && wv && rec.wv === wv) { _pnTripClear(); return; }   // 같은 WebView 로 돌아왔다(뒤로 · 취소) — 종전 처리
+    var oid = String(rec.oid || ''), at = Number(rec.at) || 0, age = Date.now() - at;
+    if (!/^taam(tkt|pkg|inv)_[A-Za-z0-9_-]{1,80}$/.test(oid) || !(age >= -60000 && age < PN_TRIP_MAX_MS)) { _pnTripClear(); return; }
+    window._pnInterrupted = { oid: oid, at: at };
+    setTimeout(function(){ _pnInterruptCheck(0); }, 1500);
+  } catch(_e){}
+})();
+var _pnChecking = false;
+async function _pnInterruptCheck(tries){
+  var it = window._pnInterrupted;
+  if (!it || _pnChecking) return;
+  // 스플래시가 닫히고 로그인 세션이 확인될 때까지(최대 약 40초) — 로그인 전이면 기억만 둔다(15분 뒤 버린다)
+  var splash = false, sess = null;
+  try { splash = (typeof _splashIsShowing === 'function') && _splashIsShowing(); } catch(_s){}
+  try { if (window.sb && window.sb.auth) { var g = await window.sb.auth.getSession(); sess = g && g.data && g.data.session; } } catch(_g){}
+  if (splash || !sess) { if (tries < 25) setTimeout(function(){ _pnInterruptCheck(tries + 1); }, 1500); return; }
+  _pnChecking = true;
+  try {
+    var r = null;
+    try { r = await window.sb.from('payment_orders').select('status, metadata').eq('order_id', it.oid).maybeSingle(); } catch(_q){ r = null; }
+    if (!r || r.error) { if (tries < 25) setTimeout(function(){ _pnInterruptCheck(tries + 1); }, 3000); return; }   // 못 읽음 — 기억을 두고 다시
+    window._pnInterrupted = null;
+    _pnTripClear();
+    if (!r.data) return;   // 이 계정의 주문이 아니다(다른 계정 · 없는 주문) — 조용히
+    var st = String(r.data.status || ''), meta = (r.data.metadata && typeof r.data.metadata === 'object') ? r.data.metadata : {};
+    var kind = /^taaminv_/.test(it.oid) ? 'inv' : (/^taampkg_/.test(it.oid) ? 'pkg' : 'tkt');
+    if (st === 'pending') { _pnShowInterrupted(kind, meta); return; }
+    if (st === 'paid') {
+      if (kind === 'inv') {
+        var iid = String(meta.invite_id || '');
+        if (/^[0-9A-Za-z-]{1,64}$/.test(iid) && typeof _riCardResume === 'function') { try { await _riCardResume(iid, false); } catch(_ir){} return; }
+      } else if (kind === 'pkg') {
+        var gid = String(meta.group_id || ''), pkg = String(meta.package_id || '');
+        if (gid && typeof _pkSafeId === 'function' && typeof _pkResumeUnresolved === 'function') {
+          try { localStorage.setItem('taam_pkg_unresolved', JSON.stringify({ gid: _pkSafeId(gid), pkg: _pkSafeId(pkg), at: Date.now() })); } catch(_pe){}
+          try { await _pkResumeUnresolved(false); } catch(_pr){}
+          return;
+        }
+      } else {
+        try { window._tkSeatHoldId = null; window._tkSeatHoldPax = 0; } catch(_hc){}
+      }
+      _pnToast('✓', _pnL('결제가 처리되었어요', 'Your payment went through', 'お支払いが処理されました'),
+                     _pnL('구매 내역에서 확인해 주세요', 'Please check your purchase history', 'ご購入履歴をご確認ください'));
+      try { if (typeof loadPurchase === 'function') await loadPurchase(); } catch(_lp){}
+      try { if (typeof _tkSyncFromServer === 'function') _tkSyncFromServer(true); } catch(_sy){}
+      return;
+    }
+    _pnToast('⚠', _pnL('결제가 완료되지 않았어요', 'Your payment did not complete', 'お支払いが完了しませんでした'),
+                   kind === 'inv' ? _pnL('받은 초대에서 다시 결제하실 수 있어요', 'You can pay again from the invitation', '受け取った招待からもう一度お支払いいただけます')
+                                  : _pnL('구매 내역을 확인한 뒤 다시 시도해 주세요', 'Please check your purchases and try again', 'ご購入履歴を確認してもう一度お試しください'));
+  } finally {
+    _pnChecking = false;
+  }
+}
+window._pnInterruptCheck = _pnInterruptCheck;
+// 「결제가 끝나지 않았어요」 시트 — 문구는 고정(주문 내용을 그리지 않는다) · 다시 결제는 그 회차·초대·패키지를 연다
+function _pnShowInterrupted(kind, meta){
+  try {
+    var act = null;
+    if (kind === 'tkt') {
+      var tid = String(meta.ticket_id || '');
+      if (/^[0-9A-Za-z_.:-]{1,64}$/.test(tid) && typeof _taamOpenTicketById === 'function') act = function(){ _taamOpenTicketById(tid); };
+    } else if (kind === 'inv') {
+      var iid = String(meta.invite_id || '');
+      if (/^[0-9A-Za-z-]{1,64}$/.test(iid) && typeof openReservationInvitePayPopup === 'function') act = function(){ openReservationInvitePayPopup(iid); };
+    } else if (kind === 'pkg') {
+      var pid = String(meta.package_id || '');
+      if (/^[0-9A-Za-z_.:-]{1,64}$/.test(pid) && typeof pkOpen === 'function') act = function(){ pkOpen(pid); };
+    }
+    var body1 = _pnL('결제하는 동안 앱이 다시 시작되어 결제 화면이 닫혔어요. 이 결제는 승인되지 않아 청구되지 않아요.',
+                     'The app restarted while you were paying, so the payment page closed. The payment was not approved and you have not been charged.',
+                     'お支払い中にアプリが再起動したため、決済画面が閉じました。この決済は承認されておらず、請求もされません。');
+    var body2 = kind === 'inv' ? _pnL('받은 초대에서 다시 결제하실 수 있어요.', 'You can pay again from the invitation.', '受け取った招待からもう一度お支払いいただけます。')
+              : kind === 'pkg' ? _pnL('패키지에서 다시 결제하실 수 있어요.', 'You can pay again from the package.', 'パッケージからもう一度お支払いいただけます。')
+              : _pnL('잡아 둔 좌석이 남아 있으면 같은 일정에서 다시 결제하실 수 있어요.', 'If your seats are still held, you can pay again for the same date.', '確保した席が残っていれば、同じ日程でもう一度お支払いいただけます。');
+    var old = document.getElementById('pnInterruptPop');
+    if (old && old.parentNode) old.parentNode.removeChild(old);
+    var wrap = document.createElement('div');
+    wrap.id = 'pnInterruptPop';
+    wrap.setAttribute('data-no-tx', '1');
+    wrap.style.cssText = 'position:fixed;inset:0;z-index:9400;background:rgba(0,0,0,.55);display:flex;align-items:flex-end;justify-content:center;';
+    var box = document.createElement('div');
+    box.style.cssText = 'width:100%;max-width:480px;background:#16150f;color:#f3efe8;border-radius:18px 18px 0 0;padding:22px 20px calc(20px + env(safe-area-inset-bottom));box-sizing:border-box;font-family:inherit;';
+    var h = document.createElement('div'); h.style.cssText = 'font-size:17px;font-weight:800;margin-bottom:10px;'; h.textContent = _pnL('결제가 끝나지 않았어요', 'Your payment did not finish', 'お支払いが完了していません');
+    var p1 = document.createElement('div'); p1.style.cssText = 'font-size:14px;line-height:1.7;color:#cfc9bf;'; p1.textContent = body1;
+    var p2 = document.createElement('div'); p2.style.cssText = 'font-size:14px;line-height:1.7;color:#cfc9bf;margin:6px 0 18px;'; p2.textContent = body2;
+    box.appendChild(h); box.appendChild(p1); box.appendChild(p2);
+    function close(){ try { if (wrap.parentNode) wrap.parentNode.removeChild(wrap); } catch(_c){} }
+    if (act) {
+      var b1 = document.createElement('button'); b1.id = 'pnInterruptPay'; b1.type = 'button';
+      b1.style.cssText = 'width:100%;padding:14px;border:0;border-radius:12px;background:#c8a96e;color:#1a1a18;font-size:15px;font-weight:800;';
+      b1.textContent = _pnL('다시 결제하기', 'Pay again', 'もう一度支払う');
+      b1.onclick = function(){ close(); try { act(); } catch(_a){} };
+      box.appendChild(b1);
+    }
+    var b2 = document.createElement('button'); b2.id = 'pnInterruptClose'; b2.type = 'button';
+    b2.style.cssText = 'width:100%;margin-top:10px;padding:13px;border:1px solid #c8a96e;border-radius:12px;background:transparent;color:#c8a96e;font-size:14px;font-weight:700;';
+    b2.textContent = _pnL('닫기', 'Close', '閉じる');
+    b2.onclick = close;
+    box.appendChild(b2);
+    wrap.appendChild(box);
+    wrap.addEventListener('click', function(e){ if (e.target === wrap) close(); });
+    document.body.appendChild(wrap);
+  } catch(_e){ console.warn('[paynav] 결제 중단 안내 실패:', _e && _e.message); }
+}
+window._pnShowInterrupted = _pnShowInterrupted;
 
 // ── 🆕 2026.08-29: App Links 복귀 ──
 //   안드로이드가 taam-app.vercel.app/?toss_pay=... 를 크롬 대신 우리 앱에 넘기면
@@ -11544,10 +12637,11 @@ function _tossBindAppUrlOpen(){
       try {
         var u = (ev && ev.url) || '';
         if (!u) return;
+        if (_taamRouteAppLink(u)) return;   // 🆕 2026-11-16 결제 복귀가 아닌 루트 링크(?invite= · ?ticket= …) — 위 함수
         var qi = u.indexOf('?');
         if (qi < 0) return;
         var q = u.slice(qi);
-        if (!/toss_(pay|billing)=/.test(q)) return;   // 결제 복귀가 아니면 건드리지 않는다
+        if (!/toss_(pay|billing|done)=/.test(q)) return;   // 결제 복귀가 아니면 건드리지 않는다 (🆕 2026-11-16 toss_done = 크롬 결제 완료 화면의 「TAAM 앱 열기」)
         console.log('[toss] App Links 복귀:', q.slice(0, 80));
         _tossHandleReturn(q);
       } catch(_e){ console.warn('[toss] appUrlOpen 처리 예외:', _e && _e.message); }
@@ -11557,8 +12651,15 @@ function _tossBindAppUrlOpen(){
 _tossBindAppUrlOpen();
 // 결제창 왕복 후 복귀 — 어떤 경로(리다이렉트 reload · bfcache · 취소닫기 · 앱복귀)로도 복원.
 //   PWA reload 를 견디는 _tossHasTrip()(sessionStorage) 로 판별.
+// 🆕 2026-11-21(적대 리뷰 3차 S1R3-NORM-02) 이 페이지를 떠났다(휴대폰 브라우저 탭 · 결제 페이지로 이동) — 「이 화면 위에 결제창이 떠 있다」(PC 오버레이) 표시는 더는 맞지 않다.
+//   bfcache 로 그대로 복원되면 가시성 복귀(visibilitychange)가 pageshow 보다 먼저 와서, 남은 표시가 회복을 건너뛰게 했다(안내 없음 · 좌석이 서버 정리까지 묶임).
+//   PC 의 결제창은 같은 페이지 위 iframe 이라 pagehide 가 오지 않는다
+window.addEventListener('pagehide', function(){ try { window._tkCardWindowAt = 0; window._riCardWindowAt = 0; } catch(_ph){} });
 window.addEventListener('pageshow', function(ev){
-  if (ev && ev.persisted) { try { window._riCardWindowAt = 0; } catch(_rw){} }   // 🆕 2026-11-13 결제 페이지에서 뒤로 와 복원됐다 — 「초대 결제창이 떠 있다」 표시는 낡았다
+  if (ev && ev.persisted) { try { window._riCardWindowAt = 0; window._tkCardWindowAt = 0; } catch(_rw){} }
+  // 🆕 2026-11-16 결제 페이지에서 뒤로 와 그대로 복원됐다(bfcache — 가시성 이벤트가 안 올 수 있다) · 남은 티켓 카드 결제가 있으면 그 주문을 본다
+  //   🔧 2026-11-21(S1R3-NORM-02) 이 탭의 왕복 표시(sessionStorage)만 있어도(휴대폰 브라우저 탭은 티켓 결제 기억을 남기지 않는다) — 표시가 3.5초 뒤 지워지기 전에
+  if (ev && ev.persisted) { try { if ((typeof _tkCardTripGet === 'function' && _tkCardTripGet()) || (typeof _tossHasTrip === 'function' && _tossHasTrip())) setTimeout(function(){ try { _tossRecoverTrip(); } catch(_pr){} }, 600); } catch(_pp){} }   // 🆕 2026-11-13 결제 페이지에서 뒤로 와 복원됐다 — 「초대 결제창이 떠 있다」 표시는 낡았다
   if (typeof _tossRestoreViewport !== 'function') return;
   if ((ev && ev.persisted) || _tossHasTrip()) _tossRestoreViewport();
 });
@@ -11606,15 +12707,26 @@ var _tossRecovering = false;
 async function _tossRecoverTrip(){
   if (_tossRecovering) return;
   if (window._tossConfirmRunning || (window._tossReturnPendingAt && Date.now() - window._tossReturnPendingAt < 30000)) return;   // 🔧 2026-10-29 복귀 승인이 도는 중(또는 곧 돈다) — 그 주문은 아직 pending 이다(여기서 좌석을 풀면 승인이 좌석 없이 취소된다)
-  if (typeof _tossHasTrip !== 'function' || !_tossHasTrip()) return;
+  // 🆕 2026-11-16 실패 복귀(failUrl)가 그 주문을 보는 중 · 이 화면 위에 티켓 결제창이 떠 있다(PC — 주소가 안 바뀐다)
+  if (window._tkCardFailAt && Date.now() - window._tkCardFailAt < 20000) return;
+  if (window._tkCardWindowAt && Date.now() - window._tkCardWindowAt < 20 * 60000) return;
+  var _tkTrip = null;
+  if (typeof _tossHasTrip !== 'function' || !_tossHasTrip()) {
+    // 🆕 2026-11-16 이 탭의 왕복 표시는 지워졌어도(복귀 3.5초 뒤 뷰포트 복원 · 안드로이드가 앱을 내렸다 다시 띄움) 티켓 카드 결제 기억이 있으면 그 주문을 본다
+    _tkTrip = (typeof _tkCardTripGet === 'function') ? _tkCardTripGet() : null;
+    if (!_tkTrip) return;
+  }
   // 결과 쿼리를 받고 돌아온 경우는 위쪽 복귀 핸들러가 처리한다
-  if (/[?&]toss_(pay|billing)=/.test(location.search || '')) return;
+  if (/[?&]toss_(pay|billing|done)=/.test(location.search || '')) return;
 
   var oid = null, at = 0;
-  try {
+  if (_tkTrip) { oid = _tkTrip.oid; at = _tkTrip.at; }
+  else try {
     oid = sessionStorage.getItem('toss_trip_order');
     at  = parseInt(sessionStorage.getItem('toss_trip_at') || '0', 10) || 0;
   } catch(_e){}
+  // 🆕 2026-11-16 이 주문은 이미 결제 대기 안내가 자동으로 확인하고 있다
+  if (oid && _tkCardWait && _tkCardWait.oid === String(oid)) return;
 
   // 결제창이 뜨자마자의 순간적인 가시성 변화까지 회복으로 보면 멀쩡한 결제를 끊는다.
   if (at && (Date.now() - at) < 4000) return;
@@ -11625,14 +12737,58 @@ async function _tossRecoverTrip(){
   _tossRecovering = true;
   try {
     var st = null;
-    try {
+    if (/^taamtkt_/.test(String(oid || ''))) {
+      // 🔧 2026-11-16(적대 리뷰 1차 S1-RG-02 · SPLIT-03) 로그인 전이면 손대지 않는다(로그인 화면 위에 「결제를 마무리해 주세요」를 띄우지 않는다) ·
+      //   다른 계정의 기억이면 지우고 끝낸다(그 계정의 결제·좌석 반납을 막지 않게)
+      var _ruid = await _tkCardSessUid();
+      if (!_ruid) return;
+      var _rtv = _tkCardTripGet();
+      if (_rtv && _rtv.oid === String(oid) && !_tkCardTripMine(_rtv, _ruid)) { try { _tkCardTripClear(oid); _tossClearTrip(); } catch(_e){} return; }
+      st = await _tkCardOrderStatus(oid);   // 🆕 2026-11-16 사유까지 본다(refund_wait)
+      if (st === 'none') { try { _tkCardTripClear(oid); _tkCardWaitStop(oid); _tossClearTrip(); } catch(_e){} return; }   // 내 주문이 아니다
+    }
+    else try {
       var r = await window.sb.from('payment_orders')
         .select('status').eq('order_id', oid).maybeSingle();
       if (!r.error && r.data) st = String(r.data.status || '');
     } catch(_qe){}
     // 🔧 2026-10-29(3차 검증) 주문을 읽는 사이 성공 복귀(App Links)가 도착했으면 손대지 않는다 — 그 주문은 아직 pending 이지만 곧 승인된다
     if (window._tossConfirmRunning || (window._tossReturnPendingAt && Date.now() - window._tossReturnPendingAt < 30000)) return;
-    try { if (sessionStorage.getItem('toss_trip_order') !== oid) return; } catch(_se){}
+    if (window._tkCardFailAt && Date.now() - window._tkCardFailAt < 20000) return;
+    // 그 사이 다른 결제를 시작했으면 손대지 않는다 — 이 탭의 왕복 표시(3.5초 뒤 지워진다) 또는 티켓 카드 결제 기억이 아직 이 주문이어야 한다
+    var _stillOurs = false;
+    try { _stillOurs = (sessionStorage.getItem('toss_trip_order') === oid); } catch(_se){}
+    if (!_stillOurs) { var _tv = (typeof _tkCardTripGet === 'function') ? _tkCardTripGet() : null; _stillOurs = !!(_tv && _tv.oid === String(oid)); }
+    if (!_stillOurs) return;
+    if (_tkCardWait && _tkCardWait.oid === String(oid)) return;
+
+    if (/^taamtkt_/.test(String(oid || ''))) {
+      // 🆕 2026-11-16 티켓 카드 결제 — 결제창을 연 지 12분 안의 미결제는 「아직 다른 앱·브라우저에서 결제 중일 수 있다」로 본다.
+      //   카카오페이가 크롬으로 빠진 뒤 앱으로 돌아온 회원이 대부분이다 — 종전엔 여기서 좌석을 풀어 크롬에서 끝낸 결제가 좌석 없이 들어왔다.
+      //   좌석을 풀지 않고 안내 시트를 띄우고 주문을 자동으로 다시 읽는다(_tkCardWait*). 못 읽었을 때도 같다(단정하지 않는다).
+      var _tat = at || _tkCardTripAt(oid);
+      // 🔧 2026-11-16(적대 리뷰 D2) 결제가 다른 앱·브라우저로 갈라질 수 있는 기기에서만 — PC·휴대폰 브라우저 탭은 종전대로(아래 갈래)
+      var _young = !!(_tat && Date.now() - _tat < TK_CARD_WAIT_MS) && _tkCardSplitPossible();
+      // 🔧 2026-11-21(적대 리뷰 3차 S1R3-HK3-01·02) 서버가 이 주문으로 더 지키면(승인 요청이 나간 뒤 · 크롬 승인 거절 뒤 12분) 그 끝까지 — 서버 홀드 지킴과 같은 시계
+      if (!_young && _tkCardSplitPossible()) { var _rke = _tkOrderKeepEndDev(_tkCardRow[String(oid)]); if (_rke && Date.now() < _rke.end) _young = true; }
+      if ((st === 'pending' || st === null) && _young) {
+        try { _tossClearTrip(); } catch(_e){}
+        _tkCardWaitOpen(oid, _tat, 'recover');
+        return;
+      }
+      // 🔧 2026-11-16(적대 리뷰 2차 S1R2-SPLIT-C) 크롬에서 승인이 거절됐다(failed) — 크롬은 「TAAM 앱으로 돌아가 「다시 결제하기」」라고 했다. 좌석을 풀지 않고 실패 안내 시트로
+      if (st === 'failed' && _young) {
+        try { _tossClearTrip(); } catch(_e){}
+        _tkCardWaitOpen(oid, _tat, 'fail');
+        if (_tkCardWait && _tkCardWait.oid === String(oid)) _tkCardWaitFailed(_tkCardWait);
+        return;
+      }
+      // 서버가 승인 뒤 확정을 못 해 카드 승인을 취소했다(refund_wait = 그 취소도 실패 — 출금됐다면 문의)
+      // 🔧 2026-11-16(재검증 RC-S1-01) 승인됨(paid · 처리 중)도 여기서 — 티켓·서버 결과를 보고 완료라 한다(처리 중이면 좌석을 지키며 계속 본다)
+      if (st === 'canceled' || st === 'refund_wait' || st === 'paid' || st === 'processing') { await _tkCardStatusAct(oid, st); return; }
+      // paid · 12분이 지난 미결제 · failed · (오래된) 못 읽음 — 아래 종전 갈래. 기억은 여기서 지운다
+      try { _tkCardTripClear(oid); _tkCardWaitStop(oid); } catch(_e){}
+    }
 
     if (/^taaminv_/.test(String(oid || ''))) {
       // 🆕 2026-11-13 초대 「예치금 + 카드」 — 풀 좌석이 없다(초대 좌석은 초대가 살아 있는 동안 그대로다 · 아래 「좌석을 풀었어요」 갈래로 내려가면 안 된다).
@@ -11684,7 +12840,24 @@ async function _tossRecoverTrip(){
           return;
         }
       }
-      else try { if (typeof _tkReleaseSeatHold === 'function') await _tkReleaseSeatHold(); } catch(_he){}
+      else {
+        // 🔧 2026-11-16(적대 리뷰 1차 · S1-SPLIT-02 와 같은 결) 실제로 풀었을 때만 「풀었어요」 — 새로 뜬 페이지는 홀드 id 를 모를 수 있다.
+        //   티켓 카드 주문이면 그 주문의 홀드 id 로 반납하고 결과를 본다
+        var _relOk = false;
+        if (/^taamtkt_/.test(String(oid || '')) && typeof _tkCardReleaseHold === 'function') { try { _relOk = await _tkCardReleaseHold(oid, window._tkSeatHoldId); } catch(_he0){} }
+        else { var _hid0 = window._tkSeatHoldId; try { if (typeof _tkReleaseSeatHold === 'function') await _tkReleaseSeatHold(); } catch(_he){} _relOk = !_hid0 ? null : !window._tkSeatHoldId; }
+        try { if (typeof _tkCloseHoldUi === 'function') _tkCloseHoldUi(); } catch(_ue){}
+        try { _tossClearTrip(); } catch(_e){}
+        if (_relOk === 'bought') { await _tkCardFinish(oid, 'paid'); return; }   // 🆕 2026-11-21(S1R3-SPLIT-05) 좌석은 앞 결제로 이미 구매됐다
+        if (typeof showToast === 'function') {
+          var _S9 = _tossRetStr();
+          if (_relOk === null) showToast('⚠','결제가 완료되지 않았어요','다시 시도해주세요');   // 잡아 둔 좌석이 없는 결제
+          else if (_relOk) showToast('⚠','결제가 완료되지 않았어요','잡아둔 좌석은 풀었어요 — 다시 시도하실 수 있어요');
+          else showToast('⚠', _S9.wait_fail_t, _S9.release_fail_m, { raw: true });   // 🔧 2026-11-16(적대 리뷰 2차 S1R2-SPLIT-E) raw 는 제목도 번역하지 않는다 — 제목도 사전에서
+        }
+        try { if (typeof _tkSyncFromServer === 'function') _tkSyncFromServer(true); } catch(_se){}
+        return;
+      }
       try { if (typeof _tkCloseHoldUi === 'function') _tkCloseHoldUi(); } catch(_ue){}
       try { _tossClearTrip(); } catch(_e){}
       if (typeof showToast === 'function') {
@@ -11706,6 +12879,772 @@ async function _tossRecoverTrip(){
   }
 }
 window._tossRecoverTrip = _tossRecoverTrip;
+// ═══════════════════════════════════════════════════════════════
+// 🆕 2026-11-16 티켓 카드 결제 — 「아직 다른 앱·브라우저에서 결제 중일 수 있다」 안내 + 자동 확인
+//
+// 무슨 일이 있었나 (안드로이드 · 카카오페이)
+//   카카오페이 승인 뒤 크롬이 아니라 **우리 앱으로** 돌아오는 회원이 대부분이다. 앱은 결과(paymentKey)를 받지 못하고,
+//   종전 회복(_tossRecoverTrip)은 주문이 pending 이면 「결제가 완료되지 않았어요 — 좌석은 풀었어요」로 좌석을 풀어 버렸다.
+//   그 사이 크롬에서 결제를 마치면 좌석 없이 승인이 들어와 자동 취소되거나, 그냥 홀드가 시간에 풀렸다.
+//
+// 무엇을 하나
+//   결제창을 연 지 12분이 안 된 미결제(pending) 주문이면 좌석을 풀지 않고 아래 시트를 띄운다 —
+//   「크롬(브라우저)으로 돌아가 『결제 완료』 화면까지 진행해 주세요 — 끝나면 여기에 자동으로 반영됩니다」 [기다리기] [결제 취소하고 좌석 반납]
+//   화면이 보이는 동안 3초마다 주문을 읽어 paid(크롬에서 toss-return 이 승인)면 완료 안내, canceled·failed 면 그대로 안내한다.
+//   12분이 지나도 pending 이면(토스 인증은 약 10분 — 그 뒤로는 승인될 수 없다) 좌석을 풀고 끝낸다. 서버도 5분 스윕으로 홀드를 정리한다.
+//   ⚠ 「결제 취소하고 좌석 반납」 뒤에도 크롬에서 결제를 마치면 승인은 들어온다 — 좌석이 남아 있으면 구매가 되고, 없으면 자동 취소된다.
+// ═══════════════════════════════════════════════════════════════
+var _tkCardWait = null;   // {oid, at, src, timer, busy, hold, failAt}
+var _tkCardFr = {};       // 주문 → 마지막으로 읽은 사유(fail_reason) — 결과 안내 문구용
+// 주문 상태 — 'paid' · 'processing' · 'pending' · 'failed' · 'canceled' · 'refund_wait' · null(못 읽음)
+//   🔧 2026-11-16(적대 리뷰 S1-RV-02) 사유(fail_reason)도 읽는다 — 승인은 됐는데 티켓을 못 붙이고 자동 취소까지 실패한 주문
+//   (paid · seat_lost_refund_failed 등)을 「결제가 완료되었어요」로 말하던 것. 그런 주문은 'refund_wait'(출금됐다면 문의)
+//   🔧 2026-11-16(재검증 RC-S1-01) paid 인데 처리 중 표시(fail_reason unknown:*)면 'processing' — 승인한 호출이 아직 예치금·좌석을 처리하는 중(1~3초)이거나
+//     도중에 멈췄다. 「완료」가 아니다(결과는 seat_lost 일 수 있다). pending + unknown:*(승인 요청이 나감)은 'pending' 그대로.
+//     'paid' 도 그대로 믿지 않는다 — 완료라고 말하기 전에 이 주문의 티켓을 본다(_tkCardPaidCheck · 옛 서버는 표시를 달지 않는다)
+var _tkCardRow = {};      // 주문 → {pk, amt, hold} — 서버에 결과를 다시 물을 때 쓴다(결제키는 회원이 자기 주문에서 읽을 수 있다)
+async function _tkCardOrderStatus(oid){
+  if (!window.sb || !oid) return null;
+  try {
+    var r = await window.sb.from('payment_orders').select('status, fail_reason, payment_key, amount, metadata, created_at, updated_at').eq('order_id', String(oid)).maybeSingle();
+    if (r && !r.error && r.data) {
+      var st = String(r.data.status || '') || null, fr = String(r.data.fail_reason || '');
+      _tkCardFr[String(oid)] = fr;
+      try {
+        var _md = (r.data.metadata && typeof r.data.metadata === 'object') ? r.data.metadata : {};
+        // 🆕 2026-11-21(적대 리뷰 3차 S1R3-HK3-01·02) 서버 홀드 지킴과 같은 시계로 대기를 끝내려고 시각·거절 표시도 둔다(_tkOrderKeepEndDev)
+        _tkCardRow[String(oid)] = { pk: String(r.data.payment_key || ''), amt: Number(r.data.amount) || 0, hold: String(_md.hold_purchase_id || ''),
+          oid: String(oid), st: String(r.data.status || ''), fr: fr, ca: r.data.created_at || '', ua: r.data.updated_at || '', refused: !!_md.refused_at };
+      } catch(_rw){}
+      if ((st === 'paid' || st === 'canceled') && /_refund_failed$/.test(fr)) return 'refund_wait';
+      // 🔧 2026-11-16(적대 리뷰 1차 S1-MONEY-01) 카드는 취소됐는데 쓴 예치금을 자동으로 돌려주지 못했다(또는 빠졌는지 모른다) — 「전액 취소」가 아니다
+      if ((st === 'paid' || st === 'canceled') && /_dep_(failed|unknown)_/.test(fr)) return 'refund_wait';
+      if (st === 'paid' && /^unknown:/.test(fr)) return 'processing';
+      return st;
+    }
+    // 🔧 2026-11-16(적대 리뷰 1차 S1-SPLIT-03) 읽기는 됐는데 줄이 없다 — 로그인돼 있으면 내 주문이 아니다(남의 주문은 RLS 로 안 보인다) · 「못 읽음」(null)과 가른다.
+    //   로그인 전(세션 복원이 늦다)이면 줄이 안 보이는 게 당연하다 — 단정하지 않는다(null)
+    if (r && !r.error && !r.data) return (await _tkCardSessUid()) ? 'none' : null;
+  } catch(_e){}
+  return null;
+}
+// 🆕 2026-11-16(재검증 RC-S1-01) 이 주문으로 확정된 살아 있는 티켓이 있나 — true · false · null(못 읽음)
+//   toss-confirm 은 홀드를 구매로 바꿀 때 extra_data.order_id 에 주문번호를 적는다(옛 판·새 판 모두). 회원은 자기 티켓을 읽을 수 있다(RLS)
+async function _tkCardTicketLive(oid){
+  if (!window.sb || !oid) return null;
+  try {
+    var u = await window.sb.auth.getUser(); var uid = u && u.data && u.data.user && u.data.user.id;
+    if (!uid) return null;
+    var r = await window.sb.from('tickets').select('purchase_id, status').eq('user_id', uid).eq('extra_data->>order_id', String(oid)).limit(5);
+    if (!r || r.error || !Array.isArray(r.data)) return null;
+    // 🔧 2026-11-16(적대 리뷰 1차 S1-MONEY-04) 「지금 살아 있나」가 아니라 「이 주문으로 전환됐었나」 — 확정 뒤 회원이 정상 취소한 티켓도 결제가 끝났다는 증거다
+    //   (서버 toss-confirm orderTicketConverted 와 같은 규칙 · order_id 는 전환 문장만 적는다 — 회원은 못 쓴다)
+    return r.data.some(function(x){ return String((x && x.status) || '').toLowerCase() !== 'hold'; });
+  } catch(_e){ return null; }
+}
+// 서버(toss-confirm)에 이 주문의 결과를 묻는다 — 처리 중이면 서버가 약 10초 기다려 결과를 주고, 3분 넘게 모르면 슈퍼어드민에게 한 번 알린다(stale).
+//   결제키·금액은 회원 자기 주문에서 읽은 값 · 승인된 주문이라 토스에 다시 승인을 요청하지 않는다. 못 물으면 null
+async function _tkCardAskServer(oid){
+  try {
+    var row = _tkCardRow[String(oid)];
+    if (!row || !row.pk) { await _tkCardOrderStatus(oid); row = _tkCardRow[String(oid)]; }
+    if (!row || !row.pk || !window.sb || !window.sb.functions) return null;
+    var res = await window.sb.functions.invoke('toss-confirm', { body: { paymentKey: row.pk, orderId: String(oid), amount: row.amt || undefined } });
+    if (!res || res.error) return null;
+    return (res.data && typeof res.data === 'object') ? res.data : null;
+  } catch(_e){ return null; }
+}
+// 「결제가 완료되었어요」라고 말해도 되나 — 'paid' · 'canceled' · 'refund_wait' · 'processing'(아직 처리 중 · 좌석 그대로) · 'stale'(3분 넘게 모름) · 'checking'(확인 못 함)
+//   st 는 방금 읽은 주문 상태('paid' · 'processing'). 이 주문의 티켓이 있으면 완료 · 처리 중이면 서버에 묻고 · 표시 없는 paid 는 몇 번 더 본다.
+var TK_CARD_CHECK_MS = 2500;
+async function _tkCardPaidCheck(oid, st){
+  var tries = 0, sawNull = false;
+  for (;;) {
+    var tk = await _tkCardTicketLive(oid);
+    if (tk === true) return 'paid';
+    if (tk === null) sawNull = true;
+    if (st === 'processing') {
+      var d = await _tkCardAskServer(oid);
+      if (d && d.ok) {
+        var tk2 = await _tkCardTicketLive(oid);
+        if (tk2 !== false) return 'paid';   // 서버가 확정했다 · 티켓을 못 읽으면(null) 서버를 믿는다
+        st = 'paid';                        // 서버는 완료라는데 티켓이 아직 안 보인다 — 아래에서 몇 번 더 본다
+      } else if (d && /^(seat_lost|deposit_short|order_closed|amount_mismatch_toss)$/.test(String(d.error || ''))) {
+        // 🔧 2026-11-16(S1-MONEY-01) 카드 취소(card_refunded)와 예치금 환원(deposit_refunded)을 따로 — 옛 서버는 refunded 하나뿐
+        var _cardOk = (typeof d.card_refunded === 'boolean') ? d.card_refunded : d.refunded !== false;
+        var _depOk = d.deposit_refunded !== false;
+        _tkCardFr[String(oid)] = String(d.error) + (_depOk ? '' : '_dep_failed') + (_cardOk ? '_refunded' : '_refund_failed');
+        return (_cardOk && _depOk) ? 'canceled' : 'refund_wait';
+      } else if (d && d.error === 'processing') {
+        return d.stale ? 'stale' : 'processing';
+      } else {
+        return 'processing';   // 못 물었다 — 단정하지 않는다(좌석 그대로 · 다음에 다시)
+      }
+    }
+    // 표시 없는 paid(옛 서버 · 끝난 결제) — 티켓을 못 읽는 기기에서는 한 번 더 본 뒤 서버 기록을 믿는다(종전 동작)
+    if (sawNull && tk === null && tries >= 1) return 'paid';
+    if (++tries > 3) return 'checking';
+    await new Promise(function(r){ setTimeout(r, TK_CARD_CHECK_MS); });
+    var s2 = await _tkCardOrderStatus(oid);
+    if (s2 === 'canceled' || s2 === 'refund_wait') return s2;
+    if (s2 === 'processing' || s2 === 'paid') st = s2;
+  }
+}
+// 판정대로 마무리한다 — 완료·취소는 종전 마무리 · processing 은 좌석을 지키며 자동 확인 · stale·checking 은 「구매 내역 확인」(좌석은 풀지 않는다)
+async function _tkCardVerdictAct(oid, v){
+  if (v === 'paid' || v === 'canceled' || v === 'refund_wait') return await _tkCardFinish(oid, v);
+  if (v === 'processing') { _tkCardProcessingKeep(oid); return; }
+  var S = _tossRetStr();
+  try { _tkCardWaitStop(oid); _tkCardTripClear(oid); _tossClearTrip(); _tkApprClear(oid); } catch(_e){}
+  if (v === 'stale') showToast('⚠', S.stale_t, S.stale_m, { raw: true });
+  else showToast('⚠', S.unknown_t, S.check_m, { raw: true });
+  try { if (typeof loadDeposit === 'function') loadDeposit(); } catch(_le){}
+  try { if (typeof loadPurchase === 'function') await loadPurchase(); } catch(_pe){}
+  try { if (typeof _tkSyncFromServer === 'function') _tkSyncFromServer(true); } catch(_se){}
+}
+// 처리 중 — 결제 대기 시트를 「결제를 확인하고 있어요」로 띄우고 자동 확인을 잇는다(좌석 반납 버튼 없음 — 승인된 결제의 좌석을 풀면 승인이 좌석 없이 취소된다)
+var TK_CARD_PROC_MS = 6 * 60 * 1000;   // 이만큼 처리 중을 보고도 결과가 없으면 「구매 내역 확인」으로 끝낸다(서버는 3분에 알린다)
+function _tkCardProcessingKeep(oid){
+  var at = _tkCardTripAt(oid) || Date.now();
+  if (!_tkCardWait || _tkCardWait.oid !== String(oid)) _tkCardWaitOpen(oid, at, 'processing');
+  var w = _tkCardWait;
+  if (!w) return;
+  if (!w.proc) w.proc = Date.now();
+  w.askAt = Date.now();   // 방금 서버에 물었다(_tkCardPaidCheck) — 자동 확인은 15초 뒤부터 다시 묻는다
+  if (w.src !== 'processing') { w.src = 'processing'; }
+  // 🆕 2026-11-27(R2-S2W-APPRLOST-01) 승인된 결제를 처리하는 중 — 페이지가 새로 떠도 그 좌석을 지키고 다시 묻게 기억한다
+  try { var _pr = _tkCardRow[String(oid)] || {}; var _pke = _tkOrderKeepEndDev(_pr); _tkApprSet(oid, { hold: _pr.hold || '', end: (_pke && _pke.end > Date.now()) ? _pke.end : Date.now() + TK_CARD_PROC_MS }); } catch(_pa){}
+  _tkCardWaitPaint();
+}
+// 이 주문이 잡은 좌석 홀드 id(payment_orders.metadata.hold_purchase_id) — 모르면 ''
+async function _tkCardHoldOf(oid){
+  if (!window.sb || !oid) return '';
+  try {
+    var r = await window.sb.from('payment_orders').select('metadata').eq('order_id', String(oid)).maybeSingle();
+    var h = String((r && r.data && r.data.metadata && r.data.metadata.hold_purchase_id) || '');
+    return /^PAYH-/.test(h) ? h : '';
+  } catch(_e){ return ''; }
+}
+// 🆕 2026-11-16(적대 리뷰 D1) 결제 대기 중에는 그 결제의 좌석 홀드를 다른 길(상세 닫기 · 다른 회차 결제 · 5분 카운트다운)이 반납하지 않는다 —
+//   카카오페이 결제는 크롬에서 아직 끝날 수 있다. 반납은 이 시트의 「결제 취소하고 좌석 반납」 · 실패 · 12분 시간 초과에서만.
+//   홀드 id 를 아직 모르면(주문을 읽는 중) 어느 홀드든 지킨다.
+// 🆕 2026-11-16(적대 리뷰 1차 S1-SPLIT-01 · 05) 그 홀드의 인원·잡은 시각까지 — {id, pax, at} · 모르면 id 만(또는 null)
+//   같은 회차·인원으로 다시 결제할 때 그 홀드를 그대로 쓰고, 대기를 서버의 절대 상한(홀드 시각 + 20분)보다 오래 끌지 않으려고 쓴다
+async function _tkCardHoldInfo(oid){
+  var id = await _tkCardHoldOf(oid);
+  if (!id) return null;
+  var info = { id: id, pax: 0, at: 0 };
+  try {
+    var r = await window.sb.from('tickets').select('purchase_id, party_size, created_at, status').eq('purchase_id', id).limit(1);
+    var row = r && !r.error && Array.isArray(r.data) ? r.data[0] : null;
+    if (row) { info.pax = parseInt(row.party_size, 10) || 0; info.at = Date.parse(row.created_at || '') || 0; info.status = String(row.status || ''); }
+  } catch(_e){}
+  return info;
+}
+// 🆕 2026-11-21(적대 리뷰 3차 S1R3-SPLIT-05) 그 좌석 홀드 줄이 지금 어떤가 — 'hold'(그대로) · 'bought'(구매로 바뀜 — 앞의 다른 결제가 끝났을 수 있다) · 'gone'(풀림·없음) · null(못 읽음)
+//   종전엔 「hold 가 아니다」를 전부 「풀렸다」로 읽어, 앞 결제(크롬)로 산 좌석에 「좌석을 반납했어요 — 청구되지 않습니다」라고 했다
+async function _tkCardHoldState(pid){
+  if (!window.sb || !pid) return null;
+  try {
+    var g = await window.sb.from('tickets').select('status').eq('purchase_id', String(pid)).limit(1);
+    if (!g || g.error || !Array.isArray(g.data)) return null;
+    if (!g.data.length) return 'gone';
+    return _tkHoldStateOf((g.data[0] && g.data[0].status) || '');
+  } catch(_e){ return null; }
+}
+function _tkHoldStateOf(status){
+  var s0 = String(status || '').toLowerCase();
+  if (s0 === 'hold') return 'hold';
+  if (!s0 || /^(cancel|expired|fail|refund|released|void)/.test(s0)) return 'gone';
+  return 'bought';   // active · used · manual · pending_confirm … — 좌석이 이 회원의 예약이 됐다
+}
+function _tkCardWaitHolds(pid){
+  var w = _tkCardWait;
+  // 🆕 2026-11-27(R2-S2W-APPRLOST-01) 대기 시트가 없어도(페이지가 새로 떠 아직 다시 열지 못했다) 승인 결과를 기다리는 주문의 좌석은 지킨다 — 기억(_tkApprHolds)
+  if (pid && _tkApprHolds(pid)) return true;
+  if (!w || !pid) return false;
+  return !w.hold || w.hold === String(pid);
+}
+// 🆕 2026-11-21(출시 검토 R1-APP-01 · 02) 이 주문은 승인 요청이 나가 결과를 기다리는 중인가 — pending + unknown:*(toss-confirm 이 결제키를 받아 토스에 승인을 요청하기 직전에 단다)이고
+//   서버가 그 좌석을 지키는 동안(표시를 단 때 + 12분 — _tkOrderKeepEndDev · 서버 20261116_card_hold_keep.sql 과 같은 시계)만.
+//   이 동안은 「미결제」가 아니다 — 승인이 뒤늦게 될 수 있다. 「다시 결제하기」(서버 울타리가 payment_pending 으로 막는다) · 「결제 취소하고 좌석 반납」
+//   (반납 뒤 승인되면 좌석 없이 승인 → 좌석 상실·자동 취소 · 매진 회차면 전 회원 취소표 푸시)을 하지 않는다. 옛 서버(표시 없음)에서는 언제나 false(종전 그대로)
+function _tkCardApproving(oid){
+  try {
+    var row = _tkCardRow[String(oid || '')];
+    if (!row || row.st !== 'pending' || !/^unknown:/.test(String(row.fr || ''))) return false;
+    var ke = _tkOrderKeepEndDev(row);
+    return !!(ke && Date.now() < ke.end);
+  } catch(_e){ return false; }
+}
+// 🆕 2026-11-21(출시 검토 R1-APP-01) 승인 결과를 기다리는 앞 주문을 대기 시트로 지킨다 — 그 주문의 좌석(홀드)을 상세 닫기·다른 결제가 반납하지 않고, 결과를 자동으로 본다.
+//   서버가 지키는 끝(표시 + 12분)까지 — 대기 시작 시각을 그 끝 − 12분으로 맞춘다(_tkCardWaitTick 의 끝 = max(시작 + 12분, 서버 지킴 끝)).
+//   결제가 갈라질 수 있는 기기(앱 1.03 · 설치 웹앱)면 결제 왕복 기억도 다시 단다 — 앱으로 돌아오면 다시 확인한다(_tossRecoverTrip)
+//   🔧 2026-11-27(출시 검토 2차 R2-APP-02 · R2-COMBO-APPR-01 · R2-S2W-APPRLOST-01) opts = {pk, amt, rt} — 이 화면이 승인을 직접 요청한 결제면 그 결제키를 대기에 쥐어
+//     대기 시트가 같은 결제키로 승인을 다시 요청한다(_tkCardRedrive · 25초마다 · 같은 멱등 키 — 두 번 청구되지 않는다). 종전엔 주문만 3초마다 읽어 토스가 늦게 승인해도
+//     아무도 확정하지 않았고, 12분 뒤 앱이 좌석을 풀었다(늦은 승인 → 좌석 상실 · 자동 취소). 기기와 무관하게 기억(taam_tkt_appr)도 남긴다 — 페이지가 새로 떠도 다시 연다
+function _tkCardWaitArm(oid, opts){
+  oid = String(oid || '');
+  if (!/^taamtkt_/.test(oid)) return;
+  var ke = _tkOrderKeepEndDev(_tkCardRow[oid]);
+  var at = Date.now();
+  if (ke && ke.end > 0) at = Math.min(at, ke.end - TK_CARD_WAIT_MS);
+  try { if (_tkCardSplitPossible()) { var _tv = _tkCardTripGet(); if (!_tv || _tv.oid !== oid) _tkCardTripSet(oid); } } catch(_t){}
+  var _rec = _tkApprGet(); if (_rec && _rec.oid !== oid) _rec = null;
+  var _pk = String((opts && opts.pk) || (_rec && _rec.pk) || ''), _amt = Number((opts && opts.amt) || (_rec && _rec.amt) || 0) || 0, _rt = String((opts && opts.rt) || (_rec && _rec.rt) || '');
+  try {
+    var _row = _tkCardRow[oid] || {};
+    _tkApprSet(oid, { pk: _pk, amt: _amt, rt: _rt, hold: _row.hold || '', end: (ke && ke.end > 0) ? ke.end : at + TK_CARD_WAIT_MS });
+  } catch(_ap){}
+  _tkCardWaitOpen(oid, at, 'recover');
+  if (_tkCardWait && _tkCardWait.oid === oid && _pk && !_tkCardWait.pk) {
+    _tkCardWait.pk = _pk; _tkCardWait.amt = _amt; _tkCardWait.rt = _rt;
+    _tkCardWait.redriveAt = Date.now();   // 방금 승인을 요청했다(또는 페이지가 새로 떴다) — 다음 요청은 25초 뒤
+    try { _tkCardWaitPaint(); } catch(_wp){}
+  }
+}
+// 🆕 2026-11-27(출시 검토 2차 R2-APP-01 · 02 · R2-COMBO-APPR-01) 승인 결과가 애매하게 끝났다(confirm_retry · 응답을 잃음 · 게이트웨이 5xx · 연결 끊김 · exception) —
+//   그 주문을 읽어 결과가 났으면 그대로 마무리하고, 승인 요청이 나가 결과를 기다리는 중이면 결제키를 쥔 대기 시트로 좌석을 지키며 다시 요청한다.
+//   true = 처리했다(부르는 쪽은 「결제 확인 실패」 토스트를 띄우지 않는다) · false = 주문이 그런 상태가 아니다(종전 안내)
+async function _tkCardAmbiguousAct(oid, pk, amt, rt){
+  if (!/^taamtkt_/.test(String(oid || ''))) return false;
+  try {
+    var _rst = await _tkCardOrderStatus(oid);
+    if (_rst === 'paid' || _rst === 'processing' || _rst === 'canceled' || _rst === 'refund_wait') { await _tkCardStatusAct(oid, _rst); return true; }
+    if (_rst === 'pending' && _tkCardApproving(oid)) { _tkCardWaitArm(oid, { pk: pk, amt: amt, rt: rt }); return true; }
+  } catch(_e){}
+  return false;
+}
+// 🆕 2026-11-27(R2-APP-02 · R2-COMBO-APPR-01) 대기 중인 결제의 승인을 같은 결제키로 다시 요청한다 — 'done'(결과로 마무리했다) · ''(아직 모른다 — 계속 기다린다)
+async function _tkCardRedrive(w){
+  if (!w || !w.pk || !window.sb || !window.sb.functions) return '';
+  var d = null;
+  try {
+    var res = await window.sb.functions.invoke('toss-confirm', { body: { paymentKey: w.pk, orderId: w.oid, amount: w.amt || undefined } });
+    d = (res && !res.error && res.data && typeof res.data === 'object') ? res.data : null;
+  } catch(_e){ d = null; }
+  if (_tkCardWait !== w || !d) return '';
+  if (d.ok) { _tkCardWaitStop(); await _tkCardStatusAct(w.oid, 'paid'); return 'done'; }
+  if (/^(seat_lost|deposit_short|order_closed|amount_mismatch_toss)$/.test(String(d.error || ''))) {
+    var _cardOk = (typeof d.card_refunded === 'boolean') ? d.card_refunded : d.refunded !== false;
+    var _depOk = d.deposit_refunded !== false;
+    _tkCardFr[String(w.oid)] = String(d.error) + (_depOk ? '' : '_dep_failed') + (_cardOk ? '_refunded' : '_refund_failed');
+    _tkCardWaitStop(); await _tkCardFinish(w.oid, (_cardOk && _depOk) ? 'canceled' : 'refund_wait'); return 'done';
+  }
+  if (d.error === 'processing') { if (d.stale) { _tkCardWaitStop(); await _tkCardVerdictAct(w.oid, 'stale'); } else _tkCardProcessingKeep(w.oid); return 'done'; }
+  return '';   // confirm_retry(아직 애매) · confirm_failed(주문이 failed — 다음 확인이 실패 안내로) · 그 밖 — 계속 기다린다
+}
+function _tkCardWaitOpen(oid, at, src){
+  oid = String(oid || '');
+  if (!oid) return;
+  if (_tkCardWait && _tkCardWait.oid !== oid) _tkCardWaitStop();
+  if (!_tkCardWait) {
+    var _nw = { oid: oid, at: Number(at) || Date.now(), src: src || 'recover', timer: null, busy: false, hold: null, holdPax: 0, holdAt: 0, failAt: 0, failMsg: '' };
+    _tkCardWait = _nw;
+    _nw.timer = setInterval(_tkCardWaitTick, 3000);
+    _tkCardHoldInfo(oid).then(function(h){
+      if (_tkCardWait !== _nw || !h) return;
+      _tkCardWaitApplyHold(_nw, h);
+    }).catch(function(){});
+  } else if (src === 'fail' && _tkCardWait.src !== 'processing') {
+    _tkCardWait.src = 'fail';
+  } else if (src === 'processing') {
+    _tkCardWait.src = 'processing';
+  }
+  try { if (typeof _tkStopHoldCountdown === 'function') _tkStopHoldCountdown(); } catch(_sc){}   // 5분 카운트다운이 0 이 되며 좌석을 반납하지 않게 — 결정은 이 시트가 한다
+  try { if (typeof _tkCloseHoldUi === 'function') _tkCloseHoldUi(); } catch(_cu){}
+  _tkCardWaitTakePk(_tkCardWait);
+  _tkCardWaitPaint();
+}
+// 🆕 2026-11-27(출시 검토 3차 R3-APP-REDRIVE-REOPEN-01) 어느 길로 대기 시트를 열든, 이 주문의 승인 기억(taam_tkt_appr)에 결제키가 있으면 그 결제키를 대기에 쥔다.
+//   종전: 앱 1.03 · 설치 웹앱에서 승인이 애매한 뒤 앱을 다시 열면 결제 왕복 복구(_tossRecoverTrip)가 결제키 없이 먼저 시트를 열고, 승인 기억 복구(_tkCardApprBoot)는
+//   「이미 대기가 있다」며 결제키를 넘기지 않았다 — 늦은 승인을 아무도 확정하지 않고(다시 요청 없음) 12분 뒤 좌석이 풀렸으며, 시트는 「브라우저의 다시 확인」을 안내했다.
+//   기억의 계정이 지금 세션과 같을 때만(다른 계정의 기억을 쓰지 않는다) · 첫 다시 요청은 25초 뒤(Arm 과 같다)
+function _tkCardWaitTakePk(w){
+  try {
+    if (!w || w.pk) return;
+    var v = _tkApprGet();
+    if (!v || v.oid !== w.oid || !v.pk) return;
+    _tkCardSessUid().then(function(uid){
+      if (!uid || (v.uid && v.uid !== uid)) return;
+      if (_tkCardWait !== w || w.pk) return;
+      w.pk = v.pk; w.amt = v.amt || 0; w.rt = v.rt || '';
+      w.redriveAt = Date.now();
+      try { _tkCardWaitPaint(); } catch(_wp){}
+    }).catch(function(){});
+  } catch(_e){}
+}
+function _tkCardWaitPaint(){
+  var w = _tkCardWait;
+  if (!w) return;
+  var S = _tossRetStr();
+  var el = document.getElementById('tkPayWaitSheet');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'tkPayWaitSheet';
+    el.setAttribute('data-no-tx', '');
+    el.style.cssText = 'position:fixed;inset:0;z-index:9990;background:rgba(0,0,0,.55);display:flex;align-items:flex-end;justify-content:center;';
+    document.body.appendChild(el);
+  }
+  var proc = (w.src === 'processing');   // 🆕 2026-11-16(RC-S1-01) 카드는 승인됐고 서버가 처리하는 중 — 좌석 반납 버튼 없음
+  // 🆕 2026-11-21(출시 검토 R1-APP-01 · 02) 승인 요청이 나가 결과를 기다리는 중(pending + unknown:*) — 「다시 결제하기」 · 「결제 취소하고 좌석 반납」 없음(처리 중과 같은 모양)
+  var appr = !proc && !w.failedShown && _tkCardApproving(w.oid);
+  el.setAttribute('data-mode', proc ? 'processing' : appr ? 'approving' : 'wait');
+  // 🔧 2026-11-27(R2-S2W-APPRTEXT-02) 「브라우저(크롬·사파리)의 다시 확인」은 결제가 갈라질 수 있는 기기(앱 1.03 · 설치 웹앱)에서, 이 화면이 승인을 직접 요청하지 않았을 때만 —
+  //   앱 1.04 · PC · 브라우저 탭에는 그 화면이 없고, 이 화면이 결제키를 쥐고 있으면(w.pk) 이 화면이 승인을 다시 요청한다(_tkCardRedrive)
+  var _apprM = (appr && (w.pk || !_tkCardSplitPossible())) ? S.appr_m_here : S.appr_m;
+  var body = proc ? S.proc_m : appr ? _apprM : w.failedShown ? S.failed_m : (_tossUaKind() === 'ios') ? S.wait_m_ios : S.wait_m;   // 🆕 2026-11-16(S1R2-SPLIT-C) 승인 거절 — 크롬에서 마칠 결제가 없다
+  // 🔧 2026-11-16(적대 리뷰 1차 S1-RG-01 · SPLIT-01·04) 토스가 알려 준 실패 사유를 보인다 · 같은 좌석으로 바로 다시 결제하는 버튼(좌석을 반납하지 않는다 — 홀드를 안 뒤에만)
+  var _canRetry = !proc && !appr && !!w.hold && !w.holdGone;
+  el.innerHTML = '<div style="width:100%;max-width:480px;background:#fff;border-radius:22px 22px 0 0;padding:24px 20px calc(20px + env(safe-area-inset-bottom,0px));box-sizing:border-box;font-family:\'Noto Sans KR\',sans-serif;">'
+    + '<div style="font-size:17px;font-weight:800;color:#1a1a18;line-height:1.45;word-break:keep-all;">' + _tossRetEsc(proc ? S.proc_t : appr ? S.appr_t : w.src === 'fail' ? S.wait_fail_t : S.wait_t) + '</div>'
+    + (!proc && !appr && w.failMsg ? '<div id="tkPayWaitFailMsg" style="font-size:12.5px;color:#9B1C1C;margin-top:8px;line-height:1.6;word-break:keep-all;font-weight:700;">' + _tossRetEsc(String(w.failMsg).slice(0, 200)) + '</div>' : '')
+    + '<div style="font-size:13.5px;color:#4a443c;margin-top:10px;line-height:1.75;word-break:keep-all;">' + _tossRetEsc(body) + '</div>'
+    + (w.failedShown ? '' : '<div style="display:flex;align-items:center;gap:8px;margin-top:14px;font-size:12px;color:#8C6A6A;font-weight:700;">'
+    +   '<span style="width:14px;height:14px;flex:0 0 14px;border:2px solid #eadfd0;border-top-color:#5C0A14;border-radius:50%;display:inline-block;animation:tossRetSpin .9s linear infinite"></span>'
+    +   '<span>' + _tossRetEsc(S.wait_status) + '</span></div>')
+    + (_canRetry ? '<button type="button" id="tkPayWaitRetry" onclick="tkCardWaitRetry()" style="width:100%;height:48px;margin-top:18px;border:none;border-radius:13px;background:#5C0A14;color:#fff;font-size:14.5px;font-weight:800;cursor:pointer;font-family:inherit;">' + _tossRetEsc(S.retry_pay) + '</button>' : '')
+    + '<button type="button" id="tkPayWaitLater" onclick="tkCardWaitLater()" style="width:100%;height:' + (_canRetry ? '44px;margin-top:9px;border:1px solid #E0C9C9;background:#fff;color:#5C0A14;font-size:13.5px;' : '48px;margin-top:18px;border:none;background:#5C0A14;color:#fff;font-size:14.5px;') + 'border-radius:13px;font-weight:800;cursor:pointer;font-family:inherit;">' + _tossRetEsc(w.failedShown ? S.close : S.wait_btn) + '</button>'
+    + ((proc || appr) ? '' : '<button type="button" id="tkPayWaitCancel" onclick="tkCardWaitCancel()" style="width:100%;height:44px;margin-top:9px;border:1px solid #E0C9C9;border-radius:13px;background:#fff;color:#8C4A4A;font-size:13px;font-weight:800;cursor:pointer;font-family:inherit;">' + _tossRetEsc(S.wait_cancel) + '</button>')
+    + '</div>';
+  // 스피너 키프레임(결제 완료 화면과 같은 것)
+  if (!document.getElementById('tossRetStyle')) {
+    var stl = document.createElement('style'); stl.id = 'tossRetStyle';
+    stl.textContent = '@keyframes tossRetSpin{to{transform:rotate(360deg)}}';
+    (document.head || document.documentElement).appendChild(stl);
+  }
+}
+// 🆕 2026-11-21(S1R3-SPLIT-03 · 05) 대기에 홀드 정보를 채운다 — 처음 열 때 · 실패 안내 · 자동 확인이 홀드를 늦게 알았을 때 모두 같은 길.
+//   홀드가 이미 구매로 바뀌었으면(앞의 다른 결제가 크롬에서 끝났다) 「결제가 완료되었어요」로 끝낸다
+function _tkCardWaitApplyHold(w, h){
+  if (!w || _tkCardWait !== w || !h || !h.id) return;
+  w.hold = h.id; if (h.pax) w.holdPax = h.pax; if (h.at) w.holdAt = h.at;
+  var hs = _tkHoldStateOf(h.status);
+  w.holdGone = !!(h.status && hs !== 'hold');   // 이미 풀린(또는 구매된) 홀드 — 그 좌석으로 다시 결제할 수는 없다
+  if (h.status && hs === 'bought' && !w.cancelling && w.src !== 'processing') {
+    var _o = w.oid; _tkCardWaitStop(); _tkCardFinish(_o, 'paid').catch(function(){}); return;
+  }
+  if (document.getElementById('tkPayWaitSheet') && !w.cancelling) _tkCardWaitPaint();   // 「다시 결제하기」는 홀드를 안 뒤에 보인다
+}
+// 시트만 닫는다(자동 확인은 계속)
+function _tkCardWaitClose(){ try { var el = document.getElementById('tkPayWaitSheet'); if (el) el.remove(); } catch(_e){} }
+// 대기를 끝낸다 — oid 를 주면 그 주문의 대기일 때만
+function _tkCardWaitStop(oid){
+  if (oid && _tkCardWait && _tkCardWait.oid !== String(oid)) return;
+  if (_tkCardWait && _tkCardWait.timer) { try { clearInterval(_tkCardWait.timer); } catch(_e){} }
+  _tkCardWait = null;
+  _tkCardWaitClose();
+}
+// 🆕 2026-11-16(적대 리뷰 2차 S1R2-SPLIT-C) 대기 중인 결제가 실패(토스 승인 거절)로 끝났다 — 시트를 실패 안내로(한 번) · 좌석은 지킨다 · 홀드가 아직 있는지 다시 본다
+function _tkCardWaitFailed(w){
+  if (!w || _tkCardWait !== w) return;
+  if (w.failedShown) return;
+  w.failedShown = true;
+  w.src = 'fail';
+  try { var _fr = String(_tkCardFr[String(w.oid)] || ''); if (_fr && !w.failMsg && !/^unknown:/.test(_fr)) w.failMsg = _fr.slice(0, 200); } catch(_f){}
+  _tkCardWaitPaint();
+  _tkCardHoldInfo(w.oid).then(function(h){
+    if (_tkCardWait !== w || !h) return;
+    _tkCardWaitApplyHold(w, h);
+  }).catch(function(){});
+}
+async function _tkCardWaitTick(){
+  var w = _tkCardWait;
+  if (!w || w.busy) return;
+  if (document.visibilityState && document.visibilityState !== 'visible') return;   // 보이는 동안만
+  if (window._tossConfirmRunning) return;   // 이 화면에서 승인이 도는 중(그쪽이 끝낸다)
+  // 🔧 2026-11-16(적대 리뷰 1차 S1-SPLIT-05) 서버는 주문 12분 · 홀드 시각 + 20분 중 먼저 오는 때까지 지킨다 — 대기도 그보다 길게 끌지 않는다
+  //   (종전엔 홀드를 잡고 몇 분 뒤 결제창을 열면 서버가 홀드를 먼저 풀었는데 이 시트는 「결제를 마무리해 주세요」라고 했다)
+  w.busy = true;
+  var st = null;
+  try { st = await _tkCardOrderStatus(w.oid); } finally { w.busy = false; }
+  if (_tkCardWait !== w) return;   // 그 사이 닫혔다
+  if (st === 'none') { _tkCardWaitStop(); try { _tkCardTripClear(w.oid); } catch(_e){} return; }   // 🔧 2026-11-16(S1-SPLIT-03) 내 주문이 아니다(다른 계정 · 로그아웃) — 조용히 끝낸다
+  // 🔧 2026-11-21(적대 리뷰 3차 S1R3-HK3-01·02) 대기 끝 = 서버 홀드 지킴 끝과 같은 시계 — 결제창을 연 때 + 12분, 그리고 서버가 이 주문으로 더 지키면 그 끝
+  //   (결제키를 받아 승인 요청이 나간 주문은 표시를 단 때 + 12분 · 크롬에서 승인 거절된 주문은 거절한 때 + 12분). 홀드 시각 + 30분은 넘지 않는다
+  var _oke = _tkOrderKeepEndDev(_tkCardRow[w.oid]);
+  var _wEnd = Math.max(w.at + TK_CARD_WAIT_MS, (_oke && _oke.end) || 0);
+  var expired = Date.now() > _wEnd || (w.holdAt > 0 && Date.now() - w.holdAt > TK_CARD_HOLD_CAP_MS);
+  // 🆕 2026-11-21(적대 리뷰 3차 S1R3-SPLIT-03) 처음 열 때 홀드를 못 읽었으면(그때 주문 읽기도 실패) 주문을 읽은 지금 다시 채운다 — 「다시 결제하기」가 12분 내내 안 보이던 것
+  if (st && !w.hold && !w.holdFetching && (!w.holdTry || Date.now() - w.holdTry > 6000) && _tkCardRow[w.oid] && _tkCardRow[w.oid].hold) {
+    w.holdTry = Date.now(); w.holdFetching = true;
+    _tkCardHoldInfo(w.oid).then(function(h){ w.holdFetching = false; if (_tkCardWait === w && h) _tkCardWaitApplyHold(w, h); }).catch(function(){ w.holdFetching = false; });
+  }
+  // 🆕 2026-11-21(적대 리뷰 3차 S1R3-SPLIT-05) 이 주문은 아직 미결제·실패인데 좌석이 구매로 바뀌었다 — 앞의 다른 결제(「다시 결제하기」 전의 주문)가 크롬에서 끝났다.
+  //   「결제가 완료되었어요」로 끝낸다(종전엔 계속 「결제가 완료되지 않았어요」 · 「좌석을 반납했어요」 · 「좌석은 풀었어요」라고 했다)
+  if ((st === 'pending' || st === 'failed') && w.hold && (!w.boughtTry || Date.now() - w.boughtTry > 9000)) {
+    w.boughtTry = Date.now();
+    var _hs = await _tkCardHoldState(w.hold);
+    if (_tkCardWait !== w) return;
+    if (_hs === 'bought') { _tkCardWaitStop(); await _tkCardFinish(w.oid, 'paid'); return; }
+  }
+  // 🔧 2026-11-16(적대 리뷰 S1-RV-01) 실패 기록은 두 번(5초 이상 사이) 보고 믿는다 — 겹친 승인 중 잠깐 적힌 failed 가 곧 paid 로 고쳐지는 틈에
+  //   「청구되지 않음」·좌석 반납을 하지 않게(서버는 승인된 결제면 failed 를 paid 로 되돌린다)
+  if (st === 'failed') {
+    if (!w.failAt) { w.failAt = Date.now(); return; }
+    if (Date.now() - w.failAt < 5000) return;
+  } else w.failAt = 0;
+  // 🔧 2026-11-16(재검증 RC-S1-01) 승인됐다(paid) · 처리 중(processing) — 「완료」라 하기 전에 티켓·서버 결과를 본다.
+  //   처리 중이면 좌석을 지키며 계속 본다(12분 시간 초과로 반납하지 않는다 — 승인된 결제다) · 서버에는 15초에 한 번만 묻는다
+  if (st === 'paid' || st === 'processing') {
+    if (st === 'processing' && w.askAt && Date.now() - w.askAt < 15000) { if (!w.proc) w.proc = Date.now(); return; }
+    if (st === 'processing') w.askAt = Date.now();
+    var v;
+    w.busy = true;
+    try { v = await _tkCardPaidCheck(w.oid, st); } finally { w.busy = false; }
+    if (_tkCardWait !== w) return;
+    if (v === 'processing') {
+      if (!w.proc) w.proc = Date.now();
+      if (w.src !== 'processing') { w.src = 'processing'; if (document.getElementById('tkPayWaitSheet')) _tkCardWaitPaint(); }
+      if (Date.now() - w.proc > TK_CARD_PROC_MS) { _tkCardWaitStop(); await _tkCardVerdictAct(w.oid, 'checking'); }
+      return;
+    }
+    _tkCardWaitStop(); await _tkCardVerdictAct(w.oid, v); return;
+  }
+  // 🔧 2026-11-16(적대 리뷰 2차 S1R2-SPLIT-C) 토스가 크롬에서 승인을 거절했다(failed) — 좌석을 풀지 않는다. 크롬 화면은 「TAAM 앱으로 돌아가 「다시 결제하기」로
+  //   다시 시도해 주세요」라고 했다(결제창 실패 복귀 _tkCardFailReturn · ?toss_done=fail 도 좌석을 지킨다). 종전엔 이 자동 확인만 좌석을 풀고
+  //   「잡아둔 좌석은 풀었어요」라고 해 크롬과 엇갈렸다(매진 회차면 전 회원 취소표 푸시). 시트를 실패 안내로 바꿔 「다시 결제하기」 · 「좌석 반납」을 고르게 하고,
+  //   12분이 지나면 종전대로 반납한다(서버도 실패한 주문의 홀드는 5분 규칙으로 정리한다)
+  if (st === 'failed' && !expired) { _tkCardWaitFailed(w); return; }
+  if (st === 'canceled' || st === 'failed' || st === 'refund_wait') { _tkCardWaitStop(); await _tkCardStatusAct(w.oid, st); return; }
+  // 🆕 2026-11-27(출시 검토 2차 R2-APP-02 · R2-COMBO-APPR-01) 승인 요청이 나가 결과를 모르는 결제 — 이 화면이 결제키를 쥐고 있으면 같은 결제키로 승인을 다시 요청한다(25초마다).
+  //   토스가 그 사이 승인했으면 저장된 응답으로 확정되고(서버가 토스의 지금 상태를 다시 본다 — 그 사이 취소된 결제는 닫는다), 아직 애매하면 계속 기다린다
+  if (st === 'pending' && !expired && !w.cancelling && !w.failedShown && w.pk && _tkCardApproving(w.oid)
+      && (!w.redriveAt || Date.now() - w.redriveAt >= TK_CARD_REDRIVE_MS)) {
+    w.redriveAt = Date.now();
+    var _rd = '';
+    w.busy = true;
+    try { _rd = await _tkCardRedrive(w); } catch(_re){ _rd = ''; } finally { w.busy = false; }
+    if (_rd === 'done' || _tkCardWait !== w) return;
+  }
+  // 🆕 2026-11-21(출시 검토 R1-APP-01 · 02) 미결제 ↔ 승인 요청 중(표시)이 바뀌었으면 시트를 다시 그린다 — 승인 요청 중엔 다시 결제·좌석 반납 버튼이 없다
+  if (st === 'pending' && !expired && !w.cancelling && !w.failedShown) {
+    try {
+      var _sh = document.getElementById('tkPayWaitSheet');
+      var _want = (w.src === 'processing') ? 'processing' : (_tkCardApproving(w.oid) ? 'approving' : 'wait');
+      if (_sh && _sh.getAttribute('data-mode') !== _want) _tkCardWaitPaint();
+    } catch(_rp){}
+  }
+  if (expired) {
+    _tkCardWaitStop();
+    if (st === 'pending') await _tkCardStatusAct(w.oid, 'timeout');
+    else {
+      try { _tkCardTripClear(w.oid); } catch(_e){}
+      var S = _tossRetStr(); showToast('⚠', S.unknown_t, S.unknown_m, { raw: true });
+    }
+  }
+}
+// 주문 상태대로 마무리한다 — paid · processing · canceled · refund_wait · failed · timeout(12분 지나도 pending)
+//   🔧 2026-11-16(재검증 RC-S1-01) paid · processing 은 바로 「완료」라 하지 않는다 — 이 주문의 티켓 · 서버의 결과를 먼저 본다(_tkCardPaidCheck)
+async function _tkCardStatusAct(oid, st){
+  if (st === 'paid' || st === 'processing') {
+    var v = await _tkCardPaidCheck(oid, st);
+    return await _tkCardVerdictAct(oid, v);
+  }
+  return await _tkCardFinish(oid, st);
+}
+async function _tkCardFinish(oid, st){
+  var S = _tossRetStr();
+  try { _tkApprClear(oid); } catch(_ac){}   // 🆕 2026-11-27(R2-S2W-APPRLOST-01) 결과가 났다 — 승인 대기 기억을 지운다(아래 반납이 그 기억에 막히지 않게)
+  if (st === 'paid') {
+    try { window._tkSeatHoldId = null; window._tkSeatHoldPax = 0; } catch(_hc){}
+    try { _tkCardTripClear(oid); _tkCardWaitStop(oid); _tossClearTrip(); } catch(_e){}
+    showToast('✓', S.paid_t, S.paid_m, { raw: true });
+    try { if (typeof loadDeposit === 'function') loadDeposit(); } catch(_le){}
+    try { if (typeof loadPurchase === 'function') await loadPurchase(); } catch(_pe){}
+    try { if (typeof ticketHistRender === 'function') ticketHistRender(0); } catch(_re){}
+    try { if (typeof _tkSyncFromServer === 'function') _tkSyncFromServer(true); } catch(_se){}
+    try { if (typeof renderTicketList === 'function') renderTicketList(); } catch(_re2){}
+    return;
+  }
+  var _fr = String(_tkCardFr[String(oid)] || '');
+  if (st === 'canceled' || st === 'refund_wait') {
+    // 서버가 승인 뒤 확정하지 못해(좌석 매진·예치금 변동) 카드 승인을 취소했다 · refund_wait = 그 취소까지 실패했다(출금됐다면 문의)
+    try { _tkCardTripClear(oid); _tkCardWaitStop(oid); _tossClearTrip(); } catch(_e){}
+    var _ct = /^seat_lost/.test(_fr) ? S.seat_t : /^deposit_short/.test(_fr) ? S.deposit_t : S.canceled_t;
+    // 🔧 2026-11-16(S1-MONEY-01) 카드는 취소됐는데 예치금 환원이 안 됐다(_dep_failed · _dep_unknown) — 「전액 취소」가 아니라 「TAAM 이 확인해 돌려드립니다」
+    var _cm = /_refund_failed$/.test(_fr) ? S.refund_wait : /_dep_(failed|unknown)_/.test(_fr) ? S.dep_wait : (st === 'refund_wait') ? S.refund_wait : (_ct === S.canceled_t ? S.canceled_m : S.refund_ok);
+    showToast('⚠', _ct, _cm, { raw: true });
+    try { if (typeof loadDeposit === 'function') loadDeposit(); } catch(_le){}
+    try { if (typeof _tkSyncFromServer === 'function') _tkSyncFromServer(true); } catch(_se){}
+    return;
+  }
+  // failed · timeout — 돈은 나가지 않았다. 이 결제의 좌석 홀드를 돌려준다(대기를 먼저 끝낸다 — 대기 중 홀드 지킴이 이 반납을 막지 않게)
+  //   🔧 2026-11-16(적대 리뷰 1차 S1-SPLIT-02) 반납이 실제로 됐을 때만 「풀었어요」 — 못 했으면 그렇게 말한다(서버가 곧 푼다)
+  var _kh = (_tkCardWait && _tkCardWait.oid === String(oid)) ? _tkCardWait.hold : null;
+  try { _tkCardWaitStop(oid); } catch(_ws){}
+  var _rel = await _tkCardReleaseHold(oid, _kh);
+  try { if (typeof _tkCloseHoldUi === 'function') _tkCloseHoldUi(); } catch(_ue){}
+  try { _tkCardTripClear(oid); _tossClearTrip(); } catch(_e){}
+  if (_rel === 'bought') { await _tkCardFinish(oid, 'paid'); return; }   // 🆕 2026-11-21(S1R3-SPLIT-05) 좌석은 앞 결제로 이미 구매됐다
+  // 🆕 2026-11-21(출시 검토 R1-APP-01) 승인 요청이 나간 채(표시) 서버 지킴이 끝났다 — 「결제가 완료되지 않았어요」가 아니라 「승인 결과를 아직 모른다」
+  //   (카드가 청구됐을 수 있다 · 서버가 슈퍼어드민에게 알리고, 같은 회차를 다시 결제하면 앞 결제를 먼저 토스에 확인한다)
+  if (st === 'timeout' && /^unknown:/.test(_fr)) showToast('⚠', S.unknown_t, _rel ? S.appr_timeout_m : S.release_fail_m, { raw: true });
+  else if (_rel) showToast('⚠', S.wait_fail_t, S.timeout_m, { raw: true });
+  else showToast('⚠', S.wait_fail_t, S.release_fail_m, { raw: true });
+  try { if (typeof _tkSyncFromServer === 'function') _tkSyncFromServer(true); } catch(_se){}
+}
+// 이 주문의 좌석 홀드만 돌려준다 — 그 사이 회원이 다른 회차의 결제를 시작했으면 그 홀드는 건드리지 않는다
+//   🔧 2026-11-16(적대 리뷰 1차 S1-SPLIT-02) 결과를 정직하게 돌려준다(true = 이제 그 홀드는 없다) — 종전엔 부르는 쪽이 결과를 안 보고 「반납했어요」라고 했다.
+//     주문을 다시 못 읽어도 이미 아는 홀드 id(knownHold · 주문을 읽어 둔 값)로 반납한다. RPC 가 false(0행)면 그 홀드가 아직 남았는지 다시 본다
+//   🔧 2026-11-21(적대 리뷰 3차 S1R3-SPLIT-05) 'bought' = 그 홀드가 풀린 게 아니라 **구매로 바뀌었다**(앞의 다른 결제가 크롬에서 끝났다) — 부르는 쪽은 「반납했어요」가 아니라 「결제가 완료되었어요」
+async function _tkCardReleaseHold(oid, knownHold){
+  if (!window.sb || !oid) return false;
+  var h = await _tkCardHoldOf(oid);
+  if (!h) { var _kr = _tkCardRow[String(oid)]; h = String(knownHold || (_kr && _kr.hold) || ''); }
+  if (!/^PAYH-/.test(h)) return false;   // 모르면 손대지 않는다 — 서버가 정리한다
+  var after = async function(){   // 반납이 0행이었거나 실패했다 — 그 홀드가 지금 어떤가: 'bought' · true(풀림) · false(그대로 · 못 읽음)
+    var hs = await _tkCardHoldState(h);
+    if (hs === 'bought') { if (window._tkSeatHoldId === h) { window._tkSeatHoldId = null; window._tkSeatHoldPax = 0; } return 'bought'; }
+    return hs === 'gone';
+  };
+  try {
+    var rr = await window.sb.rpc('taam_release_seat_hold', { p_purchase_id: h });
+    if (rr && rr.error) throw rr.error;
+    if (rr && rr.data === false) {
+      var _a = await after();
+      if (_a === false) throw new Error('release_noop');
+      if (_a === 'bought') return 'bought';
+    }
+    if (window._tkSeatHoldId === h) { window._tkSeatHoldId = null; window._tkSeatHoldPax = 0; }
+    return true;
+  } catch(_e2){
+    if (window._tkSeatHoldId === h && typeof _tkReleaseSeatHold === 'function') {
+      try { await _tkReleaseSeatHold(); } catch(_e3){}
+      if (window._tkSeatHoldId !== h) { var _b = await _tkCardHoldState(h); return _b === 'bought' ? 'bought' : true; }   // 직접 취소로 풀었다(또는 이미 구매)
+    }
+    return await after();
+  }
+}
+// [기다리기] — 시트만 닫는다. 자동 확인은 계속 돈다
+window.tkCardWaitLater = function(){
+  _tkCardWaitClose();
+  if (_tkCardWait && _tkCardWait.failedShown) return;   // 🆕 2026-11-16(S1R2-SPLIT-C) 실패 안내의 「닫기」 — 좌석은 그대로(같은 회차 「결제하기」가 그 좌석을 쓴다)
+  var S = _tossRetStr(); showToast('⏳', (_tkCardWait && _tkCardWait.src === 'processing') ? S.proc_t : (_tkCardWait && _tkCardApproving(_tkCardWait.oid)) ? S.appr_t : S.wait_t, S.wait_bg, { raw: true });
+};
+// [결제 취소하고 좌석 반납] — 마지막으로 한 번 더 묻고(그 사이 끝났을 수 있다) 이 결제의 홀드를 돌려준다
+window.tkCardWaitCancel = async function(){
+  var w = _tkCardWait;
+  if (!w || w.cancelling) return;
+  w.cancelling = true;
+  try { var b1 = document.getElementById('tkPayWaitCancel'), b2 = document.getElementById('tkPayWaitLater'), b3 = document.getElementById('tkPayWaitRetry'); if (b1) b1.disabled = true; if (b2) b2.disabled = true; if (b3) b3.disabled = true; } catch(_d){}
+  var st = await _tkCardOrderStatus(w.oid);
+  // 🔧 2026-11-16(재검증 RC-S1-01) 그 사이 승인됐다(paid · 처리 중) — 반납하지 않는다(승인된 결제의 좌석을 풀면 승인이 좌석 없이 취소된다)
+  if (st === 'paid' || st === 'processing' || st === 'canceled' || st === 'refund_wait') { _tkCardWaitStop(); await _tkCardStatusAct(w.oid, st); return; }
+  if (st === 'none') { _tkCardWaitStop(); try { _tkCardTripClear(w.oid); _tossClearTrip(); } catch(_e){} return; }   // 🔧 2026-11-16(S1-SPLIT-03) 내 주문이 아니다 — 반납할 내 좌석도 없다
+  // 🆕 2026-11-21(출시 검토 R1-APP-02) 승인 요청이 나가 결과를 기다리는 중 — 반납하지 않는다(브라우저에서 이미 결제를 마쳤다 · 뒤늦게 승인되면 좌석 없이 승인되거나
+  //   「청구되지 않습니다」라고 한 뒤 청구된다). 시트를 승인 확인 중으로 다시 그리고 알린다 — 결과가 나면 자동으로 반영된다
+  if (st === 'pending' && _tkCardApproving(w.oid)) {
+    w.cancelling = false;
+    if (_tkCardWait === w) _tkCardWaitPaint();
+    var _SA = _tossRetStr(); showToast('⏳', _SA.appr_t, _SA.appr_block, { raw: true });
+    return;
+  }
+  _tkCardWaitStop();
+  try { _tkApprClear(w.oid); } catch(_ac){}   // 🆕 2026-11-27 승인 결과를 기다리는 주문이 아니다 — 그 기억이 아래 반납을 막지 않게
+  var S = _tossRetStr();
+  // 🔧 2026-11-16(적대 리뷰 1차 S1-SPLIT-02) 반납이 실제로 됐을 때만 「반납했어요」 — 아는 홀드 id 로도 반납하고, 못 했으면 기억을 남겨 다시 할 수 있게 한다
+  var _ok = await _tkCardReleaseHold(w.oid, w.hold);
+  try { if (typeof _tkCloseHoldUi === 'function') _tkCloseHoldUi(); } catch(_ue){}
+  if (_ok === 'bought') { await _tkCardFinish(w.oid, 'paid'); return; }   // 🆕 2026-11-21(S1R3-SPLIT-05) 앞 결제로 이미 산 좌석 — 반납이 아니라 완료
+  if (_ok) {
+    try { _tkCardTripClear(w.oid); _tossClearTrip(); _tkApprClear(w.oid); } catch(_e){}
+    showToast('✓', S.released_t, S.released_m, { raw: true });
+  } else {
+    showToast('⚠', S.release_fail_t, S.release_fail_m, { raw: true });   // 기억은 남긴다 — 다음에 앱으로 돌아오면 시트가 다시 뜨고 반납을 다시 할 수 있다
+  }
+  try { if (typeof _tkSyncFromServer === 'function') _tkSyncFromServer(true); } catch(_se){}
+};
+// 🆕 2026-11-16(적대 리뷰 1차 S1-SPLIT-01 · RG-01) [다시 결제하기] — 앞 카드 결제를 접고 **같은 좌석(홀드)으로** 다시 결제한다. 좌석은 반납하지 않는다.
+//   종전엔 다시 결제하려면 「결제 취소하고 좌석 반납」뿐이었다 — 매진 회차면 반납 순간 전 회원에게 취소표 푸시가 나가고 그 사이 남이 살 수 있었다.
+//   앞 결제가 크롬에서 뒤늦게 끝나도 돈은 안전하다: 좌석은 이미 이 결제(또는 새 결제)로 확정됐으니 늦은 쪽은 toss-confirm 이 좌석 상실로 보고 자동 취소한다.
+window.tkCardWaitRetry = async function(){
+  var w = _tkCardWait;
+  if (!w || w.cancelling || w.src === 'processing') return;
+  if (!w.hold || w.holdGone) { try { _tkCardWaitPaint(); } catch(_p){} return; }
+  w.cancelling = true;
+  var st = await _tkCardOrderStatus(w.oid);
+  if (_tkCardWait !== w) return;
+  if (st === 'paid' || st === 'processing' || st === 'canceled' || st === 'refund_wait') { _tkCardWaitStop(); await _tkCardStatusAct(w.oid, st); return; }
+  if (st === 'none') { _tkCardWaitStop(); try { _tkCardTripClear(w.oid); _tossClearTrip(); } catch(_e){} return; }
+  // 🆕 2026-11-21(출시 검토 R1-APP-01) 승인 요청이 나가 결과를 기다리는 중 — 대기를 끝내지 않는다(서버도 새 주문을 payment_pending 으로 막는다 ·
+  //   종전엔 여기서 대기·결제 왕복 기억을 먼저 지운 뒤 울타리에 막혀, 상세를 닫으면 그 좌석이 반납됐다)
+  if (st === 'pending' && _tkCardApproving(w.oid)) {
+    w.cancelling = false;
+    _tkCardWaitPaint();
+    var _SR = _tossRetStr(); showToast('⏳', _SR.appr_t, _SR.appr_block, { raw: true });
+    return;
+  }
+  var tid = String(w.hold).replace(/^PAYH-/, '').replace(/_\d+$/, '');
+  _tkCardAdoptHold(w);
+  _tkCardWaitStop();
+  try { _tkCardTripClear(w.oid); _tossClearTrip(); _tkApprClear(w.oid); } catch(_e){}
+  var S = _tossRetStr();
+  var cur = (typeof currentTicket !== 'undefined') ? currentTicket : null;
+  if (cur && String(cur.id) === tid && typeof openTdPayPopup === 'function') {
+    if (w.holdPax > 0 && typeof _tdPax !== 'undefined' && _tdPax !== w.holdPax) { try { _tdPax = w.holdPax; } catch(_px){} }
+    try { await openTdPayPopup(); } catch(_op){ console.warn('[tkCardWaitRetry] 결제 팝업 실패:', _op && _op.message); }
+    return;
+  }
+  // 그 회차 화면이 아니다 — 회차를 열어 「결제하기」를 누르게 한다(좌석은 그대로 · 5분 카운트다운은 결제 팝업이 다시 센다)
+  showToast('↺', S.retry_pay, S.retry_go, { raw: true });
+  try { if (tid && typeof _taamOpenTicketById === 'function') _taamOpenTicketById(tid); } catch(_ot){}
+};
+// 대기 중이던 결제의 홀드를 이 화면의 「지금 잡고 있는 홀드」로 삼는다(다음 결제가 그 홀드를 그대로 쓴다) — 서버가 지키는 끝 시각도 함께
+function _tkCardAdoptHold(w){
+  if (!w || !w.hold) return;
+  try {
+    var _prev = window._tkSeatHoldId;
+    window._tkSeatHoldId = w.hold;
+    // 인원을 모르면(홀드 행을 못 읽음) 맞는다고 짐작하지 않는다 — 결제 팝업이 인원이 다르다고 보고 새로 잡는다(다른 인원의 홀드로 결제하면 금액·좌석이 어긋난다)
+    if (w.holdPax > 0) window._tkSeatHoldPax = w.holdPax;
+    else if (_prev !== w.hold) window._tkSeatHoldPax = 0;
+    var end = (w.at || Date.now()) + TK_CARD_WAIT_MS;   // 앞 주문(pending)이 지키는 끝 — 서버 규칙(주문 12분)
+    var _ake = _tkOrderKeepEndDev(_tkCardRow[w.oid]);   // 🆕 2026-11-21(S1R3-HK3-01·02) 승인 요청 나감 · 크롬 승인 거절은 그 때부터 12분
+    if (_ake && _ake.end > end) end = _ake.end;
+    if (w.holdAt > 0) end = Math.min(end, w.holdAt + TK_CARD_HOLD_CAP_MS);
+    window._tkSeatHoldMeta = { id: w.hold, at: w.holdAt || 0, end: end };
+  } catch(_e){}
+}
+// 결제 시작 시각 — 티켓 카드 결제 기억 → 이 탭의 왕복 표시 순
+function _tkCardTripAt(oid){
+  var v = _tkCardTripGet();
+  if (v && v.oid === String(oid)) return v.at;
+  try {
+    if (sessionStorage.getItem('toss_trip_order') === String(oid)) return parseInt(sessionStorage.getItem('toss_trip_at') || '0', 10) || 0;
+  } catch(_e){}
+  return 0;
+}
+// 결제창에서 실패·취소(failUrl)로 돌아왔다 — 「취소되었습니다」라고 하기 전에 주문을 본다
+//   크롬에서 카카오페이로 결제를 마쳤는데 앱의 결제창이 취소로 돌아올 수 있다(paid) · 아직 크롬에서 결제 중일 수 있다(pending)
+//   🔧 2026-11-16(적대 리뷰 1차 S1-RG-01) 토스가 알려 준 실패 코드(code)를 본다 — 크롬에서 결제가 아직 끝날 수 있는 것은 「결제창을 닫음」
+//     (PAY_PROCESS_CANCELED · 코드 없음)뿐이다. 카드사 거절·한도 초과 등은 이 결제창 안에서 끝난 실패라 종전처럼
+//     사유를 보이고(「결제가 취소되었습니다 · <사유>」) 좌석은 그대로 둬 바로 다시 결제할 수 있게 한다(종전엔 이것까지 대기 시트로 12분 막았다)
+//   🔧 2026-11-16(적대 리뷰 2차 S1R2-NORM-02) PAY_PROCESS_ABORTED 를 뺐다 — 토스 문구 「결제 진행 중 승인에 실패하여 결제가 중단되었습니다」는
+//     결제창 안에서 승인이 실패한 것이다(크롬에서 이어 마칠 결제가 없다). 카드사 거절과 같이 사유를 보이고 좌석을 그대로 둔다
+var TK_CARD_FAIL_SPLIT_RE = /^PAY_PROCESS_CANCELED$/;
+async function _tkCardFailReturn(oid, failMsg, failCode){
+  window._tkCardFailAt = Date.now();
+  try {
+    var at = _tkCardTripAt(oid);
+    var _code = String(failCode || '');
+    var _maySplit = !_code || TK_CARD_FAIL_SPLIT_RE.test(_code);
+    // 결제가 다른 앱·브라우저에서 아직 진행 중일 수 있나 — 갈라질 수 있는 기기(앱·설치 웹앱)에서 결제창을 연 지 12분 안 · 결제창을 닫거나 중단한 실패만
+    var young = !!(at && Date.now() - at < TK_CARD_WAIT_MS) && _tkCardSplitPossible() && _maySplit;
+    var _cx = function(){
+      try { _tkCardTripClear(oid); } catch(_tc){}   // 🔧 2026-11-16(D3) 끝난 결제의 기억을 지운다 — 다음 부팅·탭 전환이 같은 주문으로 또 안내하지 않게
+      if (typeof showToast === 'function') showToast('⚠','결제가 취소되었습니다', failMsg || '다시 시도해주세요');
+    };
+    var _open = function(){
+      try { _tossClearTrip(); } catch(_e){}
+      _tkCardWaitOpen(oid, at, 'fail');
+      if (_tkCardWait && _tkCardWait.oid === String(oid) && failMsg) { _tkCardWait.failMsg = String(failMsg); _tkCardWaitPaint(); }
+    };
+    var u = await _tossWaitUser();
+    // 🔧 2026-11-21(적대 리뷰 3차 S1R3-NORM-01) 인증 조회만 실패하고 기기에 세션은 있는 웹 회원 — 「로그인 없는 크롬」 화면이 아니라 종전 웹 안내로(카드사 사유를 잃지 않게)
+    if (!u && !_tossIsNative()) u = await _tossStoredSessUser();
+    if (!u) {
+      if (!_tossIsNative()) { _tossRetPaint('fail', { oid: oid }); return; }   // 앱 밖(크롬)에서 결제가 실패·취소됐다
+      // 🔧 2026-11-16(적대 리뷰 1차 S1-SPLIT-03) 세션이 없는데 이 주문의 결제 왕복 기억도 없다 — 대기 시트를 띄우지 않는다.
+      //   (로그아웃·강제 로그아웃·탈퇴는 그 기억을 지운다 · 기억이 남아 있으면 세션 복원이 늦은 것이다 — 아래 D3)
+      if (!(await _tkCardSessUid())) {
+        var _tv0 = _tkCardTripGet();
+        if (!(_tv0 && _tv0.oid === String(oid))) { if (typeof showToast === 'function') showToast('⚠','결제가 취소되었습니다', failMsg || '다시 시도해주세요'); return; }
+      }
+      // 🔧 2026-11-16(적대 리뷰 D3) 앱인데 로그인 복원이 늦어 주문을 못 읽는다 — 크롬에서 결제가 아직 끝날 수 있으니 「취소되었습니다」라 하지 않는다
+      if (young) { _open(); return; }
+      _cx(); return;
+    }
+    // 🔧 2026-11-16(S1-RG-02) 다른 계정이 남긴 기억이면 쓰지 않는다
+    var _tv = _tkCardTripGet();
+    if (_tv && _tv.oid === String(oid) && !_tkCardTripMine(_tv, u.id)) { try { _tkCardTripClear(oid); } catch(_e){} young = false; }
+    var st = await _tkCardOrderStatus(oid);
+    if (st === 'paid' || st === 'processing' || st === 'canceled' || st === 'refund_wait') { await _tkCardStatusAct(oid, st); return; }
+    if (st === 'none') { _cx(); return; }   // 내 주문이 아니다
+    // 🔧 2026-11-21(S1R3-HK3-02) 승인 요청이 나간 주문(크롬에서 결제키를 받아 확인하는 중)은 서버가 그 때부터 12분 지킨다 — 같은 시계로 기다린다
+    if (!young && _tkCardSplitPossible() && _maySplit && st === 'pending') { var _fke = _tkOrderKeepEndDev(_tkCardRow[String(oid)]); if (_fke && Date.now() < _fke.end) young = true; }
+    // 🔧 2026-11-16(적대 리뷰 D3) 못 읽음(null)도 pending 과 같이 본다 — 단정하지 않는다
+    if ((st === 'pending' || st === null) && young) {
+      _open();
+      return;
+    }
+    if (st === null) {
+      // 🔧 2026-11-21(적대 리뷰 3차 S1R3-NORM-04) 주문을 못 읽어도 갈라지지 않는 기기(PC · 휴대폰 브라우저 탭)이거나 결제창 안에서 끝난 실패(카드사 거절 · 중단)면
+      //   그 결제가 다른 곳에서 끝날 수 없다 — 토스가 준 사유 그대로 「결제가 취소되었습니다」(종전). 「결과를 확인하지 못했어요」는 갈라질 수 있는 기기의 닫기·코드 없음만
+      if (!(_tkCardSplitPossible() && _maySplit)) { _cx(); return; }
+      try { _tkCardTripClear(oid); } catch(_tc2){}
+      var S = _tossRetStr(); if (typeof showToast === 'function') showToast('⚠', S.unknown_t, S.unknown_m, { raw: true });
+      return;
+    }
+    _cx();   // 좌석(홀드)은 그대로 — 같은 회차로 바로 다시 결제하면 그 홀드를 쓴다(종전 동작). 떠나면 상세 닫기·카운트다운이 반납한다
+  } finally { window._tkCardFailAt = 0; }
+}
+// 크롬의 결제 완료 화면 「TAAM 앱 열기」(?toss_done=1)로 돌아왔다 — 결제는 서버가 이미 승인했다. 주문을 보고 화면을 새로 읽는다
+// 🆕 2026-11-16(적대 리뷰 1차 S1-SPLIT-04) 크롬의 「결제가 완료되지 않았습니다」 화면의 「TAAM 앱 열기」(?toss_done=fail) — 크롬에서 결제가 실패·취소됐다.
+//   대기 시트가 「크롬으로 돌아가 마무리해 주세요」라고 크롬과 엇갈리게 말하지 않게 대기를 끝내고 같은 좌석으로 다시 결제할 수 있게 둔다(좌석은 반납하지 않는다).
+//   (지금 스토어 앱은 이 주소를 못 받는다 — @capacitor/app 이 든 앱(2단계)부터. 지금 앱은 시트의 「다시 결제하기」가 같은 일을 한다)
+async function _tkCardDoneFail(oid){
+  var u = await _tossWaitUser();
+  if (!u || !oid || !/^taamtkt_/.test(String(oid))) return;
+  var st = await _tkCardOrderStatus(oid);
+  if (st === 'paid' || st === 'processing' || st === 'canceled' || st === 'refund_wait') { await _tkCardStatusAct(oid, st); return; }
+  if (st === 'none') return;
+  var w = (_tkCardWait && _tkCardWait.oid === String(oid)) ? _tkCardWait : null;
+  // 🔧 2026-11-21(S1R3-SPLIT-03) 대기가 홀드를 아직 모르면 먼저 읽는다 — 모른 채 「좌석을 반납했어요」라고 하지 않게(반납한 적이 없다)
+  if (w && !w.hold) { try { var _h0 = await _tkCardHoldInfo(oid); if (_h0 && _tkCardWait === w) { w.hold = _h0.id; if (_h0.pax) w.holdPax = _h0.pax; if (_h0.at) w.holdAt = _h0.at; } } catch(_hi){} }
+  if (w) { _tkCardAdoptHold(w); _tkCardWaitStop(oid); }
+  try { _tkCardTripClear(oid); _tossClearTrip(); } catch(_e){}
+  var S = _tossRetStr();
+  showToast('⚠', S.fail_t, (w && w.hold) ? S.retry_go : S.released_m, { raw: true });
+}
+async function _tkCardDoneReturn(oid){
+  var u = await _tossWaitUser();
+  if (!u) return;
+  if (oid && /^taamtkt_/.test(String(oid))) {
+    var st = await _tkCardOrderStatus(oid);
+    if (st === 'paid' || st === 'processing' || st === 'canceled' || st === 'refund_wait') { await _tkCardStatusAct(oid, st); return; }
+  }
+  try { if (typeof loadPurchase === 'function') await loadPurchase(); } catch(_pe){}
+  try { if (typeof ticketHistRender === 'function') ticketHistRender(0); } catch(_re){}
+  try { if (typeof _tkSyncFromServer === 'function') _tkSyncFromServer(true); } catch(_se){}
+}
+// 앱이 새로 떴다(결제 페이지에서 뒤로 와 다시 그려짐 · 안드로이드가 앱을 내렸다 다시 띄움) — 남은 티켓 카드 결제가 있으면 그 주문을 본다
+async function _tkCardTripBoot(){
+  try {
+    var v = _tkCardTripGet();
+    if (!v || !window.sb) return;
+    var r = await window.sb.auth.getUser();
+    var u = r && r.data && r.data.user;
+    if (!u) return;
+    // 🔧 2026-11-16(적대 리뷰 1차 S1-RG-02) 다른 계정이 남긴 기억이면 지운다 — 남의 주문으로 이 계정의 결제를 막지 않게
+    if (!_tkCardTripMine(v, u.id)) { _tkCardTripClear(v.oid); return; }
+    if (typeof _tossRecoverTrip === 'function') await _tossRecoverTrip();
+  } catch(_e){}
+}
+window._tkCardTripBoot = _tkCardTripBoot;
+// 🆕 2026-11-27(출시 검토 2차 R2-S2W-APPRLOST-01) 승인 결과를 기다리던 티켓 카드 주문이 남았다(페이지가 새로 떴다 — 푸시 탭 · 앱 다시 만들기 · 새로고침) —
+//   그 주문을 다시 보고, 아직 승인 결과를 기다리는 중이면 대기 시트를 다시 연다(좌석을 지키고 · 쥔 결제키로 승인을 다시 요청한다). 결과가 났으면 그대로 마무리한다.
+//   기기와 무관하다(앱 1.04 는 결제 왕복 기억 taam_tkt_trip 을 남기지 않는다). true = 대기가 있다(또는 마무리했다)
+async function _tkCardApprBoot(){
+  try {
+    var v = _tkApprGet();
+    if (!v || !window.sb) return false;
+    if (_tkCardWait && _tkCardWait.oid === v.oid) return true;
+    var uid = await _tkCardSessUid();
+    if (!uid) return false;   // 로그인 전 — 기억은 남긴다(로그아웃은 지운다)
+    if (v.uid && v.uid !== uid) { _tkApprClear(v.oid); return false; }
+    var st = await _tkCardOrderStatus(v.oid);
+    if (st === null) return false;   // 못 읽었다 — 기억(좌석 지킴)은 끝까지 남긴다
+    if (st === 'pending' && _tkCardApproving(v.oid)) {
+      if (!_tkCardWait) _tkCardWaitArm(v.oid, { pk: v.pk, amt: v.amt, rt: v.rt });
+      return true;
+    }
+    if (st === 'paid' || st === 'processing' || st === 'canceled' || st === 'refund_wait') { await _tkCardStatusAct(v.oid, st); return true; }
+    _tkApprClear(v.oid);   // 미결제(표시 없음) · 실패 · 남의 주문 · 그 밖 — 승인 결과를 기다리는 주문이 아니다
+    return false;
+  } catch(_e){ return false; }
+}
+window._tkCardApprBoot = _tkCardApprBoot;
 // 비주얼 뷰포트가 다시 커지는 순간(키보드/결제시트 닫힘) 직접 감지해 복원
 if (window.visualViewport) {
   window.visualViewport.addEventListener('resize', function(){
@@ -11735,10 +13674,23 @@ function _vpGapPx(){
     return window.innerHeight - gnb.getBoundingClientRect().bottom;
   } catch(_e){ return 0; }
 }
+// 🆕 2026-11-21(출시 후보 통합) 결제 복귀 직후 「승인 요청이 곧 나간다」 — 1단계가 _tossPayPending 에 더한 결제 완료 복귀 기억(15분)·마무리 화면은 빼고 본다.
+//   푸시 탭(_npOpenPushUrl)·App Link(_taamRouteAppLink)가 쓴다 — 그 기억은 sessionStorage 라 페이지를 옮겨도 다시 그려진 페이지가 같은 결제를 이어 확인한다.
+//   (2단계가 이 둘을 만든 때의 _tossPayPending 과 같은 기준 · 승인이 도는 중(_tossConfirmRunning)은 부르는 쪽이 따로 본다)
+function _npReturnStarting(){
+  try {
+    if (window._tossReturnPendingAt && Date.now() - window._tossReturnPendingAt < 30000) return true;
+    if (window._tossFailReturnAt && Date.now() - window._tossFailReturnAt < 15000) return true;   // 🆕 2026-11-21(출시 검토 S2W-PUSHFAIL-01) 실패·취소 복귀를 처리하는 중(안내 · 기억 정리 · 패키지 좌석 반납)
+    var q = String(location.search || '') + String(location.hash || '');
+    return /paymentKey|authKey|customerKey/i.test(q);
+  } catch(_e){ return true; }
+}
 function _tossPayPending(){
   try {
     if (window._tossConfirmRunning) return true;
     if (window._tossReturnPendingAt && Date.now() - window._tossReturnPendingAt < 30000) return true;   // 🔧 2026-11-13 복귀 쿼리를 이미 지웠고 승인 요청이 곧 나간다 — 이 틈에 새로고침하면 결제키를 잃는다
+    if (document.getElementById('tossRetOverlay')) return true;   // 🆕 2026-11-16 로그인 없는 결제 마무리 화면(크롬) — 다시 그리면 「다시 확인」에 쓸 결제키를 잃는다
+    if (typeof _tossRetPendGet === 'function' && _tossRetPendGet()) return true;   // 🆕 2026-11-21(S1R3-SPLIT-01) 결제 완료 복귀를 아직 끝내지 못했다
     var q = String(location.search || '') + String(location.hash || '');
     return /paymentKey|authKey|customerKey/i.test(q);
   } catch(_e){ return true; }   // 판단이 안 되면 안전하게 '대기 중' 으로 본다
@@ -11967,6 +13919,7 @@ window.openAccountDelete = async function(){
 
 // 삭제 후 완전 로그아웃 (세션·캐시·SW 정리 — 로그아웃 흐름과 동일)
 window._acctDelSignOut = function(){
+  try { if (typeof _tkCardTripWipe === 'function') _tkCardTripWipe(); } catch(_tw){}   // 🆕 2026-11-16(S1-RG-02) 결제 왕복 기억이 다음 계정에 남지 않게
   try {
     if(typeof IDB !== 'undefined'){ IDB.del('excRole').catch(function(){}); IDB.del('authedSession').catch(function(){}); }
   } catch(e){}
@@ -12007,6 +13960,7 @@ window.confirmLogout = function(){
   document.getElementById('__logoutNo').onclick = function(){ overlay.remove(); if (typeof _acPopupClosed === 'function') _acPopupClosed(); };
   document.getElementById('__logoutYes').onclick = function(){
     overlay.remove();
+    try { if (typeof _tkCardTripWipe === 'function') _tkCardTripWipe(); } catch(_tw){}   // 🆕 2026-11-16(S1-RG-02) 결제 왕복 기억이 다음 계정에 남지 않게
     try {
       if(typeof IDB !== 'undefined') IDB.del('excRole').catch(function(){});
       if(typeof IDB !== 'undefined') IDB.del('authedSession').catch(function(){});
@@ -20320,9 +22274,12 @@ async function _forceSignOutDueToOtherDevice(otherLabel){
     //   기본값(global)은 그 회원의 refresh token 을 전부 지우므로, 방금 로그인한
     //   새 기기까지 1시간 안에 튕겼다(「마지막 로그인이 이긴다」의 반대).
     try { await window.sb.auth.signOut({ scope: 'local' }); } catch(_){}
+    try { if (typeof _tkCardTripWipe === 'function') _tkCardTripWipe(); } catch(_){}   // 🆕 2026-11-16(S1-RG-02 · SPLIT-03) 쫓겨난 기기에 결제 대기 시트가 남지 않게
     try { localStorage.removeItem('authedSession'); } catch(_){}
     try { localStorage.removeItem('taamSaPw'); } catch(_){}
     try { if(typeof IDB !== 'undefined' && IDB.set) IDB.set('authedSession', ''); } catch(_){}
+    // 🆕 2026-11-16 결제 완료 안내(크롬 — 로그인 없이 결제를 마무리하는 화면)가 떠 있으면 다시 읽지 않는다 — 결과 안내가 사라진다
+    if (document.getElementById('tossRetOverlay')) return;
     setTimeout(function(){ location.reload(); }, 300);
   }, 2500);
 }
@@ -24304,6 +26261,10 @@ function openMain(){
     // 🆕 2026.08: 외부 결제창에서 돌아왔거나 앱을 다시 켠 경우, 서버에 남아 있는
     //   내 좌석 홀드를 다시 물린다. 안 하면 자기가 잡아둔 자리에 「마감」이 뜬다.
     try { if (typeof _tkRestoreSeatHold === 'function') _tkRestoreSeatHold(); } catch(_hr){}
+    // 🆕 2026-11-16 결제창(카카오페이 → 크롬)에서 돌아와 앱이 새로 떴다 — 남은 티켓 카드 결제가 있으면 그 주문을 보고 안내한다(좌석을 섣불리 풀지 않는다)
+    try { if (typeof _tkCardTripBoot === 'function') setTimeout(_tkCardTripBoot, 1500); } catch(_tb){}
+    // 🆕 2026-11-27(R2-S2W-APPRLOST-01) 승인 결과를 기다리던 주문 — 대기 시트를 다시 연다(결제 왕복 기억을 본 뒤)
+    try { if (typeof _tkCardApprBoot === 'function') setTimeout(_tkCardApprBoot, 1800); } catch(_ab){}
     // 🆕 2026.08: 앱을 열면 아이콘 배지를 지운다 (되는 환경에서만 — 안 되면 조용히 넘어간다).
     //   1.02 부터는 네이티브(AppDelegate)가 확실히 지운다. 이건 그전까지의 한 겹이다.
     try { if (typeof _badgeClearLocal === 'function') _badgeClearLocal(); } catch(_bc){}
@@ -26659,6 +28620,7 @@ function openTicketDetail(id){
   // 🆕 좌석 유형 제한 — slots 설정 티켓은 해당 인원(1/2/4 또는 flex 허용 인원)만 선택 가능
   _tdAllowedPax = _tdCalcAllowedPax(t);
   if(_tdAllowedPax.length){ _tdPax = _tdAllowedPax[0]; }
+  if(typeof _tdPaxFromHold === 'function') _tdPaxFromHold(t);   // 🆕 2026-11-16(S1R2-SPLIT-A) 이 회차를 내가 잡고 있으면 그 인원으로
   document.getElementById('tdPaxNum').textContent=_tdPax;
   // 🆕 자유 구성: 좌석 엔진 v3 로 선택지 동적 조정 (엄격=조각 사전 차단 / 완화=잔여1석 1인 개방)
   if(t.slots && t.slots.mode === 'flex' && window.sb){
@@ -28270,10 +30232,22 @@ async function _tkAcquireSeatHold(t, r, pax){
       .like('purchase_id', 'PAYH-%')
       .order('created_at', { ascending: false }).limit(1);
     var mrow = (mine && mine.data && mine.data[0]) || null;
+    // 🆕 2026-11-16(적대 리뷰 1차 S1-HK-03) 서버가 그 홀드를 언제까지 지키나 — 곧(1분 안) 풀릴 홀드는 재사용하지 않고 새로 잡는다
+    //   (종전엔 몇 분짜리 홀드도 「5:00」으로 다시 세어 보이고, 결제 도중 서버가 먼저 풀었다)
+    var _mEnd = 0, _mReuse = false;
+    if (mrow && Number(mrow.party_size) === Number(pax)) {
+      var _mi = await _tkHoldKeepInfo(mrow.purchase_id, Date.parse(mrow.created_at || '') || 0);
+      _mEnd = _mi.end;
+      _mReuse = _mEnd - Date.now() >= 60000;
+      // 🔧 2026-11-21(S1R3-SPLIT-04) 시계 차이를 몰라 끝을 믿을 수 없으면 풀지 않고 쓴다(1분 카운트다운 · 서버가 정리하면 다음에 새로 잡는다)
+      if (!_mi.trusted && !_mReuse) { _mReuse = true; _mEnd = Date.now() + 60000; }
+      if (!_mReuse) console.warn('[seatHold] 기존 홀드가 곧 풀린다 — 반납 후 새로 잡는다:', mrow.purchase_id);
+    }
     if (mrow) {
-      if (Number(mrow.party_size) === Number(pax)) {
+      if (Number(mrow.party_size) === Number(pax) && _mReuse) {
         window._tkSeatHoldId = mrow.purchase_id;
         window._tkSeatHoldPax = pax;
+        window._tkSeatHoldMeta = { id: mrow.purchase_id, at: Date.parse(mrow.created_at || '') || 0, end: _mEnd };
         console.log('[seatHold] 기존 홀드 재사용:', mrow.purchase_id, pax + '석');
         return { ok:true, purchaseId: mrow.purchase_id, reused:true };
       }
@@ -28364,14 +30338,72 @@ async function _tkAcquireSeatHold(t, r, pax){
   }
   window._tkSeatHoldId = purchaseId;
   window._tkSeatHoldPax = pax;          // 잔여석 계산에서 내 홀드를 빼기 위해 기록
+  try { var _hAt = Date.parse(row.created_at) || Date.now(); window._tkSeatHoldMeta = { id: purchaseId, at: _hAt, end: _hAt + 5 * 60 * 1000 }; } catch(_hm){}
   console.log('[seatHold] 확보:', purchaseId, pax + '석');
   return { ok:true, purchaseId: purchaseId };
 }
+// 🆕 2026-11-16(적대 리뷰 1차 S1-HK-02 · HK-03) 서버가 이 좌석 홀드를 언제까지 지키나(ms) — 0 = 지키지 않는다(곧 풀린다 · 모른다)
+//   서버 규칙(taam_expire_seat_holds · 20261116_card_hold_keep.sql): 잡은 지 5분까지는 언제나 · 그 뒤로는 이 홀드의 티켓 카드 주문이
+//   결과 전(pending · 처리 중)일 때만 min(주문 시각 + 12분, 홀드 시각 + 20분). 1분 정리라 실제로는 최대 1분 늦게 풀린다.
+//   🔧 2026-11-21(적대 리뷰 3차) C 판 서버 규칙 — 처리 표시(승인 요청 나감 · 처리 중)·크롬 승인 거절은 그 때(updated_at)부터 12분 · 상한 홀드 시각 + 30분(S1R3-HK3-01·02)
+//   🔧 2026-11-21(S1R3-SPLIT-04) 서버가 적은 시각(주문 · 표시)은 그 주문의 기기−서버 시계 차이(_tkOrderOff)로 옮겨 센다 — 기기 시계가 몇 분 빠른 회원에게 서버가 지키는 홀드를
+//     「이미 끝났다」로 보고 풀었다 다시 잡았다(매진 회차면 전 회원 취소표 푸시). 차이를 모르는 주문이 끝을 정하면 trusted:false — 부르는 쪽은 「끝났다」로 단정하지 않는다.
+//     홀드 시각(created_at)은 이 기기가 적은 값이라 그대로 센다. 잡은 지 5분이 안 됐어도 주문을 본다(진행 중 주문이 더 오래 지키면 그 끝 — 종전엔 5분 끝으로 카운트다운했다)
+async function _tkHoldKeepInfo(holdId, createdMs){
+  var now = Date.now();
+  if (!createdMs) return { end: now + 5 * 60 * 1000, trusted: false };   // 시각을 모르면 종전처럼 5분
+  var cap = createdMs + TK_CARD_HOLD_CAP_MS;
+  if (now >= cap) return { end: 0, trusted: true };
+  var base = createdMs + 5 * 60 * 1000;
+  var end = (base > now) ? base : 0, trusted = true, byOrder = false;
+  try {
+    var r = await window.sb.from('payment_orders').select('order_id, created_at, updated_at, status, fail_reason, metadata')
+      .eq('purpose', 'ticket_topup').eq('metadata->>hold_purchase_id', String(holdId)).order('created_at', { ascending: false }).limit(5);
+    var rows = (r && !r.error && Array.isArray(r.data)) ? r.data : [];
+    rows.forEach(function(o){
+      var k = _tkOrderKeepEndDev(o);
+      if (!k) return;
+      var e = Math.min(k.end, cap);
+      if (!k.trusted) trusted = false;   // 시계 차이를 모르는 주문 — 그 끝은 기기 시계가 틀린 만큼 어긋날 수 있다(부르는 쪽이 「끝났다」로 단정하지 않는다)
+      if (e > end && e > base) byOrder = true;   // 카드 주문이 잡은 지 5분보다 더 지킨다
+      end = Math.max(end, e);
+    });
+    if (r && r.error) trusted = false;
+  } catch(_e){ trusted = false; }
+  return { end: end, trusted: trusted, byOrder: byOrder };
+}
+async function _tkHoldKeepEnd(holdId, createdMs){ return (await _tkHoldKeepInfo(holdId, createdMs)).end; }
+window._tkHoldKeepEnd = _tkHoldKeepEnd;
+window._tkHoldKeepInfo = _tkHoldKeepInfo;
+// 🆕 2026-11-16(적대 리뷰 2차 S1R2-HK-01) 기억한 홀드를 다시 쓰기 전에 — 그 행이 아직 hold 인지 · 서버가 언제까지 지키는지 다시 세어 _tkSeatHoldMeta 를 고친다.
+//   'ok'(1분 넘게 남음) · 'short'(1분 안 — 아직 남았다) · 'expired'(서버 규칙으로는 이미 끝 — 정리가 곧 푼다) · 'gone'(이미 풀렸거나 구매됨) · 'unknown'(못 읽음 — 아무것도 바꾸지 않는다)
+async function _tkHoldRefreshKeep(pid){
+  try {
+    if (!pid || !window.sb) return 'unknown';
+    var r = await window.sb.from('tickets').select('status, created_at').eq('purchase_id', String(pid)).limit(1);
+    if (!r || r.error || !Array.isArray(r.data)) return 'unknown';
+    var row = r.data[0];
+    if (!row || String(row.status || '').toLowerCase() !== 'hold') return 'gone';
+    var at = Date.parse(row.created_at || '') || 0;
+    var info = await _tkHoldKeepInfo(String(pid), at);
+    var end = info.end;
+    if (window._tkSeatHoldId !== pid) return 'unknown';
+    // 🔧 2026-11-21(적대 리뷰 3차 S1R3-SPLIT-04) 끝을 믿을 수 없으면(이 기기와 서버 시계 차이를 모르는 주문 · 주문을 못 읽음) 「끝났다」(반납 후 새로 잡기)로 단정하지 않는다 —
+    //   살아 있는 좌석을 풀면 매진 회차에서 전 회원 취소표 푸시가 나간다. 「1분 안 남음」으로 두고(카운트다운) 서버가 정리하면 'gone' 으로 다시 잡는다
+    if (!info.trusted && end - Date.now() < 60000) { window._tkSeatHoldMeta = { id: String(pid), at: at, end: Date.now() + 60000, keep: true }; return 'short'; }
+    window._tkSeatHoldMeta = { id: String(pid), at: at, end: end, keep: !!(info.byOrder || !info.trusted) };   // keep = 카드 주문(또는 믿을 수 없는 시계) 때문에 서버가 더 지킨다 — 카운트다운이 0 이 돼도 다시 센다
+    var _left = end - Date.now();
+    return (_left >= 60000) ? 'ok' : (_left > 0) ? 'short' : 'expired';
+  } catch(_e){ return 'unknown'; }
+}
+window._tkHoldRefreshKeep = _tkHoldRefreshKeep;
 
 // 결제를 끝내지 않고 빠져나갈 때 즉시 반납한다 (5분 만료를 기다리지 않는다)
 async function _tkReleaseSeatHold(){
   var pid = window._tkSeatHoldId;
   if (!pid || !window.sb) return;
+  // 🆕 2026-11-16(적대 리뷰 D1) 카드 결제 대기 중(카카오페이가 크롬으로 빠졌다) — 그 결제의 홀드는 대기 시트만 반납한다
+  if (typeof _tkCardWaitHolds === 'function' && _tkCardWaitHolds(pid)) { console.warn('[seatHold] 카드 결제 대기 중 — 반납하지 않음:', pid); return; }
   // ⚠ 반납이 실제로 됐을 때만 로컬 id 를 지운다.
   //   예전에는 RPC 를 부르기 전에 먼저 지웠다. RPC 가 실패하면 서버엔 홀드가 남고
   //   앱은 그 사실을 잊어, 다음 시도에서 홀드를 하나 더 만들어 자기차단이 됐다.
@@ -28444,6 +30476,16 @@ window.tkCancelHold = async function(){
     _tkCloseHoldUi();
     return;
   }
+  // 🆕 2026-11-21(적대 리뷰 3차 S1R3-SPLIT-02) 카드 결제 대기 중인 좌석 — 반납은 대기 시트의 「결제 취소하고 좌석 반납」만 한다(크롬에서 결제가 아직 끝날 수 있다).
+  //   종전엔 반납 함수가 조용히 돌아가 「통신 오류로 지금 반납하지 못했어요 — 5분 뒤 자동으로 풀립니다」라는 틀린 안내만 떴다. 시트를 다시 띄운다
+  if (typeof _tkCardWaitHolds === 'function' && typeof _tkCardWait !== 'undefined' && _tkCardWait && _tkCardWaitHolds(window._tkSeatHoldId)) {
+    try { _tkCloseHoldUi(); } catch(_cu){}
+    try { _tkCardWaitPaint(); } catch(_wp){}
+    var _wS2 = _tossRetStr();
+    if (_tkCardWait.src === 'processing') showToast('⏳', _wS2.proc_t, _wS2.proc_m, { raw: true });
+    else showToast('⏳', _wS2.wait_t, _wS2.wait_first, { raw: true });
+    return;
+  }
   if(typeof _tkStopHoldCountdown === 'function') _tkStopHoldCountdown();
   try { await _tkReleaseSeatHold(); } catch(_e){}
   _tkCloseHoldUi();
@@ -28474,6 +30516,20 @@ function _tkHoldsThisTicket(t){
   return String(window._tkSeatHoldId).indexOf('PAYH-' + String(t.id) + '_') === 0;
 }
 window._tkHoldsThisTicket = _tkHoldsThisTicket;
+// 🆕 2026-11-16(적대 리뷰 2차 S1R2-SPLIT-A) 상세를 열 때 이 회차를 내가 잡고 있으면(결제 대기에서 「다시 결제하기」 · 부팅 복구 · 결제창 왕복) 인원을 그 홀드에 맞춘다.
+//   종전엔 상세가 언제나 최소 인원으로 열려, 「같은 좌석으로 다시 결제하실 수 있어요」 뒤 「결제하기」를 누르면 결제 팝업의 홀드 가드가
+//   인원이 다르다고 보고 그 좌석을 반납했다(매진 회차면 전 회원 취소표 푸시 · 그 사이 남이 살 수 있다). 고를 수 없는 인원이면 건드리지 않는다
+function _tdPaxFromHold(t){
+  try {
+    if(!_tkHoldsThisTicket(t)) return;
+    var hp = parseInt(window._tkSeatHoldPax || 0) || 0;
+    if(hp <= 0) return;
+    if(hp < (parseInt(_tdMinPax) || 1) || hp > (parseInt(_tdMaxPax) || hp)) return;
+    if(Array.isArray(_tdAllowedPax) && _tdAllowedPax.length && _tdAllowedPax.indexOf(hp) < 0) return;
+    _tdPax = hp;
+  } catch(_e){}
+}
+window._tdPaxFromHold = _tdPaxFromHold;
 
 // ═══════════════════════════════════════════════════════════════
 // 🆕 2026.08: 앱을 다시 켜도 내 홀드를 기억한다
@@ -28502,10 +30558,20 @@ async function _tkRestoreSeatHold(){
     var row = ((r && r.data) || []).filter(function(x){ return !(x.extra_data && x.extra_data.pkg); })[0] || null;
     if(!row) return;
     // 5분이 지난 홀드는 서버 스윕이 곧 정리한다 — 붙잡지 않는다
-    var age = Date.now() - new Date(row.created_at).getTime();
-    if(!(age >= 0 && age < 5*60*1000)) return;
+    //   🔧 2026-11-16(적대 리뷰 1차 S1-HK-02) 단, 카드 결제 주문이 진행 중이면 서버가 그 홀드를 더 지킨다(주문 12분 · 홀드 20분) — 그 홀드는 다시 문다.
+    //     안 물면 결제창에서 실패로 돌아와 새로 뜬 화면이 자기 좌석에 「마감」을 띄우고 「좌석 반납 · 결제 계속하기」도 못 했다
+    var _rc = new Date(row.created_at).getTime();
+    var age = Date.now() - _rc;
+    if(!(age >= 0)) return;
+    //   🔧 2026-11-21(적대 리뷰 3차) 잡은 지 5분이 안 됐어도 주문을 본다(진행 중 카드 주문이 더 오래 지키면 그 끝 — 5분 끝으로 세면 카운트다운이 서버가 지키는 좌석을 먼저 푼다)
+    var _ri = await _tkHoldKeepInfo(row.purchase_id, _rc);
+    var _rEnd = _ri.end;
+    if (!_ri.trusted && !(_rEnd > Date.now())) _rEnd = Date.now() + 60000;   // 🔧 2026-11-21(S1R3-SPLIT-04) 시계 차이를 몰라 끝을 믿을 수 없다 — 내 좌석을 「마감」으로 두지 않게 물어 둔다
+    if(!(_rEnd > Date.now())) return;
+    if(window._tkSeatHoldId) return;   // 읽는 사이 다른 길이 홀드를 잡았다
     window._tkSeatHoldId = row.purchase_id;
     window._tkSeatHoldPax = parseInt(row.party_size) || 0;
+    window._tkSeatHoldMeta = { id: row.purchase_id, at: _rc, end: _rEnd };
     console.log('[seatHold] 복구:', row.purchase_id, window._tkSeatHoldPax + '석 (경과 '
       + Math.round(age/1000) + '초)');
   } catch(e){ console.warn('[seatHold] 복구 실패(무시):', e && e.message); }
@@ -28516,6 +30582,12 @@ function _tkStartHoldCountdown(){
   _tkStopHoldCountdown();
   if(!window._tkSeatHoldId) return;          // 홀드가 없으면 셀 것도 없다
   _tkHoldDeadline = Date.now() + 5*60*1000;
+  // 🔧 2026-11-16(적대 리뷰 1차 S1-HK-03) 이미 잡은 지 오래된 홀드(재사용 · 복구 · 결제 대기에서 다시 결제)는 서버가 지키는 끝을 넘겨 세지 않는다 —
+  //   종전엔 언제나 「5:00」이라 회원은 시간이 넉넉한 줄 알았는데 서버가 먼저 풀었다
+  try {
+    var _hm = window._tkSeatHoldMeta;
+    if (_hm && _hm.id === window._tkSeatHoldId && _hm.end > 0) _tkHoldDeadline = Math.min(_tkHoldDeadline, _hm.end);
+  } catch(_hme){}
   _tkHoldTimer = setInterval(_tkTickHoldCountdown, 1000);
   _tkTickHoldCountdown();
 }
@@ -28532,8 +30604,19 @@ function _tkTickHoldCountdown(){
   if(left <= 0){ _tkStopHoldCountdown(); _tkHoldExpired(); }
 }
 async function _tkHoldExpired(){
+  // 🆕 2026-11-21(적대 리뷰 3차 S1R3-SPLIT-04) 풀기 전에 서버가 아직 지키는지 다시 센다 — 그 사이 카드 주문이 홀드를 묶었거나(주문 · 승인 요청 표시 · 거절 뒤 12분),
+  //   이 기기와 서버 시계 차이를 몰라 끝을 믿을 수 없으면(1분씩 더 센다 — 서버가 풀면 'gone') 살아 있는 좌석을 풀지 않는다(매진 회차면 전 회원 취소표 푸시)
+  var _xid = window._tkSeatHoldId;
+  if (_xid && typeof _tkHoldRefreshKeep === 'function' && !(typeof _tkCardWaitHolds === 'function' && _tkCardWaitHolds(_xid))) {
+    try {
+      var _xk = await _tkHoldRefreshKeep(_xid);
+      var _xm = window._tkSeatHoldMeta;
+      if (window._tkSeatHoldId === _xid && (_xk === 'ok' || _xk === 'short') && _xm && _xm.id === _xid && _xm.keep && _xm.end - Date.now() > 3000) { _tkStartHoldCountdown(); return; }
+    } catch(_xe){}
+  }
   try { var p = document.getElementById('tdConfirmPopup'); if(p) p.style.display = 'none'; } catch(_){}
   try { var c = document.getElementById('cardPayPopup');  if(c) c.remove(); } catch(_){}
+  try { var nc = document.getElementById('noCardPopup');  if(nc) nc.remove(); } catch(_){}   // 🆕 2026-11-16(S1R2-HK-01) 이 팝업의 「카드로 결제하기」가 홀드 없이 주문을 만들지 않게
   try { await _tkReleaseSeatHold(); } catch(_){}
   try { showToast('⌛', t('ticket.hold_expired_t','좌석 홀드 만료'), t('ticket.hold_expired_m','5분이 지나 좌석을 반납했어요 — 다시 시도해주세요')); } catch(_){}
   try { if(typeof renderTicketList === 'function') renderTicketList(); } catch(_){}
@@ -28545,6 +30628,7 @@ window._tkStopHoldCountdown  = _tkStopHoldCountdown;
 //   (취소 버튼을 누르지 않고 뒤로가기·탭 전환으로 빠져나가는 경로가 실제로 많았다)
 function _tkReleaseHoldOnLeave(){
   if(!window._tkSeatHoldId) return;
+  if(typeof _tkCardWaitHolds === 'function' && _tkCardWaitHolds(window._tkSeatHoldId)) return;   // 🆕 2026-11-16(D1) 카드 결제 대기 중 — 상세를 닫아도 그 결제의 좌석은 지킨다
   _tkStopHoldCountdown();
   try { var p = document.getElementById('tdConfirmPopup'); if(p) p.style.display = 'none'; } catch(_){}
   try { var c = document.getElementById('cardPayPopup');  if(c) c.remove(); } catch(_){}
@@ -28558,6 +30642,49 @@ async function openTdPayPopup() {
   if (!t) return;
   // 🆕 2026-11-20 이 회원에게 숨긴 회차 — 좌석을 잡기 전에 멈춘다(서버 trg_taam_guard_ticket_seeable 이 최종)
   if (typeof _thHidden === 'function' && _thHidden(t.id)) { _thNeutral(); return; }
+  // 🆕 2026-11-16(적대 리뷰 D1) 앞의 카드 결제가 크롬에서 아직 끝날 수 있다(결제 대기 시트) — 새 결제를 열면 아래 홀드 가드가 그 결제의 좌석을 반납한다.
+  //   먼저 마무리하거나 시트의 「결제 취소하고 좌석 반납」으로 끝내게 한다(묻지 않고 버리지 않는다)
+  //   🔧 2026-11-16(적대 리뷰 1차 S1-SPLIT-01 · RG-01) 단, **같은 회차 · 같은 인원**이면 그 결제의 좌석(홀드)을 그대로 써서 다시 결제하게 둔다 — 좌석을 반납하지 않는다.
+  //     (종전엔 결제창을 닫거나 카드사가 거절한 뒤 같은 회차를 다시 사려 해도 막혀, 12분을 기다리거나 「좌석 반납」으로 자리를 내놓아야 했다 — 매진이면 전 회원 취소표 푸시)
+  //     막는 것은 그 홀드를 반납하게 될 결제(다른 회차 · 다른 인원)와 승인된 결제(처리 중)뿐이다
+  // 🆕 2026-11-27(R2-S2W-APPRLOST-01) 승인 결과를 기다리던 주문이 남았는데 대기 시트가 아직 없다(페이지가 새로 떴다) — 먼저 다시 연다(아래 가드가 그 결제의 좌석을 반납하지 않게)
+  if ((typeof _tkCardWait === 'undefined' || !_tkCardWait) && typeof _tkApprGet === 'function' && _tkApprGet()) {
+    try { await _tkCardApprBoot(); } catch(_abt){}
+  }
+  if (typeof _tkCardWait !== 'undefined' && _tkCardWait) {
+    var _cw = _tkCardWait;
+    var _cwSame = _cw.src !== 'processing' && !!_cw.hold && !_cw.holdGone && String(_cw.hold).indexOf('PAYH-' + String(t.id) + '_') === 0
+      && (!window._tkSeatHoldId || window._tkSeatHoldId === _cw.hold)
+      && (_cw.holdPax > 0 ? _cw.holdPax === _tdPax : (window._tkSeatHoldId === _cw.hold && (parseInt(window._tkSeatHoldPax || 0) || 0) === _tdPax));
+    // 🆕 2026-11-16(적대 리뷰 2차 S1R2-SPLIT-C) 앞 결제가 승인 거절(실패)로 끝났다 — 크롬에서 마칠 결제가 없으니 다른 회차·인원 결제를 막지 않는다
+    //   (같은 회차·인원이면 위 갈래처럼 그 좌석을 쓰고, 아니면 대기를 끝낸다 — 아래 홀드 가드가 남은 홀드를 정리한다)
+    var _cwFailed = !!_cw.failedShown && _cw.src !== 'processing';
+    if (_cwSame || _cwFailed) {
+      // 그 사이 앞 결제가 크롬에서 끝났으면(승인 · 처리 중 · 자동 취소) 그 결과로 마무리한다 — 새로 결제하지 않는다
+      var _cst = await _tkCardOrderStatus(_cw.oid);
+      if (_cst === 'paid' || _cst === 'processing' || _cst === 'canceled' || _cst === 'refund_wait') { _tkCardWaitStop(); await _tkCardStatusAct(_cw.oid, _cst); return; }
+      if (_tkCardWait !== _cw) return;   // 읽는 사이 대기가 끝났다(자동 확인) — 다시 누르게 한다
+      // 🆕 2026-11-21(출시 검토 R1-APP-01) 앞 결제의 승인 요청이 나가 결과를 기다리는 중 — 대기를 끝내고 새로 결제하지 않는다(서버가 막고, 대기를 지우면 그 좌석을 지킬 것이 없다)
+      if (_cst === 'pending' && _tkCardApproving(_cw.oid)) {
+        try { _tkCardWaitPaint(); } catch(_wp2){}
+        var _aS = _tossRetStr(); showToast('⏳', _aS.appr_t, _aS.appr_block, { raw: true });
+        return;
+      }
+      if (_cwSame) {
+        console.warn('[seatHold] 결제 대기 중인 같은 회차·인원 — 그 좌석으로 다시 결제:', _cw.hold);
+        _tkCardAdoptHold(_cw);
+      }
+      _tkCardWaitStop();
+      try { _tkCardTripClear(_cw.oid); _tossClearTrip(); _tkApprClear(_cw.oid); } catch(_tc){}
+    } else {
+      try { _tkCardWaitPaint(); } catch(_wp){}
+      var _wS = _tossRetStr();
+      if (_cw.src === 'processing') showToast('⏳', _wS.proc_t, _wS.proc_m, { raw: true });   // 🆕 2026-11-16(RC-S1-01) 앞 결제는 승인됐고 확정 중이다
+      else if (_tkCardApproving(_cw.oid)) showToast('⏳', _wS.appr_t, _wS.appr_block, { raw: true });   // 🆕 2026-11-27 앞 결제의 승인 결과를 기다리는 중
+      else showToast('⏳', _wS.wait_t, _wS.wait_first, { raw: true });
+      return;
+    }
+  }
   // 🆕 2026-10-29 연계(패키지) 회차는 단일로 못 산다(서버 PACKAGE_ONLY) — 패키지 시트로
   if (typeof _pkOf === 'function' && _pkOf(t)) { pkOpen(_pkOf(t).id); return; }
   // 🆕 2026-10-13 사진 캘린더 경로(pcalPay → 여기)는 handleTicketAction 을 거치지 않는다 — NEW_HOME_LIVE=true 라 전 회원이 이 길로 산다.
@@ -28595,6 +30722,24 @@ async function openTdPayPopup() {
     if (window._tkSeatHoldId) {
       showToast('⚠', '좌석 확보 실패', (typeof window.t === 'function') ? window.t('seathold.fail','좌석 확보에 실패했습니다 — 잠시 후 다시 시도해주세요') : '좌석 확보에 실패했습니다 — 잠시 후 다시 시도해주세요');
       return;
+    }
+  }
+
+  // 🆕 2026-11-16(적대 리뷰 2차 S1R2-HK-01) 이미 잡은 홀드를 다시 쓴다(팝업 재진입 · PC 결제창을 닫고 다시 결제 · 결제 대기에서 다시 결제) —
+  //   서버가 그 홀드를 **지금** 언제까지 지키는지 다시 센다. 홀드를 잡을 때 적어 둔 끝(잡은 시각 + 5분)은 그 뒤 카드 주문이 홀드를 묶어
+  //   서버가 더 지키게 돼도(주문 12분 · 홀드 20분 상한) 그대로였다 — 그래서 PC 에서 결제창을 닫고 5분 뒤 다시 누르면 카운트다운이 0:00 으로 열려
+  //   서버가 지키는 좌석을 앱이 스스로 반납했다(매진 회차면 전 회원 취소표 푸시). 이미 풀렸으면 새로 잡고, 서버 규칙으로 이미 끝난 홀드(정리가 곧 푼다)는 반납하고 새로 잡는다.
+  //   🔧 2026-11-20(S1R2-HK-01 다듬기) 아직 남은 홀드(1분 안이라도)는 **반납하지 않는다** — 살아 있는 좌석을 풀었다 다시 잡으면 매진 회차에서는 그 순간 전 회원에게
+  //     취소표 푸시가 나가고 그 틈에 남이 살 수 있다. 그대로 쓰고 카운트다운이 실제 남은 시간을 센다(0 이 되면 종전대로 만료 안내 · 반납)
+  if (window._tkSeatHoldId) {
+    var _rkId = window._tkSeatHoldId;
+    var _rk = await _tkHoldRefreshKeep(_rkId);
+    if (window._tkSeatHoldId !== _rkId) return;   // 읽는 사이 다른 길이 홀드를 바꿨다 — 다시 누르게 한다
+    if (_rk === 'gone') { window._tkSeatHoldId = null; window._tkSeatHoldPax = 0; window._tkSeatHoldMeta = null; console.warn('[seatHold] 기억한 홀드가 이미 풀렸다 — 새로 잡는다:', _rkId); }
+    else if (_rk === 'expired') {
+      console.warn('[seatHold] 기억한 홀드가 서버 규칙으로 이미 끝났다 — 반납 후 새로 잡는다:', _rkId);
+      if (typeof _tkStopHoldCountdown === 'function') _tkStopHoldCountdown();
+      try { await _tkReleaseSeatHold(); } catch(_srk){}
     }
   }
 
@@ -30704,6 +32849,16 @@ window._tkSessionReallyGone = _tkSessionReallyGone;
 function _tkSessionLost(reason){
   if(_tkSessionGuardDone) return;
   if(window._activeSessionForceSignedOut) return;   // 단일기기 강제 로그아웃은 자체 흐름이 있다
+  // 🆕 2026-11-21(적대 리뷰 3차 S1R3-SPLIT-01) 결제 복귀를 처리하는 중이면 「로그인이 필요합니다」 · 새로고침을 하지 않는다 —
+  //   크롬에 남은 옛 TAAM 로그인(앱 로그인이 서버에서 끊은 것)이 결제 완료 화면에서 SIGNED_OUT 을 내면 1.8초 뒤 새로고침해,
+  //   「결제 확인 중」 화면과 아직 안 보낸 승인 요청을 날리고 로그인·초대 화면만 남았다(원래 신고 그대로 · 홀드는 시간에 풀린다).
+  //   _tkSessionGuardDone 을 세우기 전에 돌아간다 — 결제가 끝난 뒤의 세션 만료는 종전대로 알린다
+  try {
+    if ((typeof _tossPayPending === 'function' && _tossPayPending()) || (window._tkCardFailAt && Date.now() - window._tkCardFailAt < 20000)) {
+      console.warn('[auth] 결제 복귀 처리 중 — 세션 만료 안내·새로고침을 미룬다:', reason || '');
+      return;
+    }
+  } catch(_pg){}
   _tkSessionGuardDone = true;
   try{ showToast('🔒','로그인이 필요합니다', (reason||'') + ' 저장된 내용은 그대로입니다 — 다시 로그인해 주세요'); }catch(e){}
   try{ localStorage.removeItem('authedSession'); }catch(e){}
@@ -51153,7 +53308,7 @@ async function riSubmit(){
 //   그런데 지금은 어느 빌드가 떠 있는지 앱 안에서 알 방법이 없어, 매번
 //   시크릿창을 열어보고도 확신하지 못했다. 화면에 한 줄 박아둔다.
 //   ⚠ 웹은 빌드 단계가 없어(정적 배포) 자동 주입이 안 된다 — 바꿀 때 같이 올린다.
-var TAAM_WEB_BUILD = '2026.11.27-a';
+var TAAM_WEB_BUILD = '2026.11.27-b';
 
 async function openSentInvitesScreen(){
   if(_currentRole !== 'superadmin'){
@@ -54344,7 +56499,8 @@ function _tuListSeatStats(list){
         if(String(row.status||'').toLowerCase()==='hold' && /^PAY/.test(pid)){
           a.hold += pax;
           var _hc = Date.parse(row.created_at || '') || 0;
-          if(_hc) a.holdUntil = Math.max(a.holdUntil, _hc + 5 * 60000);
+          // 🔧 2026-11-16(적대 리뷰 1차 S1-HK-04) 5분이 지난 홀드는 서버가 카드 결제 중이라 지키는 것이다 — 최대 홀드 시각 + 20분(지나간 시각을 「까지」로 적지 않게)
+          if(_hc) a.holdUntil = Math.max(a.holdUntil, _hc + ((Date.now() - _hc > 5 * 60000) ? (typeof TK_CARD_HOLD_CAP_MS === 'number' ? TK_CARD_HOLD_CAP_MS : 20 * 60000) : 5 * 60000));
         }
         else if(pid.indexOf('INVH-')===0 || pid.indexOf('INV-')===0) a.inv += pax;
         else if(pid.indexOf('MAN-')===0) a.man += pax;
@@ -54374,7 +56530,7 @@ function _tuListSeatStats(list){
             // 「홀드 때문에 매진」이라고 말하는 것은 그 홀드가 없으면 자리가 남을 때만 — 잔여가 있거나(손으로 잠근 매진) 홀드를 빼도 꽉 찼으면 원인이 아니다
             + ((String(t.status||'')==='soldout' && remain === 0 && (used - a.hold) < cap)
                 ? '매진은 회원이 결제 중인 좌석 홀드 ' + a.hold + '석 때문일 수 있습니다' : '회원이 결제 중인 좌석 홀드 ' + a.hold + '석 — 아직 구매 아님')
-            + (_hu ? ' · 약 ' + _hu + ' 까지' : '') + ' · 결제 안 되면 홀드는 자동으로 풀립니다(손으로 잠근 매진은 그대로)</div>';
+            + (_hu ? ' · ' + (a.holdUntil - Date.now() > 5 * 60000 ? '카드 결제 중이면 최대 ' : '약 ') + _hu + ' 까지' : '') + ' · 결제 안 되면 홀드는 자동으로 풀립니다(손으로 잠근 매진은 그대로)</div>';
         }
         if(_recAmb > 0) _holdNote += '<div style="margin-top:4px;font-size:11px;font-weight:700;color:#9B1C1C;line-height:1.5;">⚠ 그날 이 매장 회차가 여럿이라 어느 회차인지 모르는 캘린더 수동 기록 ' + _recAmb + '명 — 잔여에서 안 뺐습니다</div>';
         if(_mrec && !_mrec.ok) _holdNote += '<div style="margin-top:4px;font-size:11px;font-weight:700;color:#9B1C1C;">⚠ 캘린더 수동 기록을 읽지 못해 잔여에 반영하지 못했습니다</div>';
@@ -54695,7 +56851,7 @@ async function _tuAskResume(t, id, after){
       title: '정원이 꽉 차 있습니다',
       body: _tkAskWhat(t),
       note: '전체 ' + cap + '석 · 점유 ' + sold + '석 — 자리가 없어 판매를 재개할 수 없습니다. 서버가 매진을 유지합니다.\n'
-          + (_heldNow > 0 ? '⏳ 이 중 ' + _heldNow + '석은 회원이 결제 중인 좌석 홀드입니다(아직 구매 아님) — 약 5분 안에 결제가 안 되면 홀드는 자동으로 풀립니다. 자동 매진이면 그때 판매중으로 돌아오고, 손으로 잠근 매진이면 그 뒤에 「판매 재개」를 다시 누르세요.\n' : '')
+          + (_heldNow > 0 ? '⏳ 이 중 ' + _heldNow + '석은 회원이 결제 중인 좌석 홀드입니다(아직 구매 아님) — 약 5분(카드 결제 중이면 최대 ' + Math.round((typeof TK_CARD_HOLD_CAP_MS === 'number' ? TK_CARD_HOLD_CAP_MS : 30 * 60000) / 60000) + '분) 안에 결제가 안 되면 홀드는 자동으로 풀립니다. 자동 매진이면 그때 판매중으로 돌아오고, 손으로 잠근 매진이면 그 뒤에 「판매 재개」를 다시 누르세요.\n' : '')
           + (hidden
               ? '이 티켓은 「비공개」라 회원 캘린더에 안 보입니다. 공개로 바꾸면 캘린더에 SOLD OUT 으로 표시됩니다.'
               : '이미 공개 상태라 회원 캘린더에 SOLD OUT 으로 표시됩니다. 자리를 늘리려면 「수정」에서 총 좌석 수를 올리세요.'),
@@ -56770,7 +58926,10 @@ async function _paLoadSeats(){
       _paSeatUsed[k] = (_paSeatUsed[k] || 0) + (parseInt(row.party_size, 10) || 0);
       if(String(row.status || '').toLowerCase() === 'hold' && /^PAY/.test(String(row.purchase_id || ''))){
         _paSeatHeld[k] = (_paSeatHeld[k] || 0) + (parseInt(row.party_size, 10) || 0);
-        _paSeatHeldUntil[k] = Math.max(_paSeatHeldUntil[k] || 0, (Date.parse(row.created_at || '') || Date.now()) + 5 * 60000);
+        // 🔧 2026-11-16(적대 리뷰 1차 S1-HK-04) 서버는 카드 결제 중인 홀드를 최대 홀드 시각 + 20분 지킨다 — 읽은 때 젊은 홀드여도 그 뒤 카드 결제로 이어질 수 있다.
+        //   끝을 홀드 + 5분으로 잡으면 탭을 열어 둔 채 5분이 지나 「결제 중」을 빼고 그냥 「매진」이라 했다(다시 열어도 같았다)
+        var _phc = Date.parse(row.created_at || '') || Date.now();
+        _paSeatHeldUntil[k] = Math.max(_paSeatHeldUntil[k] || 0, _phc + (typeof TK_CARD_HOLD_CAP_MS === 'number' ? TK_CARD_HOLD_CAP_MS : 20 * 60000));
       }
     });
   }catch(e){ console.warn('[popup] 좌석 집계 예외:', e); }
@@ -59951,6 +62110,46 @@ var TRANSLATIONS = {
       pending_title:'결제 확인이 늦어지고 있습니다', pending_body:'잠시 후 받은 초대·구매 내역을 확인해 주세요 — 결제가 확인되지 않으면 카드 승인은 자동으로 취소됩니다',
       not_done_title:'결제가 완료되지 않았어요', not_done_body:'받은 초대에서 다시 결제하실 수 있어요', check_later:'네트워크 확인 후 받은 초대·구매 내역을 확인해 주세요'
     },
+    tossret: {   // 🆕 2026-11-16 앱 밖(크롬)으로 빠진 카드 결제의 마무리 화면 · 결제 대기 안내
+      checking_t:'결제 확인 중', checking_m:'잠시만 기다려 주세요 — 이 화면을 닫지 마세요',
+      done_t:'결제가 완료되었습니다', done_m:'TAAM 앱으로 돌아가 구매 내역에서 예약을 확인해 주세요',
+      hint_android:'아래 버튼을 누르거나, 이 창을 닫고 TAAM 앱을 열어 주세요', hint_ios:'이 창은 닫으셔도 됩니다 — 홈 화면에서 TAAM 앱을 열어 주세요',
+      open_app:'TAAM 앱 열기', retry_btn:'다시 확인', close:'닫기',
+      seat_t:'좌석이 매진되어 결제가 취소되었습니다', deposit_t:'예치금 잔액이 바뀌어 결제가 취소되었습니다',
+      refund_ok:'결제하신 금액은 자동으로 전액 취소됩니다', refund_wait:'결제 취소를 처리하고 있습니다 — 출금되었다면 TAAM 에 문의해 주세요',
+      fail_t:'결제가 완료되지 않았습니다', fail_m:'승인되지 않은 결제는 청구되지 않습니다 — TAAM 앱으로 돌아가 「다시 결제하기」로 다시 시도해 주세요',
+      retry_t:'결제 확인이 늦어지고 있습니다', retry_m:'잠시 후 「다시 확인」을 눌러 주세요 — 확인되지 않은 결제는 청구되지 않습니다',
+      later_m:'잠시 후 구매 내역을 확인해 주세요',
+      useapp_t:'이 결제는 여기서 마칠 수 없어요', useapp_m:'이 결제는 승인되지 않아 청구되지 않습니다 — TAAM 앱에서 다시 결제해 주세요',
+      // 🆕 2026-11-16(적대 리뷰 2차) 확인 요청이 많을 때(S1R2-SEC-02) · 결제가 승인되지 않았을 때 대기 시트(S1R2-SPLIT-C)
+      rate_m_s:'확인 요청이 많아요 — {n}초 뒤 「다시 확인」을 눌러 주세요. 확인되지 않은 결제는 청구되지 않습니다',
+      rate_m_min:'확인 요청이 많아요 — 약 {n}분 뒤 「다시 확인」을 눌러 주세요. 확인되지 않은 결제는 청구되지 않습니다',
+      rate_m0:'확인 요청이 많아요 — 잠시 후 「다시 확인」을 눌러 주세요. 확인되지 않은 결제는 청구되지 않습니다',
+      failed_m:'카드 결제가 승인되지 않았어요(청구되지 않습니다) — 「다시 결제하기」로 같은 좌석으로 다시 결제하거나, 「결제 취소하고 좌석 반납」을 눌러 주세요',
+      wait_t:'결제를 마무리해 주세요', wait_fail_t:'결제가 완료되지 않았어요',
+      wait_m:'크롬(브라우저)에서 카카오페이 등으로 결제하던 중이면 그 화면에서 『결제 완료』까지 마쳐 주세요(「다시 확인」 버튼이 보이면 눌러 주세요) — 끝나면 여기에 자동으로 반영됩니다. 결제가 안 됐다면 「다시 결제하기」를 눌러 주세요',
+      wait_m_ios:'사파리(브라우저)에서 카카오페이 등으로 결제하던 중이면 그 화면에서 『결제 완료』까지 마쳐 주세요(「다시 확인」 버튼이 보이면 눌러 주세요) — 끝나면 여기에 자동으로 반영됩니다. 결제가 안 됐다면 「다시 결제하기」를 눌러 주세요',
+      wait_status:'결제 상태를 자동으로 확인하고 있어요', wait_btn:'기다리기', wait_cancel:'결제 취소하고 좌석 반납',
+      wait_bg:'결제가 끝나면 자동으로 반영됩니다',
+      released_t:'좌석을 반납했어요', released_m:'브라우저에서 결제를 마치지 않으면 청구되지 않습니다',
+      timeout_m:'잡아둔 좌석은 풀었어요 — 다시 시도하실 수 있어요',
+      paid_t:'결제가 완료되었어요', paid_m:'구매 내역에서 확인하실 수 있어요',
+      canceled_t:'결제가 취소되었습니다', canceled_m:'승인된 금액이 있다면 자동으로 취소됩니다 — 구매 내역을 확인해 주세요',
+      unknown_t:'결제 결과를 확인하지 못했어요', unknown_m:'구매 내역을 확인해 주세요',
+      wait_first:'앞의 카드 결제가 아직 진행 중이에요 — 마무리하거나 「다시 결제하기」 또는 「결제 취소하고 좌석 반납」을 누른 뒤 다시 시도해 주세요',
+      proc_t:'결제를 확인하고 있어요', proc_m:'카드 결제는 승인됐어요 — 예약을 확정하고 있으니 잠시만 기다려 주세요. 끝나면 여기에 자동으로 반영됩니다',
+      stale_t:'결제 처리 결과를 확인하지 못했어요', stale_m:'카드 결제는 승인됐어요 — 구매 내역에서 예약을 확인해 주시고, 없으면 TAAM 에 문의해 주세요(TAAM 에도 알렸습니다)',
+      check_m:'구매 내역에서 예약을 확인해 주세요 — 예약이 없는데 출금되었다면 TAAM 에 문의해 주세요',
+      // 🆕 2026-11-16(적대 리뷰 1차) 같은 좌석으로 다시 결제 · 크롬 확인 · 예치금 환원 대기 · 반납 실패
+      retry_pay:'다시 결제하기', retry_go:'같은 좌석으로 다시 결제하실 수 있어요', retry_hint:'결제 확인은 이 화면의 「다시 확인」으로 마쳐 주세요', proc_m_ext:'카드 결제는 승인됐어요 — 예약을 확정하고 있으니 잠시 후 「다시 확인」을 눌러 주세요', dep_wait:'카드 결제는 취소됐어요 — 사용하신 예치금은 TAAM 이 확인해 돌려드립니다(TAAM 에도 알렸습니다)', release_fail_t:'좌석 반납 실패', release_fail_m:'통신 오류로 지금 반납하지 못했어요 — 잠시 뒤 자동으로 풀립니다',
+      // 🆕 2026-11-21(적대 리뷰 3차 S1R3-MONEY-01) 같은 좌석의 앞 카드 결제가 아직 끝나지 않았다 — 두 번 청구되지 않게 새 결제를 막았다
+      pend_t:'앞 카드 결제를 확인하고 있어요', pend_m:'같은 좌석의 앞 결제가 아직 끝나지 않아 두 번 결제되지 않게 잠시 막았어요 — 잠시 후 다시 시도해 주시고, 계속되면 TAAM 에 문의해 주세요',
+      // 🆕 2026-11-21(출시 검토 R1-APP-01 · 02) 승인 요청이 나가 결과를 기다리는 중
+      appr_t:'결제 승인을 확인하고 있어요', appr_m:'결제창에서 결제를 마치셨어요 — 지금 승인 결과를 기다리고 있어요. 브라우저(크롬·사파리)에 「다시 확인」 버튼이 보이면 눌러 주세요. 결과가 나면 여기에 자동으로 반영되고, 그동안 좌석은 그대로 지켜요',
+      appr_m_here:'결제창에서 결제를 마치셨어요 — 지금 승인 결과를 기다리고 있어요. 이 화면이 승인 결과를 자동으로 계속 확인해 여기에 반영하고, 그동안 좌석은 그대로 지켜요. 이 안내를 닫아도 확인은 계속돼요',
+      appr_block:'결제 승인을 확인하는 중이라 지금은 다시 결제하거나 좌석을 반납할 수 없어요 — 결과가 나면 자동으로 반영됩니다',
+      appr_timeout_m:'잡아둔 좌석은 풀었어요 — 승인 결과는 아직 확인하지 못했어요. 카드가 청구됐다면 TAAM 이 확인해 처리합니다(다시 결제하시면 앞 결제를 먼저 확인합니다)'
+    },
     policy: {
       none:'취소 규정이 설정되지 않았습니다.',
       etc:'기타',
@@ -60940,6 +63139,43 @@ var TRANSLATIONS = {
       pending_title:'Confirming your payment is taking longer than usual', pending_body:'Please check your invitations and purchases shortly — if the payment is not confirmed, the card charge is cancelled automatically',
       not_done_title:'The payment was not completed', not_done_body:'You can pay again from your invitations', check_later:'Please check your connection, then your invitations and purchases'
     },
+    tossret: {   // 🆕 2026-11-16
+      checking_t:'Confirming your payment', checking_m:'Please wait a moment — do not close this screen',
+      done_t:'Your payment is complete', done_m:'Please return to the TAAM app and check your reservation in your purchases',
+      hint_android:'Tap the button below, or close this window and open the TAAM app', hint_ios:'You can close this window — please open the TAAM app from your home screen',
+      open_app:'Open the TAAM app', retry_btn:'Check again', close:'Close',
+      seat_t:'The seats sold out, so the payment was cancelled', deposit_t:'Your deposit balance changed, so the payment was cancelled',
+      refund_ok:'The amount you paid is cancelled in full automatically', refund_wait:'We are processing the cancellation — if you were charged, please contact TAAM',
+      fail_t:'The payment was not completed', fail_m:'Payments that are not approved are not charged — return to the TAAM app and tap “Pay again”',
+      retry_t:'Confirming your payment is taking longer than usual', retry_m:'Please tap “Check again” in a moment — unconfirmed payments are not charged',
+      later_m:'Please check your purchases shortly',
+      useapp_t:'This payment cannot be completed here', useapp_m:'This payment was not approved and will not be charged — please pay again in the TAAM app',
+      rate_m_s:'Too many checks — please tap “Check again” in {n} seconds. Payments that are not confirmed are not charged',
+      rate_m_min:'Too many checks — please tap “Check again” in about {n} minutes. Payments that are not confirmed are not charged',
+      rate_m0:'Too many checks — please tap “Check again” in a moment. Payments that are not confirmed are not charged',
+      failed_m:'The card payment was not approved (you will not be charged) — tap “Pay again” to pay for the same seats, or “Cancel the payment and release the seats”',
+      wait_t:'Please finish your payment', wait_fail_t:'The payment was not completed',
+      wait_m:'If you were paying in Chrome (your browser) with KakaoPay or another app, finish there until the “Payment complete” screen (tap “Check again” if you see it) — it will then be reflected here automatically. If the payment did not go through, tap “Pay again”',
+      wait_m_ios:'If you were paying in Safari (your browser) with KakaoPay or another app, finish there until the “Payment complete” screen (tap “Check again” if you see it) — it will then be reflected here automatically. If the payment did not go through, tap “Pay again”',
+      wait_status:'Checking the payment status automatically', wait_btn:'Keep waiting', wait_cancel:'Cancel the payment and release the seats',
+      wait_bg:'It will be reflected automatically once the payment is done',
+      released_t:'Your seats were released', released_m:'You will not be charged unless you finish the payment in the browser',
+      timeout_m:'The seats held for you were released — you can try again',
+      paid_t:'Your payment is complete', paid_m:'You can find it in your purchases',
+      canceled_t:'The payment was cancelled', canceled_m:'Any approved amount is cancelled automatically — please check your purchases',
+      unknown_t:'We could not confirm the payment result', unknown_m:'Please check your purchases',
+      wait_first:'Your previous card payment is still in progress — finish it, or tap “Pay again” or “Cancel the payment and release the seats”, then try again',
+      proc_t:'Checking your payment', proc_m:'Your card payment was approved — we are confirming your reservation. Please wait a moment; it will update here automatically',
+      stale_t:'We could not confirm the result of your payment', stale_m:'Your card payment was approved — please check your purchase history, and contact TAAM if the reservation is not there (we have notified TAAM too)',
+      check_m:'Please check your purchase history — if there is no reservation but you were charged, please contact TAAM',
+      // 🆕 2026-11-16(적대 리뷰 1차) 같은 좌석으로 다시 결제 · 크롬 확인 · 예치금 환원 대기 · 반납 실패
+      retry_pay:'Pay again', retry_go:'You can pay again with the same seats', retry_hint:'Please finish confirming the payment with “Check again” on this screen', proc_m_ext:'Your card payment was approved — we are confirming your reservation. Please tap “Check again” in a moment', dep_wait:'Your card payment was cancelled — TAAM will check and return the deposit you used (we have notified TAAM too)', release_fail_t:'Could not release the seats', release_fail_m:'A network error stopped the release — the seats will be released automatically shortly',
+      pend_t:'Checking your previous card payment', pend_m:'Your previous payment for these seats has not finished yet, so we paused a new payment to avoid charging you twice — please try again shortly, and contact TAAM if this continues',
+      appr_t:'Confirming your payment approval', appr_m:'You finished the payment — we are waiting for the approval result. If a “Check again” button appears in your browser (Chrome or Safari), please tap it. The result will update here automatically, and your seats stay held in the meantime',
+      appr_m_here:'You finished the payment — we are waiting for the approval result. This screen keeps checking the approval automatically and will update here, and your seats stay held in the meantime. Checking continues even if you close this notice',
+      appr_block:'Your payment approval is still being confirmed, so you cannot pay again or release the seats right now — the result will update automatically',
+      appr_timeout_m:'We released the held seats — the approval result could not be confirmed yet. If your card was charged, TAAM will check and resolve it (if you pay again, we check the earlier payment first)'
+    },
     policy: {
       none:'No cancellation policy has been set for this ticket.',
       etc:'Other',
@@ -61129,6 +63365,43 @@ TRANSLATIONS.ja = {
     amt_changed_t:'お支払い金額のご確認', amt_changed:'お支払い金額が変わりました — 金額をご確認のうえ、もう一度押してください',
     pending_title:'お支払いの確認に時間がかかっています', pending_body:'しばらくしてからご招待・購入履歴をご確認ください — 確認できない場合、カード決済は自動的にキャンセルされます',
     not_done_title:'お支払いは完了していません', not_done_body:'「受け取ったご招待」からもう一度お支払いいただけます', check_later:'通信環境をご確認のうえ、ご招待・購入履歴をご確認ください'
+  },
+  tossret: {   // 🆕 2026-11-16
+    checking_t:'お支払いを確認しています', checking_m:'少々お待ちください — この画面を閉じないでください',
+    done_t:'お支払いが完了しました', done_m:'TAAMアプリに戻り、購入履歴でご予約をご確認ください',
+    hint_android:'下のボタンを押すか、この画面を閉じてTAAMアプリを開いてください', hint_ios:'この画面は閉じて構いません — ホーム画面からTAAMアプリを開いてください',
+    open_app:'TAAMアプリを開く', retry_btn:'もう一度確認', close:'閉じる',
+    seat_t:'満席のためお支払いはキャンセルされました', deposit_t:'デポジット残高が変わったためお支払いはキャンセルされました',
+    refund_ok:'お支払い金額は自動的に全額キャンセルされます', refund_wait:'キャンセルを処理しています — 引き落としがあった場合はTAAMまでお問い合わせください',
+    fail_t:'お支払いは完了していません', fail_m:'承認されていないお支払いは請求されません — TAAMアプリに戻り「もう一度支払う」でお試しください',
+    retry_t:'お支払いの確認に時間がかかっています', retry_m:'しばらくしてから「もう一度確認」を押してください — 確認できないお支払いは請求されません',
+    later_m:'しばらくしてから購入履歴をご確認ください',
+    useapp_t:'このお支払いはここでは完了できません', useapp_m:'このお支払いは承認されていないため請求されません — TAAMアプリでもう一度お支払いください',
+    rate_m_s:'確認の回数が多すぎます — {n}秒後に「もう一度確認」を押してください。確認されていないお支払いは請求されません',
+    rate_m_min:'確認の回数が多すぎます — 約{n}分後に「もう一度確認」を押してください。確認されていないお支払いは請求されません',
+    rate_m0:'確認の回数が多すぎます — しばらくしてから「もう一度確認」を押してください。確認されていないお支払いは請求されません',
+    failed_m:'カード決済は承認されませんでした（請求されません） — 「もう一度支払う」で同じお席のままお支払いいただくか、「お支払いをやめて席を返す」を押してください',
+    wait_t:'お支払いを完了してください', wait_fail_t:'お支払いは完了していません',
+    wait_m:'Chrome(ブラウザ)でカカオペイなどでお支払い中だった場合は、その画面で「お支払い完了」まで進めてください(「もう一度確認」ボタンが表示されたら押してください) — 完了するとここに自動で反映されます。お支払いができなかった場合は「もう一度支払う」を押してください',
+    wait_m_ios:'Safari(ブラウザ)でカカオペイなどでお支払い中だった場合は、その画面で「お支払い完了」まで進めてください(「もう一度確認」ボタンが表示されたら押してください) — 完了するとここに自動で反映されます。お支払いができなかった場合は「もう一度支払う」を押してください',
+    wait_status:'お支払い状況を自動で確認しています', wait_btn:'待つ', wait_cancel:'お支払いをやめて席を返す',
+    wait_bg:'お支払いが完了すると自動で反映されます',
+    released_t:'お席をお返ししました', released_m:'ブラウザでお支払いを完了しない限り請求されません',
+    timeout_m:'確保していたお席は解除しました — もう一度お試しいただけます',
+    paid_t:'お支払いが完了しました', paid_m:'購入履歴でご確認いただけます',
+    canceled_t:'お支払いはキャンセルされました', canceled_m:'承認された金額があれば自動的にキャンセルされます — 購入履歴をご確認ください',
+    unknown_t:'お支払い結果を確認できませんでした', unknown_m:'購入履歴をご確認ください',
+    wait_first:'前のカード決済がまだ進行中です — 完了するか「もう一度支払う」または「お支払いをやめて席を返す」を押してから、もう一度お試しください',
+    proc_t:'お支払いを確認しています', proc_m:'カード決済は承認されました — ご予約を確定しています。少々お待ちください。完了するとここに自動で反映されます',
+    stale_t:'お支払いの処理結果を確認できませんでした', stale_m:'カード決済は承認されました — 購入履歴でご予約をご確認いただき、ない場合はTAAMまでお問い合わせください（TAAMにも通知しました）',
+    check_m:'購入履歴でご予約をご確認ください — ご予約がないのに引き落としがあった場合はTAAMまでお問い合わせください',
+    // 🆕 2026-11-16(적대 리뷰 1차) 같은 좌석으로 다시 결제 · 크롬 확인 · 예치금 환원 대기 · 반납 실패
+    retry_pay:'もう一度支払う', retry_go:'同じお席でもう一度お支払いいただけます', retry_hint:'お支払いの確認はこの画面の「もう一度確認」で完了してください', proc_m_ext:'カード決済は承認されました — ご予約を確定しています。しばらくしてから「もう一度確認」を押してください', dep_wait:'カード決済はキャンセルされました — ご利用のデポジットはTAAMが確認してお返しします（TAAMにも通知しました）', release_fail_t:'お席を返せませんでした', release_fail_m:'通信エラーのため今は返せませんでした — しばらくすると自動で解除されます',
+    pend_t:'前回のカード決済を確認しています', pend_m:'同じお席の前回のお支払いがまだ終わっていないため、二重請求にならないよう新しいお支払いを一時止めました — しばらくしてから再度お試しください。続く場合はTAAMにお問い合わせください',
+    appr_t:'お支払いの承認を確認しています', appr_m:'お支払いは完了しました — 現在、承認結果を待っています。ブラウザ（Chrome・Safari）に「もう一度確認」ボタンが表示されたら押してください。結果はここに自動で反映され、その間お席はそのまま確保します',
+    appr_m_here:'お支払いは完了しました — 現在、承認結果を待っています。この画面が承認結果を自動で再確認してここに反映し、その間お席はそのまま確保します。この案内を閉じても確認は続きます',
+    appr_block:'お支払いの承認を確認中のため、今はもう一度支払うことも席を返すこともできません — 結果は自動で反映されます',
+    appr_timeout_m:'確保していたお席は解除しました — 承認結果はまだ確認できていません。カードが請求された場合はTAAMが確認して対応します（もう一度お支払いいただくと、前回のお支払いを先に確認します）'
   },
   policy: {
     none:'このチケットにはキャンセル規定が設定されていません。',
@@ -65971,6 +68244,7 @@ function pcalOpenTicket(id){
     _tdAllowedPax = _tdCalcAllowedPax(t);
     if(_tdAllowedPax.length) _tdPax = _tdAllowedPax[0];
   }
+  if(typeof _tdPaxFromHold === 'function') _tdPaxFromHold(t);   // 🆕 2026-11-16(적대 리뷰 2차 S1R2-SPLIT-A) 이 회차를 내가 잡고 있으면 그 인원으로
 
   _tdConfirmAgreed = false;   // 티켓을 새로 열면 동의는 항상 처음부터
 
@@ -70706,6 +72980,11 @@ function _tcalHoldRemainText(hold, now){
   var left = Math.min(hold.until - now, TCAL_HOLD_TTL_MS);   // 기기 시계가 늦어도 5분을 넘겨 말하지 않는다
   if(left > 60000) return '약 ' + Math.ceil(left / 60000) + '분 남음';
   if(left > 0) return '1분 이내';
+  // 🔧 2026-11-16(적대 리뷰 1차 S1-HK-04) 5분이 지났는데 아직 홀드면 서버가 카드 결제 중이라 지키는 것일 수 있다(주문 12분 · 홀드 시각 + 20분) —
+  //   「곧 풀립니다」라고만 하면 운영자가 진행 중인 카드 결제를 멈춘 홀드로 오해한다
+  //   패키지 홀드는 카드 주문 때 홀드 시각이 다시 찍혀(묶음 20분 상한은 따로) 이 시각으로 끝을 셀 수 없다 — 종전 문구(줄의 「최대 20분」 안내가 따로 있다)
+  var cap = hold.until - TCAL_HOLD_TTL_MS + (typeof TK_CARD_HOLD_CAP_MS === 'number' ? TK_CARD_HOLD_CAP_MS : 20 * 60000);
+  if(!hold.pkg && now < cap) return '카드 결제 진행 중일 수 있음 · 최대 ' + _tcalKstHm(cap) + ' 까지 유지';
   return '시간 지남 — 곧 자동으로 풀립니다';
 }
 
@@ -71158,7 +73437,7 @@ async function tcalDeleteSchedule(restId){
     // 🆕 2026-11-12 회원이 결제 중인 좌석 홀드만 남았으면 × 로 취소할 것이 없다 — 몇 분 뒤 풀리거나 결제가 끝난다
     var _payHolds = g.entries.filter(function(e){ return e.hold && e.hold.kind === 'pay'; });
     if(_payHolds.length === g.entries.length){
-      alert('회원이 결제 중인 좌석 홀드 ' + _payHolds.length + '건(' + booked + '명)이 있어 지금은 일정을 삭제할 수 없습니다.\n\n결제가 끝나면 예약이 되고, 안 끝나면 약 5분 뒤 자동으로 풀립니다 — 잠시 뒤 다시 시도하세요.');
+      alert('회원이 결제 중인 좌석 홀드 ' + _payHolds.length + '건(' + booked + '명)이 있어 지금은 일정을 삭제할 수 없습니다.\n\n결제가 끝나면 예약이 되고, 안 끝나면 약 5분 뒤(카드 결제 중이면 최대 ' + Math.round((typeof TK_CARD_HOLD_CAP_MS === 'number' ? TK_CARD_HOLD_CAP_MS : 30 * 60000) / 60000) + '분) 자동으로 풀립니다 — 잠시 뒤 다시 시도하세요.');
       return;
     }
     // 결제 중 홀드는 「예약」으로 세지 않는다(머리줄과 같은 말) — × 로 취소할 대상도 아니다
@@ -72466,7 +74745,7 @@ function tcalRenderDetail(dateStr) {
           var holdH = _isPayHold
             ? '<div class="tcal-hold" style="font-size:11px;font-weight:700;color:#B45309;background:#FFF8EC;border:1px dashed #E9C98F;border-radius:8px;padding:6px 9px;margin-top:5px;line-height:1.55;word-break:keep-all;">'
               + '아직 결제 전입니다 — ' + (e.hold.at ? _raEsc(_tcalKstHm(e.hold.at)) + ' ' : '') + '「결제하기」를 눌러 좌석만 잡은 상태' + (e.hold.pkg ? '(패키지 — 카드 결제 중이면 시간이 다시 5분씩 늘어납니다 · 최대 20분)' : '')
-              + (e.hold.until ? ' · <b class="tcal-hold-left" data-hold-at="' + (parseInt(e.hold.at, 10) || 0) + '">' + _raEsc(_tcalHoldRemainText(e.hold)) + '</b>' : '')
+              + (e.hold.until ? ' · <b class="tcal-hold-left" data-hold-at="' + (parseInt(e.hold.at, 10) || 0) + '"' + (e.hold.pkg ? ' data-hold-pkg="1"' : '') + '>' + _raEsc(_tcalHoldRemainText(e.hold)) + '</b>' : '')
               + '<div style="font-weight:600;color:#9a7a45;">결제가 끝나면 「앱구매」로 바뀌고, 안 끝나면 자동으로 풀립니다.</div></div>'
             : '';
           // data-tcal-row: 뒤에서 다시 그릴 때 「보고 있던 줄」을 같은 자리에 두는 닻(_tcalAnchorTake)
@@ -72617,11 +74896,11 @@ function _tcalHoldBannerPaint(){
     html += '<div class="tcal-hold-row" data-hold-date="' + _raEsc(dk || '') + '" onclick="_tcalHoldGo(this)" style="margin-top:6px;padding:7px 9px;border-radius:9px;background:#fff;border:1px solid #F0DDB8;font-size:12px;color:#5a4a2f;line-height:1.5;cursor:pointer;">'
       + '<b>' + _raEsc(h.rest || h.restName || _tcalRestName(h.restId) || '매장') + '</b>' + (md ? ' · ' + md : '') + (h.visitTime ? ' ' + _raEsc(h.visitTime) : '')
       + ' · ' + _raEsc(h.buyerName || '(회원)') + ' ' + (parseInt(h.pax, 10) || 1) + '명'
-      + ' · <b class="tcal-hold-left" data-hold-at="' + (o.at || 0) + '" style="color:#B45309;">' + _raEsc(_tcalHoldRemainText(o)) + '</b>'
+      + ' · <b class="tcal-hold-left" data-hold-at="' + (o.at || 0) + '"' + (o.pkg ? ' data-hold-pkg="1"' : '') + ' style="color:#B45309;">' + _raEsc(_tcalHoldRemainText(o)) + '</b>'
       + (dk ? ' <span style="color:#B4833E;">›</span>' : '') + '</div>';
   });
   if(rows.length > 8) html += '<div style="margin-top:5px;font-size:11px;color:#B4833E;">외 ' + (rows.length - 8) + '건</div>';
-  html += '<div style="margin-top:6px;font-size:10.5px;color:#B4833E;line-height:1.5;">결제가 끝나면 예약(앱구매)이 되고, 안 끝나면 약 5분 뒤 자동으로 풀립니다(패키지 카드 결제는 최대 20분). 이 화면은 15초마다 스스로 확인합니다.</div>';
+  html += '<div style="margin-top:6px;font-size:10.5px;color:#B4833E;line-height:1.5;">결제가 끝나면 예약(앱구매)이 되고, 안 끝나면 약 5분 뒤 자동으로 풀립니다(카드 결제 중이면 최대 ' + Math.round((typeof TK_CARD_HOLD_CAP_MS === 'number' ? TK_CARD_HOLD_CAP_MS : 30 * 60000) / 60000) + '분 · 패키지 카드 결제는 최대 20분). 이 화면은 15초마다 스스로 확인합니다.</div>';
   // 최근 확인이 실패했으면 그렇게 적는다 — 낡은 내용을 방금 확인한 것처럼 두지 않는다
   if(_tcalHoldPoll.stale) html += '<div class="tcal-hold-stale" style="margin-top:4px;font-size:10.5px;font-weight:800;color:#B23A2E;line-height:1.5;">⚠ 방금 확인에 실패했습니다 — 위 내용이 낡았을 수 있어요(연결 확인 · 곧 다시 시도합니다)</div>';
   box.innerHTML = html;
@@ -72641,7 +74920,7 @@ function _tcalHoldCountdownPaint(){
   var els = sc.querySelectorAll('.tcal-hold-left[data-hold-at]');
   for(var i = 0; i < els.length; i++){
     var at = parseInt(els[i].getAttribute('data-hold-at'), 10) || 0; if(!at) continue;
-    var tx = _tcalHoldRemainText({ kind: 'pay', until: at + TCAL_HOLD_TTL_MS }, now);
+    var tx = _tcalHoldRemainText({ kind: 'pay', until: at + TCAL_HOLD_TTL_MS, pkg: els[i].getAttribute('data-hold-pkg') === '1' }, now);
     if(els[i].textContent !== tx) els[i].textContent = tx;
   }
 }
@@ -78000,7 +80279,8 @@ function _taamBusyNow(){
     if (window._lastPaymentId) return '결제 처리 중';
     // 🆕 2026-11-13 결제창에서 돌아와 승인·확정을 확인하는 중 — 여기서 새로고침되면 승인 요청이 끊긴다(초대 카드 결제는 잡아 둔 좌석 홀드가 없어 위 줄에 안 걸린다)
     if (window._tossConfirmRunning || (window._tossReturnPendingAt && Date.now() - window._tossReturnPendingAt < 30000)
-        || window._riCardBusy || window._riCardInflight || window._riCardResuming) return '결제 확인 중';
+        || window._riCardBusy || window._riCardInflight || window._riCardResuming
+        || window._tkCardWait) return '결제 확인 중';   // 🆕 2026-11-16 티켓 카드 결제를 다른 앱·브라우저에서 마치길 기다리며 자동 확인 중
     if (typeof _cpfBusy !== 'undefined' && _cpfBusy) return '사진 정리 중';
     // 열려 있으면 끊으면 안 되는 화면들
     var ids = ['tdPurchaseSheet','tdConfirmPopup','tdDonePopup','chargePage',
@@ -78022,7 +80302,8 @@ function _taamBusyNow(){
                'tuPkgPickPopup', 'tuPkgFailPopup',   // 🆕 2026-10-30 업로드하면서 연계 — 고르는 중 · 연계 실패를 묻는 중
                'tkAskWrap', 'paxChangeModal',
                'mhidPopup',      // 🆕 2026-11-20 이용 제한 · 숨긴 티켓(사유를 적는 중)
-               'tuSchedPop'];   // 🆕 2026-11-15 예약 오픈 시각을 고르는 중   // 🆕 2026-11-13 확인 시트(취소표 알림 켬·끔을 고르는 중) · 인원 변경
+               'tuSchedPop',   // 🆕 2026-11-15 예약 오픈 시각을 고르는 중   // 🆕 2026-11-13 확인 시트(취소표 알림 켬·끔을 고르는 중) · 인원 변경
+               'tossRetOverlay', 'tkPayWaitSheet'];   // 🆕 2026-11-16 카드 결제 복귀 안내(크롬) · 결제 대기 안내(자동 확인 중)
     // ⚠ offsetParent 로 판단하면 안 된다. **position:fixed 는 offsetParent 가
     //   항상 null** 이고, 이 목록은 전부 fixed 다 — 그래서 이 검사가 한 번도
     //   참이 된 적이 없었다(2026-09-01 발견). 계산된 스타일을 본다.
@@ -78366,6 +80647,36 @@ async function _npBindUser(){
 }
 window._npBindUser = _npBindUser;
 
+// 🆕 2026-11-16(적대 리뷰 3차 PUSHRACE) 푸시 탭으로 페이지를 옮기기 전에 결제 복귀 승인이 끝나기를 기다린다.
+//   Capacitor 는 페이지를 옮길 때마다 플러그인 리스너를 지우고(bridge.reset), 그동안 누른 푸시 탭(pushNotificationActionPerformed ·
+//   retainUntilConsumed)은 쌓였다가 다음 페이지가 리스너를 다는 순간 재생된다. 결제 페이지(카카오페이·카드사 — 1.04 부터 앱 안)에
+//   있는 동안 누른 푸시는 successUrl(?toss_pay=success…) 페이지에서 재생되는데, _tossHandleReturn 은 주소의 결제키를 지우고
+//   승인(_tossConfirmPayment)을 1.2초 뒤에 보낸다 — 그 전에 location.href 로 옮기면 승인이 영영 안 나가 카드 승인만 걸린 채
+//   좌석 홀드가 풀렸다(처음 신고와 같은 증상). 그래서 결제 복귀가 도는 동안(_tossPayPending)에는 옮기지 않고,
+//   승인이 돌았다 끝난 뒤(또는 승인 없이 30초 창이 지난 뒤) 옮긴다. 3분이 지나도 안 끝나면 옮기지 않는다(결제가 먼저다).
+//   0.1초마다 본다 — 승인(토스 승인 + 서버 확정)은 네트워크 왕복이라 그보다 길다. 혹시 못 보고 지나쳐도 30초 창 뒤에 옮긴다(결제는 안전).
+//   🔧 2026-11-21(출시 후보 통합 — 1단계 S1R3-SPLIT-01 과 맞물림) _tossPayPending() 을 그대로 쓰지 않는다 — 1단계가 거기에 「결제 완료 복귀 기억」
+//     (taam_tossret_pend · 최대 15분 · 로그인 없는 마무리가 「다시 확인」·「처리 중」에 머무는 동안)과 마무리 화면(tossRetOverlay)을 더해, 앱 안에서
+//     그 기억이 남으면 승인이 돌지 않는데도 푸시 탭이 3분 기다리다 버려졌다. 그 기억은 sessionStorage 라 옮긴 뒤 다시 그려진 페이지가 같은 결제를
+//     이어 확인한다(_tossHandleReturn · 3번까지) — 그래서 여기서는 「승인이 도는 중」과 「복귀 직후 승인 요청이 곧 나간다(30초 창 · 주소의 결제키)」만 기다린다(_npReturnStarting — _tossPayPending 옆).
+function _npOpenPushUrl(href){
+  var t0 = Date.now(), sawRun = false;
+  (function tick(){
+    var wait = false;
+    try {
+      if (window._tossConfirmRunning) { sawRun = true; wait = true; }
+      else if (!sawRun && _npReturnStarting()) wait = true;
+    } catch(_e){ wait = true; }
+    if (wait) {
+      if (Date.now() - t0 > 180000) { console.warn('[native-push] 결제 확인이 끝나지 않아 푸시 이동을 그만둠'); return; }
+      setTimeout(tick, 100);
+      return;
+    }
+    location.href = href;
+  })();
+}
+window._npOpenPushUrl = _npOpenPushUrl;
+
 async function setupNativePush(){
   if (!isNativeApp()) { _npMark('네이티브 아님(웹/PWA)'); return; }
   // ⛔ Android 는 빌드에 google-services.json 이 없으면 부르면 안 된다.
@@ -78451,10 +80762,13 @@ async function setupNativePush(){
     await PushNotifications.addListener('pushNotificationActionPerformed', function(action){
       var url = action.notification && action.notification.data && action.notification.data.url;
       // 🔒 2026.09.14: 푸시 payload 의 url 은 같은 출처의 경로만 연다 (javascript:/외부 도메인 차단)
+      // 🔒 2026-11-20(적대 리뷰 4차 S2R3-PIPE-02) 그 주소를 그대로 열지 않는다 — 루트(/)만 · 앱이 푸시에 쓰는 키(?ticket= · ?ri_pay= …)를
+      //   값 모양까지 맞춰 다시 만들고 조각(#…)·그 밖의 매개변수는 버린다(_taamSafePushPath). 웹 페이지가 intent:// 로 FCM 탭 모양
+      //   (google.message_id + url)을 흉내 내 #access_token= 을 실으면 회원 앱이 그 사람 계정으로 바뀌었다.
       if (url && typeof location !== 'undefined') {
         try {
-          var _u = new URL(String(url), location.origin);
-          if (_u.origin === location.origin && /^https?:$/.test(_u.protocol)) location.href = _u.href;
+          var _sp = _taamSafePushPath(url);
+          if (_sp) _npOpenPushUrl(location.origin + _sp);   // 🆕 2026-11-16 결제 복귀 승인 뒤에(위 함수)
         } catch(e){}
       }
     });
