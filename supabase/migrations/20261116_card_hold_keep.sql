@@ -46,6 +46,12 @@
 --     중복은 슈퍼어드민 알림(그 주문번호 · kind approving_unknown)이 이미 있으면 보내지 않는 것으로 막는다(주문 줄은 건드리지 않는다 — updated_at 이 바뀌면 지킴 시계가 다시 돈다).
 --     알림이 실패해도 좌석 정리는 그대로(블록 예외 — warning).
 --
+-- 🔧 2026-11-27 (출시 검토 2차) E 판 — 표시 HOLD_KEEP_20261127E · 지키는 규칙은 C 판 그대로
+--   · R2-SRV-02 D 판의 「한 번만」은 슈퍼어드민 알림함 줄로 셌다 — 그 줄은 슈퍼어드민이 「모두 지우기」로 지울 수 있어(notif_delete) 지울 때마다
+--     다음 1분 정리가 같은 주문을 다시 알렸다(벨 · 푸시 — 2일 동안). 회원이 같은 모양의 줄을 taam_notify_admins 로 꽂으면 알림이 막히기도 했다.
+--     → 서버만 쓰는 표 taam_card_alert_log(주문 · 종류 · PK)에 먼저 적고(on conflict do nothing) **새로 적혔을 때만** 보낸다. 주문 줄은 여전히 건드리지 않는다.
+--   · 알림 문구 — 상점관리자에서 승인취소하면 그 뒤 회원이 다시 확인해도 서버가 토스의 지금 상태를 보고 주문을 닫는다(좌석·예치금 그대로 · toss-confirm R2-SRV-01)
+--
 -- 남용 점검
 --   · payment_orders 는 회원이 쓸 수 없다(RLS 켬 · 정책은 본인 SELECT 하나 — 2026-11-16 라이브 확인). 주문은 Edge(toss-order · service_role)만 만든다.
 --   · 지키는 것은 **주문의 주인 = 홀드의 주인**일 때만 — 라이브 toss-order(v27)는 holdPurchaseId 를 검증 없이 metadata 에 적으므로
@@ -59,12 +65,26 @@
 --     앱을 그냥 닫으면 위 12분 · 30분에서 서버가 푼다). 종전 이 줄의 「실패 복귀면 앱이 바로 반납한다」는 틀린 설명이었다(적대 리뷰 S1-HK-02).
 --
 -- 라이브 본문이 저장소 판(sql/seat_hold_5min.sql · md5 cc348e93f5ff07e7f97e2e07f8a711d6 — 2026-11-16 라이브 확인)일 때만 바꾼다.
---   이 파일의 앞 판들(HOLD_KEEP_20261116 · HOLD_KEEP_20261116B · HOLD_KEEP_20261121C — 라이브에 올라간 적 없음)이 깔린 DB 면 그것도 이 판으로 바꾼다.
---   이미 이 판(HOLD_KEEP_20261121D)이면 ✅ 그대로 · 모르는 판이면 건드리지 않고 ❌.
+--   이 파일의 앞 판들(HOLD_KEEP_20261116 · HOLD_KEEP_20261116B · HOLD_KEEP_20261121C · HOLD_KEEP_20261121D — 라이브에 올라간 적 없음)이 깔린 DB 면 그것도 이 판으로 바꾼다.
+--   이미 이 판(HOLD_KEEP_20261127E)이면 ✅ 그대로 · 모르는 판이면 건드리지 않고 ❌.
 --   실행 권한·search_path·security definer 는 그대로(create or replace 는 권한을 지킨다).
 -- 배포 순서: 이 SQL → Edge(toss-confirm · toss-return) → 앱. SQL 만 먼저 가도 안전하다(옛 Edge 의 주문도 pending 동안 지켜질 뿐).
 -- 되돌리기: sql/seat_hold_5min.sql 의 taam_expire_seat_holds() 를 다시 실행.
 -- ============================================================================
+
+-- 🆕 E 판 — 알림 중복 막기 표(서버만 쓴다 · RLS 켬 · 정책 없음 · 회원·anon 권한 없음)
+create table if not exists public.taam_card_alert_log(
+  order_id text not null,
+  kind text not null,
+  created_at timestamptz not null default now(),
+  primary key (order_id, kind)
+);
+alter table public.taam_card_alert_log enable row level security;
+revoke all on table public.taam_card_alert_log from public;
+do $rv$ begin
+  begin execute 'revoke all on table public.taam_card_alert_log from anon'; exception when undefined_object then null; end;
+  begin execute 'revoke all on table public.taam_card_alert_log from authenticated'; exception when undefined_object then null; end;
+end $rv$;
 
 do $mig$
 declare v_src text; v_md5 text;
@@ -74,12 +94,12 @@ begin
     raise warning '[hold keep] taam_expire_seat_holds() 가 없습니다 — 건너뜀';
     return;
   end if;
-  if v_src like '%HOLD_KEEP_20261121D%' then
-    raise notice '[hold keep] 이미 지킴 판(D) — 그대로';
+  if v_src like '%HOLD_KEEP_20261127E%' then
+    raise notice '[hold keep] 이미 지킴 판(E) — 그대로';
     return;
   end if;
   v_md5 := md5(v_src);
-  if v_md5 <> 'cc348e93f5ff07e7f97e2e07f8a711d6' and v_src not like '%HOLD_KEEP_20261116 %' and v_src not like '%HOLD_KEEP_20261116B%' and v_src not like '%HOLD_KEEP_20261121C%' then
+  if v_md5 <> 'cc348e93f5ff07e7f97e2e07f8a711d6' and v_src not like '%HOLD_KEEP_20261116 %' and v_src not like '%HOLD_KEEP_20261116B%' and v_src not like '%HOLD_KEEP_20261121C%' and v_src not like '%HOLD_KEEP_20261121D%' then
     raise warning '[hold keep] 라이브 본문이 저장소 판과 다릅니다(md5 %) — 건드리지 않음', v_md5;
     return;
   end if;
@@ -90,8 +110,8 @@ returns json
 language plpgsql security definer set search_path = public
 as $$
 declare
-  -- HOLD_KEEP_20261121D — 카드 결제가 진행 중인 홀드는 결과가 날 때까지(미결제 주문 12분 · 처리 표시·승인 거절은 그 때부터 12분) · 홀드 created_at + 30분까지 지킨다(20261116_card_hold_keep.sql)
-  --   + 승인 요청 결과를 모르는 채 12분이 지난 티켓 카드 주문을 슈퍼어드민에게 한 번 알린다(D 판)
+  -- HOLD_KEEP_20261127E — 카드 결제가 진행 중인 홀드는 결과가 날 때까지(미결제 주문 12분 · 처리 표시·승인 거절은 그 때부터 12분) · 홀드 created_at + 30분까지 지킨다(20261116_card_hold_keep.sql)
+  --   + 승인 요청 결과를 모르는 채 12분이 지난 티켓 카드 주문을 슈퍼어드민에게 한 번 알린다(D 판 · E 판부터 한 번 = taam_card_alert_log)
   v_released int := 0;
   v_alerted int := 0;
   v_sup uuid[];
@@ -138,21 +158,25 @@ begin
            and coalesce(o.updated_at, o.created_at) < now() - interval '12 minutes'
            and o.created_at > now() - interval '2 days'
            and not exists (
-                 select 1 from public.notifications n
-                  where n.user_id = any(v_sup)
-                    and n.type = 'seat_hold_convert_failed'
-                    and n.payload->>'kind' = 'approving_unknown'
-                    and n.payload->>'order_id' = o.order_id)
+                 select 1 from public.taam_card_alert_log l
+                  where l.order_id = o.order_id and l.kind = 'approving_unknown')
          order by o.created_at
          limit 20
       loop
+        -- E 판 — 서버만 쓰는 기록에 먼저 적는다. 새로 적혔을 때만 보낸다(알림함을 지워도 · 겹친 정리가 돌아도 한 번)
+        insert into public.taam_card_alert_log(order_id, kind) values (r.order_id, 'approving_unknown')
+          on conflict do nothing;
+        if not found then
+          continue;
+        end if;
         v_title := '⚠ 카드 승인 결과 모름 — 토스 확인 필요';
         v_body := coalesce(nullif(r.metadata->>'restaurant_name', ''), '티켓') || ' · 주문 ' || r.order_id || ' · '
           || case when upper(coalesce(r.currency, 'KRW')) = 'KRW' then '₩' else upper(r.currency) || ' ' end
           || to_char(coalesce(r.amount, 0), 'FM999,999,999,990')
           || ' — 회원이 결제를 인증해 승인을 요청했는데 토스의 결과를 확인하지 못한 채 12분이 지났습니다(좌석 지킴도 끝났습니다).'
           || ' 토스 상점관리자에서 이 주문번호의 결제를 확인하세요 — 「완료」인데 이 주문의 티켓이 없으면(티켓 extra_data.order_id 가 이 주문번호) 승인취소하세요.'
-          || ' 회원이 같은 회차를 다시 결제하려 하면 서버가 이 결제를 먼저 토스에 확인해 이어받습니다(완료면 좌석 확정 · 또는 좌석 상실 → 자동 취소).';
+          || ' 회원이 같은 회차를 다시 결제하려 하면 서버가 이 결제를 먼저 토스에 확인해 이어받습니다(완료면 좌석 확정 · 또는 좌석 상실 → 자동 취소).'
+          || ' 승인취소한 뒤에는 회원이 다시 확인해도 좌석이 붙지 않습니다(서버가 토스의 지금 상태를 보고 주문을 닫습니다 · 예치금은 빠지지 않습니다).';
         insert into public.notifications(user_id, type, title, body, url, payload)
         select s.uid, 'seat_hold_convert_failed', v_title, v_body, '/',
                jsonb_build_object('order_id', r.order_id, 'actor_id', r.user_id, 'via', 'hold_keep_cron', 'kind', 'approving_unknown', 'code', 'approving_unknown')
@@ -174,13 +198,13 @@ begin
 end;
 $$;
 $fn$;
-  execute $c$comment on function public.taam_expire_seat_holds() is '결제하기 후 5분 내 완료되지 않은 좌석 홀드(PAYH-)를 해제한다. 그 홀드의 티켓 카드 주문이 진행 중(미결제 12분 · 처리 표시·승인 거절은 그 때부터 12분 · 결과 전)이면 홀드 시각 + 30분까지 지킨다. 승인 요청 결과를 모르는 채 12분이 지난 티켓 카드 주문은 슈퍼어드민에게 한 번 알린다(20261116_card_hold_keep.sql D 판). pg_cron 이 1분마다 호출'$c$;
+  execute $c$comment on function public.taam_expire_seat_holds() is '결제하기 후 5분 내 완료되지 않은 좌석 홀드(PAYH-)를 해제한다. 그 홀드의 티켓 카드 주문이 진행 중(미결제 12분 · 처리 표시·승인 거절은 그 때부터 12분 · 결과 전)이면 홀드 시각 + 30분까지 지킨다. 승인 요청 결과를 모르는 채 12분이 지난 티켓 카드 주문은 슈퍼어드민에게 한 번 알린다(taam_card_alert_log · 20261116_card_hold_keep.sql E 판). pg_cron 이 1분마다 호출'$c$;
   raise notice '[hold keep] 교체했습니다';
 end $mig$;
 
 -- ── 확인 (한 표) — ❌ 가 한 줄도 없어야 정상 ──
-select '① 좌석 홀드 정리 = 카드 결제 중 지킴 판(HOLD_KEEP_20261121D · 미결제 12분 · 표시·거절 12분 · 홀드 30분 · card_dep · 승인 결과 모름 알림)' as what,
-       case when exists (select 1 from pg_proc where oid = to_regprocedure('public.taam_expire_seat_holds()') and prosrc like '%HOLD_KEEP_20261121D%')
+select '① 좌석 홀드 정리 = 카드 결제 중 지킴 판(HOLD_KEEP_20261127E · 미결제 12분 · 표시·거절 12분 · 홀드 30분 · card_dep · 승인 결과 모름 알림 한 번)' as what,
+       case when exists (select 1 from pg_proc where oid = to_regprocedure('public.taam_expire_seat_holds()') and prosrc like '%HOLD_KEEP_20261127E%')
             then '✅' else '❌ 바뀌지 않음 — 라이브 본문이 저장소 판과 다릅니다(알림 메시지 확인)' end as result
 union all
 select '② 1분 크론 taam_expire_seat_holds 켜짐',
@@ -198,6 +222,12 @@ select '③-2 payment_orders.updated_at 을 고치는 트리거(trg_touch_paymen
        case when exists (select 1 from pg_trigger where tgname = 'trg_touch_payment_orders' and tgrelid = to_regclass('public.payment_orders') and not tgisinternal and tgenabled <> 'D')
             then '✅' else '⚠ 없음 — 표시를 단 때 대신 마지막으로 바뀐 때를 센다(updated_at 이 비면 주문 시각)' end
 union all
+select '③-3 알림 중복 막기 표 taam_card_alert_log(RLS 켬 · 회원·anon 권한 없음)',
+       case when to_regclass('public.taam_card_alert_log') is not null
+             and (select relrowsecurity from pg_class where oid = to_regclass('public.taam_card_alert_log'))
+             and not exists (select 1 from information_schema.role_table_grants where table_schema = 'public' and table_name = 'taam_card_alert_log' and grantee in ('anon', 'authenticated', 'PUBLIC'))
+            then '✅' else '❌' end
+union all
 select '④ 정보 — 지금 지키는 홀드(5분 넘음 · 카드 결제 진행 중)',
        (select count(*)::text from public.tickets t
          where t.status = 'hold' and t.purchase_id like 'PAYH-%' and t.created_at < now() - interval '5 minutes'
@@ -207,7 +237,7 @@ select '④ 정보 — 지금 지키는 홀드(5분 넘음 · 카드 결제 진�
                         and coalesce(o.updated_at, o.created_at) > now() - interval '12 minutes'
                         and o.status in ('pending', 'paid', 'failed')))
 union all
-select '⑤ 정보 — 승인 요청 결과를 모르는 채 12분이 지난 티켓 카드 주문(D 판이 슈퍼어드민에게 한 번 알린다 · 2일 안)',
+select '⑤ 정보 — 승인 요청 결과를 모르는 채 12분이 지난 티켓 카드 주문(E 판이 슈퍼어드민에게 한 번 알린다 · 2일 안)',
        (select count(*)::text from public.payment_orders o
          where o.purpose = 'ticket_topup' and o.status = 'pending' and o.fail_reason like 'unknown:approving%'
            and coalesce(o.updated_at, o.created_at) < now() - interval '12 minutes' and o.created_at > now() - interval '2 days');

@@ -58,6 +58,7 @@ FUT=$($P -c "select to_char((now() at time zone 'Asia/Seoul')::date + 30, 'YYYY.
 seed(){
 $P <<SQL >/dev/null
 delete from public.tickets; delete from public.payment_orders; delete from public.ticket_restock_events; delete from public.ticket_products;
+do \$\$ begin if to_regclass('public.taam_card_alert_log') is not null then delete from public.taam_card_alert_log; end if; end \$\$;
 insert into public.ticket_products(id,rest_id,rest_name,date,time,total_pax,status) values ('tp1','$REST','미타니','$FUT','19:00',4,'active'), ('tp2','$REST','미타니','$FUT','12:00',8,'active');
 -- tp1: 다른 회원 2석 확정 + 카드 결제 중 홀드 2석(6분 전) → 매진
 insert into public.tickets(user_id,ticket_product_id,party_size,status,purchase_id,created_at) values ('$M2','tp1',2,'active','PAY-m2', now() - interval '1 hour');
@@ -86,8 +87,8 @@ ok "옛 정리: 풀림 1 · 홀드 cancelled · 회차 active · 취소표 이�
 
 echo "── 마이그레이션"
 out=$($P -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261116_card_hold_keep.sql 2>&1)
-ok "오류 없음 · ✅ 4 · ❌ 0 · 정보 1" "|4|0|1" "$(echo "$out" | grep -E "^(ERROR|psql:.*ERROR)" | head -1)|$(echo "$out" | grep -c '✅')|$(echo "$out" | grep -c '❌')|$(echo "$out" | grep -c '④ 정보')"
-ok "본문 표시 · 권한 그대로(anon·authenticated 실행) · security definer · search_path · 설명" "1|t|t|t|{search_path=public}|1" "$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261121D%'")|$($P -c "select has_function_privilege('anon','public.taam_expire_seat_holds()','execute')")|$($P -c "select has_function_privilege('authenticated','public.taam_expire_seat_holds()','execute')")|$($P -c "select prosecdef from pg_proc where proname='taam_expire_seat_holds'")|$($P -c "select proconfig::text from pg_proc where proname='taam_expire_seat_holds'")|$($P -c "select count(*) from pg_description d join pg_proc p on p.oid=d.objoid where p.proname='taam_expire_seat_holds' and d.description like '%+ 30분%'")"
+ok "오류 없음 · ✅ 5 · ❌ 0 · 정보 1" "|5|0|1" "$(echo "$out" | grep -E "^(ERROR|psql:.*ERROR)" | head -1)|$(echo "$out" | grep -c '✅')|$(echo "$out" | grep -c '❌')|$(echo "$out" | grep -c '④ 정보')"
+ok "본문 표시 · 권한 그대로(anon·authenticated 실행) · security definer · search_path · 설명" "1|t|t|t|{search_path=public}|1" "$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261127E%'")|$($P -c "select has_function_privilege('anon','public.taam_expire_seat_holds()','execute')")|$($P -c "select has_function_privilege('authenticated','public.taam_expire_seat_holds()','execute')")|$($P -c "select prosecdef from pg_proc where proname='taam_expire_seat_holds'")|$($P -c "select proconfig::text from pg_proc where proname='taam_expire_seat_holds'")|$($P -c "select count(*) from pg_description d join pg_proc p on p.oid=d.objoid where p.proname='taam_expire_seat_holds' and d.description like '%+ 30분%'")"
 
 echo "── 1) 카드 결제 중(pending · 5분 전 주문) · 홀드 6분 → 지킨다 · 매진 그대로 · 취소표 없음"
 seed; order_ taamtkt_1 $M1 PAYH-tp1_A pending "" 5
@@ -194,7 +195,7 @@ ok "cancelled · 이벤트 1(그때 취소표)" "cancelled|1" "$(hold_st)|$($P -
 
 echo "── 12) 재실행 — 이미 지킴 판이면 그대로 ✅"
 out2=$($P -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261116_card_hold_keep.sql 2>&1)
-ok "재실행: ✅ 4 · ❌ 0 · 「이미 지킴 판」" "4|0|1" "$(echo "$out2" | grep -c '✅')|$(echo "$out2" | grep -c '❌')|$(echo "$out2" | grep -c '이미 지킴 판')"
+ok "재실행: ✅ 5 · ❌ 0 · 「이미 지킴 판」" "5|0|1" "$(echo "$out2" | grep -c '✅')|$(echo "$out2" | grep -c '❌')|$(echo "$out2" | grep -c '이미 지킴 판')"
 
 echo "── 12b) 이 파일의 앞 판(15분 · HOLD_KEEP_20261116 · hold_purchase_id 만)이 깔린 DB → 이 판으로 올린다"
 OLDF=$(mktemp); git show 7b4e212:supabase/migrations/20261116_card_hold_keep.sql > "$OLDF" 2>/dev/null
@@ -204,7 +205,7 @@ if [ -s "$OLDF" ]; then
   $P -X -f "$OLDF" >/dev/null 2>&1
   ok "  앞 판이 깔렸다(15분 표시)" "1|0" "$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261116 %'")|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261116B%'")"
   out4=$($P -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261116_card_hold_keep.sql 2>&1)
-  ok "  올림: ✅ 4 · ❌ 0 · 표시 D · 30분" "4|0|1|1" "$(echo "$out4" | grep -c '✅')|$(echo "$out4" | grep -c '❌')|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261121D%'")|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%30 minutes%'")"
+  ok "  올림: ✅ 5 · ❌ 0 · 표시 E · 30분" "5|0|1|1" "$(echo "$out4" | grep -c '✅')|$(echo "$out4" | grep -c '❌')|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261127E%'")|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%30 minutes%'")"
 else echo "  (git 기록 없음 — 건너뜀)"; fi
 rm -f "$OLDF"
 
@@ -216,7 +217,7 @@ if [ -s "$OLDB" ]; then
   $P -X -f "$OLDB" >/dev/null 2>&1
   ok "  B 판이 깔렸다" "1" "$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261116B%'")"
   out5=$($P -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261116_card_hold_keep.sql 2>&1)
-  ok "  올림: ✅ 4 · ❌ 0 · 표시 D" "4|0|1" "$(echo "$out5" | grep -c '✅')|$(echo "$out5" | grep -c '❌')|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261121D%'")"
+  ok "  올림: ✅ 5 · ❌ 0 · 표시 E" "5|0|1" "$(echo "$out5" | grep -c '✅')|$(echo "$out5" | grep -c '❌')|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261127E%'")"
 else echo "  (git 기록 없음 — 건너뜀)"; fi
 rm -f "$OLDB"
 
@@ -228,9 +229,21 @@ if [ -s "$OLDC" ]; then
   $P -X -f "$OLDC" >/dev/null 2>&1
   ok "  C 판이 깔렸다" "1" "$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261121C%'")"
   out6=$($P -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261116_card_hold_keep.sql 2>&1)
-  ok "  올림: ✅ 4 · ❌ 0 · 표시 D · 권한 그대로" "4|0|1|t" "$(echo "$out6" | grep -c '✅')|$(echo "$out6" | grep -c '❌')|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261121D%'")|$($P -c "select has_function_privilege('anon','public.taam_expire_seat_holds()','execute')")"
+  ok "  올림: ✅ 5 · ❌ 0 · 표시 E · 권한 그대로" "5|0|1|t" "$(echo "$out6" | grep -c '✅')|$(echo "$out6" | grep -c '❌')|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261127E%'")|$($P -c "select has_function_privilege('anon','public.taam_expire_seat_holds()','execute')")"
 else echo "  (git 기록 없음 — 건너뜀)"; fi
 rm -f "$OLDC"
+
+echo "── 12e) D 판(HOLD_KEEP_20261121D — 148fd45 · 라이브에 올라간 적 없음)이 깔린 DB → E 판으로 올린다"
+OLDD=$(mktemp); git show 148fd45:supabase/migrations/20261116_card_hold_keep.sql > "$OLDD" 2>/dev/null
+if [ -s "$OLDD" ]; then
+  S7=$(grep -n "create or replace function public.taam_expire_seat_holds" sql/seat_hold_5min.sql | cut -d: -f1); E7=$(grep -n "grant execute on function public.taam_expire_seat_holds" sql/seat_hold_5min.sql | cut -d: -f1)
+  sed -n "${S7},${E7}p" sql/seat_hold_5min.sql | sed 's/to authenticated;/to authenticated, anon;/' | $P >/dev/null 2>&1
+  $P -X -f "$OLDD" >/dev/null 2>&1
+  ok "  D 판이 깔렸다" "1" "$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261121D%'")"
+  out7=$($P -X -v ON_ERROR_STOP=1 --single-transaction -f supabase/migrations/20261116_card_hold_keep.sql 2>&1)
+  ok "  올림: ✅ 5 · ❌ 0 · 표시 E · 알림 기록 표 사용" "5|0|1|1" "$(echo "$out7" | grep -c '✅')|$(echo "$out7" | grep -c '❌')|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%HOLD_KEEP_20261127E%'")|$($P -c "select count(*) from pg_proc where proname='taam_expire_seat_holds' and prosrc like '%taam_card_alert_log%'")"
+else echo "  (git 기록 없음 — 건너뜀)"; fi
+rm -f "$OLDD"
 
 echo "── 14) (출시 검토 S1SRV-R1-02 · D 판) 승인 요청 결과를 모르는 채 12분이 지난 주문(pending · unknown:approving) → 슈퍼어드민에게 한 번"
 nalert(){ $P -c "select count(*) from public.notifications where type='seat_hold_convert_failed' and payload->>'kind'='approving_unknown' and payload->>'order_id'='${1:-taamtkt_1}'"; }
@@ -271,6 +284,20 @@ $P -c "create or replace function public.taam_admin_push(p_title text, p_body te
 seed; order_up taamtkt_1 $M1 PAYH-tp1_A pending "unknown:approving" 20 13
 ok "  푸시 오류 → 벨 2 · 홀드 풀림" "2|cancelled" "$(sweep >/dev/null; nalert)|$(hold_st)"
 $P -c "drop function public.taam_admin_push(text,text,text,text,text); drop table public._push_log" >/dev/null
+echo "── 14e) (출시 검토 2차 R2-SRV-02) 슈퍼어드민이 알림함을 「모두 지우기」해도 같은 주문을 다시 알리지 않는다 · 꽂은 줄이 알림을 막지 못한다"
+$P -c "create table public._push_log(t text, b text, tag text); create or replace function public.taam_admin_push(p_title text, p_body text, p_url text default '/', p_tag text default null, p_category text default 'admin') returns jsonb language plpgsql as \$\$ begin insert into public._push_log values (p_title, p_body, p_tag); return '{}'::jsonb; end \$\$" >/dev/null
+$P -c "delete from public.notifications" >/dev/null
+seed; order_up taamtkt_1 $M1 PAYH-tp1_A pending "unknown:approving" 20 13
+sweep >/dev/null; sweep >/dev/null
+for i in 1 2 3; do $P -c "delete from public.notifications where user_id in ('$SU1','$SU2')" >/dev/null; sweep >/dev/null; done
+ok "  지우기 3번 뒤: 푸시 1 · 벨 0(지운 채) · 기록 1" "1|0|1" "$($P -c "select count(*) from public._push_log")|$(nalert)|$($P -c "select count(*) from public.taam_card_alert_log where order_id='taamtkt_1' and kind='approving_unknown'")"
+$P -c "delete from public.notifications; delete from public._push_log" >/dev/null
+seed; order_up taamtkt_1 $M1 PAYH-tp1_A pending "unknown:approving" 20 13
+$P -c "insert into public.notifications(user_id,type,title,body,url,payload) select id,'seat_hold_convert_failed','x','x','/',jsonb_build_object('kind','approving_unknown','order_id','taamtkt_1','via','taam_notify_admins') from public.profiles where role in ('superadmin','super_admin')" >/dev/null
+ok "  회원이 taam_notify_admins 로 꽂은 줄 2 + 진짜 알림 2 · 푸시 1" "4|1" "$(sweep >/dev/null; nalert)|$($P -c "select count(*) from public._push_log")"
+ok "  기록 표: RLS 켬 · authenticated/anon 읽기 불가" "t|f|f" "$($P -c "select relrowsecurity from pg_class where oid='public.taam_card_alert_log'::regclass")|$($P -c "select has_table_privilege('authenticated','public.taam_card_alert_log','select')")|$($P -c "select has_table_privilege('anon','public.taam_card_alert_log','select')")"
+$P -c "drop function public.taam_admin_push(text,text,text,text,text); drop table public._push_log; delete from public.notifications" >/dev/null
+seed; order_up taamtkt_1 $M1 PAYH-tp1_A pending "unknown:approving" 20 13
 ok "  확인 표 ⑤ 정보(알림 대상 주문 수) = 1" "1" "$($P -X -f supabase/migrations/20261116_card_hold_keep.sql 2>/dev/null | grep '⑤ 정보' | sed 's/.*|//' | tr -d ' ')"
 
 echo "── 13) 모르는 판 — 라이브 본문이 다르면 건드리지 않고 ❌"

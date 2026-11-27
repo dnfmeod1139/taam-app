@@ -1,6 +1,6 @@
 # 카드 결제 크롬 마무리 출시 · 되돌리기 절차 (2026-11-21)
 
-> 출시 후보 `rel/card-chrome`(main 41c9949 + 1단계 웹·서버 + 2단계 앱 1.04). 웹 빌드 `2026.11.21-d`.
+> 출시 후보 `rel/card-chrome`(main 41c9949 + 1단계 웹·서버 + 2단계 앱 1.04). 웹 빌드 `2026.11.27-a`.
 > 신고: 「예치금 부족 → 카드 → 카카오페이가 크롬에서 열리고, 카카오톡에서 돌아오면 결제도 안 되고 홀드가 풀린다 · 크롬은 로그인이 없다」.
 > 이 문서는 **올리는 순서**와 **문제가 생겼을 때 되돌리는 순서**만 적는다(출시 검토 DEPLOY-ORD-01 · RB-01 · RB-02).
 
@@ -18,7 +18,7 @@
 ```bash
 git checkout main && git pull
 git checkout rel/card-chrome -- supabase/
-git commit -m "카드 결제 크롬 마무리 — 서버(SQL 지킴 D 판 · toss-confirm · toss-order · toss-return · send-push)"
+git commit -m "카드 결제 크롬 마무리 — 서버(SQL 지킴 E 판 · toss-confirm · toss-order · toss-return · send-push)"
 git push origin main
 ```
 
@@ -28,7 +28,7 @@ git push origin main
 - `deploy.yml` 은 `supabase/**` 를 무시하므로 이 푸시는 배포 훅을 걸지 않는다. Vercel Git 연동은 빌드하지만 index.html 이 같아 화면은 안 바뀐다.
   Codemagic iOS 도 안 돈다(changeset 밖).
 - 확인 — **Actions 초록불이 아니라 로그로**:
-  - ① SQL 잡: `20261116_card_hold_keep.sql` 확인 표 ①~③-2 ✅ · `state=ok`
+  - ① SQL 잡: `20261116_card_hold_keep.sql` 확인 표 ①~③-3 ✅(③-3 = 알림 중복 막기 표 `taam_card_alert_log`) · `state=ok`
   - ② Edge 잡: `Deployed Functions … send-push toss-confirm toss-order toss-return`
   - 크롬 경로(서버) — 로그인 없이 부른다:
     ```bash
@@ -36,7 +36,7 @@ git push origin main
       -H 'apikey: <publishable key>' -H 'Origin: https://taam-app.vercel.app' -H 'content-type: application/json' \
       -d '{"orderId":"taamtkt_0000000000_x","paymentKey":"xxxxxxxxxxxx","amount":"1"}'
     ```
-    → 게이트웨이 401 이 아니라 함수 JSON(`"ver":"tret-2026-11-21e"` · `order_not_found`)이어야 한다(= `verify_jwt=false` 적용).
+    → 게이트웨이 401 이 아니라 함수 JSON(`"ver":"tret-2026-11-27f"` · `order_not_found`)이어야 한다(= `verify_jwt=false` 적용).
     같은 요청을 `toss-confirm` 에 보내면 401 이어야 한다(`verify_jwt=true` 그대로).
 - ① 이 ❌ 로 멈추면 **② 를 올리지 않는다.**
 
@@ -47,7 +47,7 @@ git merge rel/card-chrome    # 또는 PR 머지 — supabase/ 는 이미 같다
 git push origin main
 ```
 
-- Vercel: 그 커밋이 **Production · Ready** 인지 + 시크릿창(창을 전부 닫고 하나만)에서 빌드 번호 `2026.11.21-d`.
+- Vercel: 그 커밋이 **Production · Ready** 인지 + 시크릿창(창을 전부 닫고 하나만)에서 빌드 번호 `2026.11.27-a`.
 - Codemagic iOS 는 main 푸시로 **TestFlight 까지만** 자동(App Store 제출은 사람이). 안드로이드는 손으로 돌린다(`TAAM Android Play Build`).
   - 각 워크플로 끝 「출시 다음 단계」가 실기기 확인 목록과 `app_version` SQL 을 찍는다 — **스토어에 실제로 나간 뒤에만** 올린다.
   - 앱 1.04 확인 목록에 「카카오톡 승인 뒤 돌아오는 순간 비행기 모드 → 「결제 확인 다시 시도」로 결제 완료」(두 플랫폼)가 있다.
@@ -101,7 +101,7 @@ production 배포가 **두 번**(배포 훅 + Git 연동) 생기고, 문서만 �
 
 `sql/seat_hold_5min.sql` 의 **`taam_expire_seat_holds()` 부분(26~45줄 함수 + 47줄 grant)만** SQL Editor 로 실행한다
 (그 본문 md5 = 라이브였던 `cc348e93…`). 파일 전체를 돌리면 크론을 지웠다 다시 만들고 `taam_release_seat_hold` 를 다시 쓴다(지금 라이브와 같아 무해하지만 불필요).
-되돌리면 카드 결제 중 홀드는 다시 5분에 풀리고, 승인 결과 모름 알림(D 판)도 멈춘다.
+되돌리면 카드 결제 중 홀드는 다시 5분에 풀리고, 승인 결과 모름 알림(E 판)도 멈춘다. 알림 중복 막기 표 `taam_card_alert_log` 는 남겨 둬도 무해하다(읽는 곳이 없다).
 
 ### 2-5. 앱 1.04 를 되돌린다
 
@@ -117,6 +117,11 @@ production 배포가 **두 번**(배포 훅 + Git 연동) 생기고, 문서만 �
 - **iOS 1.04** — Swift 컴파일은 Codemagic 에서 처음 한다(이 환경엔 Swift 가 없다).
 - **토스 주문번호 조회** — 승인 요청 중인 결제를 `GET /v1/payments/orders/{orderId}` 로 물으면 `IN_PROGRESS`(404 가 아님)로 보인다고 가정한다 — 실제 카드로 확인한 적이 없다.
   404 면 「결제 없음」으로 보고 같은 회차 재결제를 허용한다(초대·패키지 결제와 같은 규칙).
-- **승인 결과를 모르는 주문(pending + unknown:approving)** — 이제 서버가 12분 뒤 슈퍼어드민에게 한 번 알리고(좌석 정리 크론 · D 판),
+- **승인 결과를 모르는 주문(pending + unknown:approving)** — 이제 서버가 12분 뒤 슈퍼어드민에게 한 번 알리고(좌석 정리 크론 · E 판 — 한 번 = 서버 전용 기록 `taam_card_alert_log`, 알림함을 지워도 다시 안 감),
   회원이 같은 회차를 다시 결제하려 하면 토스에 먼저 물어 이어받는다. 회원이 다시 결제하지 않으면 **사람이** 알림을 보고 처리한다(자동 정리 크론은 없다).
+  운영자가 알림대로 상점관리자에서 승인취소한 뒤 회원이 「다시 확인」(크롬) · 앱이 다시 요청해도 좌석이 붙지 않는다 — toss-confirm 이 앞선 승인 요청이 있던 주문의 DONE 을
+  토스의 지금 상태로 다시 확인하고(취소됐으면 주문을 닫는다 · 예치금 그대로), toss-return 도 토스에서 취소된 결제는 넘기지 않는다(R2-SRV-01).
+  ⚠ 「같은 멱등 키의 응답은 취소 뒤에도 저장된 첫 DONE」이라는 토스 동작은 문서·코드 주석 근거 — 실제 카드로 확인한 적이 없다(확인해도 서버는 그 전제 없이 안전하게 돈다).
+- **승인 결과를 모르는 결제의 앱 쪽** — 앱이 승인을 직접 요청한 결제(PC · 브라우저 탭 · 앱 안 결제창 · 1.04)는 대기 시트가 같은 결제키로 25초마다 다시 요청하고,
+  그 상태를 기기에 기억(`taam_tkt_appr` · localStorage)해 푸시 탭 · 앱 다시 만들기로 페이지가 새로 떠도 좌석을 지킨다(R2-APP-01 · 02 · S2W-APPRLOST-01).
 - **Edge 되돌리기 판** — 2-2 의 3 은 만들어 두지 않았다.

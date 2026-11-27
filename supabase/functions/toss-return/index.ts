@@ -50,7 +50,7 @@
 //   toss-confirm 은 verify_jwt = true 그대로 — 이 함수가 보내는 서버 토큰의 서명은 게이트웨이가 본다.
 // 시크릿: SUPABASE_URL · SUPABASE_SERVICE_ROLE_KEY · TOSS_SECRET_KEY(+ _USD/_JPY — 외화 주문의 결제키 조회용 · 없으면 조회 생략)
 // ═════════════════════════════════════════════════
-const VER = 'tret-2026-11-21e';   // b = 처리 중 표시(RC-S1-01) · c = 예치금 환원 결과(card_refunded · deposit_refunded) · d = 진짜 IP · 주문+결제키 제한 · retry_after · e = 오리진·JSON · 맞지 않는 요청만 IP 몫 · 복귀 토큰(rt)
+const VER = 'tret-2026-11-27f';   // f = 토스에서 이미 취소된 결제는 넘기지 않음(R2-SRV-01) · b = 처리 중 표시(RC-S1-01) · c = 예치금 환원 결과(card_refunded · deposit_refunded) · d = 진짜 IP · 주문+결제키 제한 · retry_after · e = 오리진·JSON · 맞지 않는 요청만 IP 몫 · 복귀 토큰(rt)
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') || '';
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
 const TOSS = 'https://api.tosspayments.com';
@@ -119,7 +119,7 @@ async function rateOk(key: string, limit: number, win: string): Promise<boolean>
   } catch (_e) { return true; }
 }
 // 승인 전 결제가 어떻게 조회되는지 실결제로 확인한 적이 없다 → 「분명히 다른 결제」일 때만 막고, 나머지는 넘긴다
-async function tossPeek(secret: string, paymentKey: string): Promise<{ orderId: string; amount: number } | null> {
+async function tossPeek(secret: string, paymentKey: string): Promise<{ orderId: string; amount: number; status: string; balance: number } | null> {
   if (!secret) return null;
   try {
     const r = await fetch(`${TOSS}/v1/payments/${encodeURIComponent(paymentKey)}`, {
@@ -128,7 +128,7 @@ async function tossPeek(secret: string, paymentKey: string): Promise<{ orderId: 
     if (!r.ok) return null;
     const b = await r.json().catch(() => null);
     if (!b || typeof b !== 'object') return null;
-    return { orderId: String(b.orderId || ''), amount: Number(b.totalAmount ?? NaN) };
+    return { orderId: String(b.orderId || ''), amount: Number(b.totalAmount ?? NaN), status: String(b.status || ''), balance: Number(b.balanceAmount ?? NaN) };
   } catch (_e) { return null; }
 }
 
@@ -261,6 +261,20 @@ async function handle(req: Request): Promise<Response> {
     if (peek && peek.orderId === orderId && Number.isFinite(peek.amount) && peek.amount !== Number(order.amount)) {
       console.warn('[toss-return] 결제키 금액이 주문과 다름 — 넘기지 않음', orderId);
       return json({ ok: false, error: 'amount_mismatch', ver: VER });
+    }
+    // 🆕 2026-11-27 (출시 검토 2차 R2-SRV-01) 토스에서 이미 취소된 결제 — 넘기지 않는다. 같은 멱등 키의 승인 요청은 토스가 저장한 첫 DONE 을 돌려줘
+    //   옛 toss-confirm 은 그걸로 잡고 예치금을 뺀 뒤 티켓을 만들었다(운영자가 「결과 모름」 알림을 보고 승인취소한 결제). 미결제 주문은 아직 아무것도 안 뺐다
+    if (peek && peek.orderId === orderId) {
+      const allCanceled = peek.status === 'CANCELED' || (peek.status === 'PARTIAL_CANCELED' && peek.balance === 0);
+      if (allCanceled) {
+        console.warn('[toss-return] 토스에서 이미 전부 취소된 결제 — 넘기지 않음', orderId);
+        return json({ ok: false, error: 'order_closed', refunded: true, card_refunded: true, deposit_refunded: true, purpose: 'ticket_topup', ver: VER });
+      }
+      if (peek.status === 'PARTIAL_CANCELED') {
+        // 일부만 취소된 결제 — 자동으로 좌석을 붙이지 않는다(TAAM 이 확인한다 · 다시 확인해도 소용없다)
+        console.warn('[toss-return] 토스에서 일부 취소된 결제 — 넘기지 않음', orderId);
+        return json({ ok: false, error: 'processing', paid: true, stale: true, purpose: 'ticket_topup', ver: VER });
+      }
     }
   }
 

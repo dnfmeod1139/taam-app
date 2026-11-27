@@ -610,7 +610,11 @@ async function handle(req: Request): Promise<Response> {
           .eq('order_id', orderId).eq('status', 'pending').is('fail_reason', null);
       } catch (_ae) { /* 표시는 부가 — 승인은 계속 */ }
     }
+    // 🆕 2026-11-27 (출시 검토 2차 R2-SRV-01) 이 주문에 앞선 승인 요청이 있었다(처리 표시가 이미 달려 있다) — 같은 멱등 키의 응답은 토스가 저장한
+    //   **첫 응답**이다(15일). 그 사이 운영자가 상점관리자에서 승인취소했어도 DONE 이 그대로 돌아온다 → 잡기 전에 토스의 지금 상태를 다시 본다(아래)
+    const priorAttempt = order.fail_reason != null && String(order.fail_reason) !== '';
     let toss = await tossConfirmCall(secretKey, paymentKey, orderId, expected);
+    let freshDone = false;   // DONE 을 승인 응답이 아니라 지금 조회로 확인했다
 
     if (!toss.ok || toss.body.status !== 'DONE') {
       // 🔧 2026-11-16 (적대 리뷰 S1-RV-01) 승인 응답이 DONE 이 아니라고 바로 주문을 failed 로 굳히지 않는다.
@@ -623,6 +627,7 @@ async function handle(req: Request): Promise<Response> {
       if (lkMine && lk.body?.status === 'DONE') {
         console.warn('[toss-confirm] 승인 응답은 DONE 이 아니었지만 조회하니 승인됨 — 잇는다', orderId, toss.status, toss.body?.code);
         toss = { ok: true, status: 200, body: lk.body };
+        freshDone = true;
       } else if (tossAmbiguous(toss)) {
         const code = String(toss.body?.code || ('http_' + toss.status)).slice(0, 80);
         console.warn('[toss-confirm] 승인 결과가 애매하다 — 주문을 건드리지 않고 다시 확인', orderId, code);
@@ -642,6 +647,45 @@ async function handle(req: Request): Promise<Response> {
         }
         return json({ ok: false, error: 'confirm_failed', reason: reason.slice(0, 200) });
       }
+    }
+    // 🆕 2026-11-27 (출시 검토 2차 R2-SRV-01) 앞선 승인 요청이 있던 주문의 DONE 은 저장된 첫 응답일 수 있다 — 토스의 **지금** 상태로 다시 확인하고 잡는다.
+    //   종전: 승인 결과 모름(pending · unknown:approving) 알림을 받은 운영자가 상점관리자에서 승인취소한 뒤 회원이 「다시 확인」(크롬) · 다시 부름(앱)을 하면
+    //   같은 멱등 키로 저장된 DONE 이 돌아와 잡고 → 예치금을 빼고 티켓을 만들었다(카드 몫은 이미 환불됨 — 그만큼 TAAM 손실 · 회원에게는 「결제 완료」).
+    //   · 전부 취소(CANCELED · PARTIAL_CANCELED 잔액 0) → 주문을 닫는다(canceled · order_closed_refunded) — 예치금·좌석은 건드리지 않는다(미결제 주문은 아직 아무것도 안 뺐다)
+    //   · 그 밖(일부 취소 · 금액 다름 · 다른 상태 · 조회 실패) → 손대지 않고 confirm_retry
+    //   첫 승인 요청(표시 없음)은 종전대로 — 그 DONE 은 방금 받은 응답이다
+    if (priorAttempt && !freshDone) {
+      const fr = await tossGetPayment(secretKey, String(toss.body?.paymentKey || paymentKey));
+      const fb = fr.body || {};
+      if (!fr.ok || String(fb.orderId || '') !== orderId) {
+        console.warn('[toss-confirm] 앞선 승인 요청이 있던 주문 — 지금 상태 조회 실패 · 손대지 않고 다시 확인', orderId, fr.status);
+        return json({ ok: false, error: 'confirm_retry', retry: true, reason: 'recheck_failed' });
+      }
+      const fbal = Number(fb.balanceAmount);
+      const allCanceled = fb.status === 'CANCELED' || (fb.status === 'PARTIAL_CANCELED' && fbal === 0);
+      if (allCanceled) {
+        const taken = await ledgerTakenForOrder(admin, user.id, orderId);
+        const dep: 'ok' | 'unknown' = (taken && taken.fromMem + taken.fromGen === 0) ? 'ok' : 'unknown';
+        const reason = closeReason('order_closed', true, dep);
+        console.warn('[toss-confirm] 저장된 DONE 이 돌아왔지만 토스에서는 이미 전부 취소됨 — 잡지 않고 주문을 닫는다', orderId, fb.status);
+        const { data: closed } = await admin.from('payment_orders')
+          .update({ status: 'canceled', fail_reason: reason,
+                    metadata: { ...((order.metadata && typeof order.metadata === 'object') ? order.metadata as Record<string, unknown> : {}), toss: pickToss(fb), canceled_seen_at: new Date().toISOString() } })
+          .eq('order_id', orderId).in('status', ['pending', 'failed']).select('order_id');
+        if (!Array.isArray(closed) || !closed.length) {
+          // 그 사이 다른 호출이 주문을 바꿨다 — 그 결과를 말한다(잡혔으면 paidOrderReply 가 처리 표시·결과를 본다)
+          const { data: cur2 } = await admin.from('payment_orders').select(ORDER_COLS).eq('order_id', orderId).maybeSingle();
+          if (cur2 && cur2.status === 'paid') return await paidOrderReply(admin, order, cur2 as Record<string, any>, orderId, user.id, expected);
+          const cr2 = cur2 ? closedReport(cur2, orderId) : null;
+          if (cr2) return json(cr2);
+        }
+        return json(closedReport({ fail_reason: reason }, orderId));
+      }
+      if (fb.status !== 'DONE' || (Number.isFinite(fbal) && fbal !== expected) || (Number.isFinite(Number(fb.totalAmount)) && Number(fb.totalAmount) !== expected)) {
+        console.warn('[toss-confirm] 앞선 승인 요청이 있던 주문 — 토스의 지금 상태가 완료·전액이 아니다 · 손대지 않음', orderId, fb.status, fbal);
+        return json({ ok: false, error: 'confirm_retry', retry: true, reason: 'recheck_' + String(fb.status || 'unknown').slice(0, 40) });
+      }
+      toss = { ok: true, status: 200, body: { ...toss.body, ...fb } };
     }
     const tossBody = toss.body;
     // 토스가 알려 준 주문·결제키로만 움직인다 — 다른 주문의 결제가 돌아왔으면 아무것도 잡지도 취소하지도 않는다
