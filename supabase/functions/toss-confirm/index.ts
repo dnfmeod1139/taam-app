@@ -664,8 +664,12 @@ async function handle(req: Request): Promise<Response> {
       const fbal = Number(fb.balanceAmount);
       const allCanceled = fb.status === 'CANCELED' || (fb.status === 'PARTIAL_CANCELED' && fbal === 0);
       if (allCanceled) {
+        // 🔧 2026-11-27 (출시 검토 3차 R3-SRV-LEDGERREAD) 미결제(pending) 주문은 아직 예치금을 뺀 적이 없다 — 잡기(pending→paid) 뒤에만 빼고 paid 가 pending 으로 돌아오는 길은 없다.
+        //   종전: 원장 읽기가 실패하면(5xx 두 번) 「예치금 모름」으로 닫아 회원에게 「TAAM 이 확인 후 돌려드립니다」가 뜨고 알림도 없었다 → 읽기 실패는 「없음」(ok)으로 본다.
+        //   원장에 이 주문 차감이 실제로 보이면(회원이 RPC 로 위조한 줄 정도뿐) 「모름」으로 닫고 슈퍼어드민에게 한 번 알린다(healStuckOrder 와 같은 알림)
         const taken = await ledgerTakenForOrder(admin, user.id, orderId);
-        const dep: 'ok' | 'unknown' = (taken && taken.fromMem + taken.fromGen === 0) ? 'ok' : 'unknown';
+        const takenSum = taken ? (taken.fromMem + taken.fromGen) : 0;
+        const dep: 'ok' | 'unknown' = takenSum > 0 ? 'unknown' : 'ok';
         const reason = closeReason('order_closed', true, dep);
         console.warn('[toss-confirm] 저장된 DONE 이 돌아왔지만 토스에서는 이미 전부 취소됨 — 잡지 않고 주문을 닫는다', orderId, fb.status);
         const { data: closed } = await admin.from('payment_orders')
@@ -678,6 +682,10 @@ async function handle(req: Request): Promise<Response> {
           if (cur2 && cur2.status === 'paid') return await paidOrderReply(admin, order, cur2 as Record<string, any>, orderId, user.id, expected);
           const cr2 = cur2 ? closedReport(cur2, orderId) : null;
           if (cr2) return json(cr2);
+        }
+        if (dep === 'unknown') {
+          await alertAdmins(admin, order, 'closed_dep_left', expected, { canceled: true, dep: 'unknown', depAmt: takenSum,
+            unrecorded: !(Array.isArray(closed) && closed.length) }).catch(() => {});
         }
         return json(closedReport({ fail_reason: reason }, orderId));
       }

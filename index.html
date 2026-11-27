@@ -13102,7 +13102,26 @@ function _tkCardWaitOpen(oid, at, src){
   }
   try { if (typeof _tkStopHoldCountdown === 'function') _tkStopHoldCountdown(); } catch(_sc){}   // 5분 카운트다운이 0 이 되며 좌석을 반납하지 않게 — 결정은 이 시트가 한다
   try { if (typeof _tkCloseHoldUi === 'function') _tkCloseHoldUi(); } catch(_cu){}
+  _tkCardWaitTakePk(_tkCardWait);
   _tkCardWaitPaint();
+}
+// 🆕 2026-11-27(출시 검토 3차 R3-APP-REDRIVE-REOPEN-01) 어느 길로 대기 시트를 열든, 이 주문의 승인 기억(taam_tkt_appr)에 결제키가 있으면 그 결제키를 대기에 쥔다.
+//   종전: 앱 1.03 · 설치 웹앱에서 승인이 애매한 뒤 앱을 다시 열면 결제 왕복 복구(_tossRecoverTrip)가 결제키 없이 먼저 시트를 열고, 승인 기억 복구(_tkCardApprBoot)는
+//   「이미 대기가 있다」며 결제키를 넘기지 않았다 — 늦은 승인을 아무도 확정하지 않고(다시 요청 없음) 12분 뒤 좌석이 풀렸으며, 시트는 「브라우저의 다시 확인」을 안내했다.
+//   기억의 계정이 지금 세션과 같을 때만(다른 계정의 기억을 쓰지 않는다) · 첫 다시 요청은 25초 뒤(Arm 과 같다)
+function _tkCardWaitTakePk(w){
+  try {
+    if (!w || w.pk) return;
+    var v = _tkApprGet();
+    if (!v || v.oid !== w.oid || !v.pk) return;
+    _tkCardSessUid().then(function(uid){
+      if (!uid || (v.uid && v.uid !== uid)) return;
+      if (_tkCardWait !== w || w.pk) return;
+      w.pk = v.pk; w.amt = v.amt || 0; w.rt = v.rt || '';
+      w.redriveAt = Date.now();
+      try { _tkCardWaitPaint(); } catch(_wp){}
+    }).catch(function(){});
+  } catch(_e){}
 }
 function _tkCardWaitPaint(){
   var w = _tkCardWait;
