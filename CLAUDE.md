@@ -488,6 +488,17 @@ DB 값은 `'A'` 그대로고 **이름만** 「게스트 회원」이다. 값을 
 - 검토: 적대 리뷰 6회차(16 → 15 → 8 → 4 → 8 → 6 · 7회차 새 발견 0). 회귀: `bash sql/_test/t_ticket_hide.sh`(327건) · 스크래치 `tickethide/app/th.js`(216) · `r2~r6/run.sh`.
 - ⚠ 새 회원 화면에서 회차를 보이거나 팔 때 `_thHidden(id)` 를 거친다(`_ticketAccessOk` 이름 그대로) · 새 구매 경로는 서버 가드가 받친다.
 
+### 카드 결제가 크롬으로 빠지던 것(카카오페이 등) — 크롬 마무리 · 좌석 지킴 · 앱 1.04 결제 내비게이션 (2026-11-27 · 빌드 `2026.11.27-b` · `20261116_card_hold_keep.sql` · Edge `toss-return`(새) · `toss-confirm` · `toss-order` · `send-push`)
+
+「예치금이 부족해 카드로 넘어가면 토스가 크롬에서 열리고, 카카오페이 → 카카오톡 → 앱으로 돌아오면 결제가 안 되고 홀드가 시간이 지나 풀린다 · 크롬에선 로그인이 안 돼 있어 「로그인이 필요합니다」가 반복된다」.
+- **1단계(웹·서버 · 지금 앱 1.03 에도 적용)**: 크롬으로 돌아온 결제는 로그인 없이 **Edge `toss-return`**(verify_jwt=false · 주문 번호·결제키·금액을 우리 표와 대조)이 승인을 마무리하고 「결제가 완료되었습니다 — TAAM 앱 열기」 · 카드 결제가 도는 동안 좌석 홀드를 5분에 풀지 않는다(`taam_expire_seat_holds` E 판 `HOLD_KEEP_20261127E` — 미결제 12분 · 홀드 30분 · 승인 결과 모름 12분 뒤 슈퍼어드민 알림 한 번 · 중복 막기 표 `taam_card_alert_log`).
+- **2단계(앱 1.04 · 스토어 빌드)**: 결제 페이지가 크롬으로 안 나가고 앱 안 WebView 에서 끝난다 — 플러그인 `TaamPayNav`(Android `native/android/TaamPayNavPlugin.java` · iOS `native/ios/TaamPayNavPlugin.swift`) · 결제 앱 복귀 스킴 `playtaam://` · 앱이 이 플러그인을 못 찾으면(1.03) 1단계 크롬 마무리로 간다. 강제 업데이트 없음.
+- 출시 절차·되돌리기·기기 점검표: `docs/RELEASE_card_chrome_2026-11-21.md`. ⚠ Edge(toss-confirm·toss-order)는 멱등 키가 바뀌어 **옛 판으로 그냥 되돌리지 말 것**(승인됐는데 티켓 없음·자동 취소 없음이 된다) — 먼저 `toss-return` 을 끄고 「승인 결과 모름」 주문을 비운 뒤 같은 키를 쓰는 되돌림 판으로(아직 안 만들었다). 웹 되돌림 대상은 dd19031(`2026.11.27-a`).
+- 검토: 출시 후보 적대 리뷰 3회(1차 확정 11 · 2·3차 반영) · 3차 수정분과 티켓 숨기기 합친 자리는 독립 재검토 안 함 · 실제 카드·실기기 확인 전.
+- **2026-11-27 라이브 ✅** — 서버 먼저 `main` 7b6762e(Supabase #111: 확인 표 ①~③-3 ✅ · `새로 적용 1 · state=ok` · Edge 넷 `Deployed Functions` · toss-return v1 verify_jwt false · toss-confirm/toss-order v28 · send-push v53) → 앱 39bce6c(Vercel production READY · 빌드 `2026.11.27-b`).
+  배포 직전 운영 확인: 홀드 함수 md5 `cc348e93`(옛 판) · 티켓 숨기기 기록됨 · check-failed 0 · 결과 모르는 카드 주문 0. iOS 1.04 는 이 push 로 Codemagic TestFlight 자동 · Android 1.04 는 Codemagic 「TAAM Android Play Build」 수동 → Play Console 수동.
+- 회귀: `sql/_test/paynavshot.js` · `bash sql/_test/t_card_hold_keep.sh` · `bash native/test/t_paynav.sh` · 스크래치 `tossret_rel/`(Edge h·h2·h3 · 앱 ta·ta3 등).
+
 ### 결제 전 좌석 홀드는 「구매」가 아니다 — 캘린더·티켓 리스트에서 따로 보인다 (2026-11-12 · 리뷰 반영 11-13 · 빌드 `2026.11.13-a` · 앱 + 서버 가드 `20261113_ticket_hold_rest_pin.sql`)
 
 「미타니를 안가람 회원이 홀드했는데 결제가 안 됐는데도 캘린더에 구매한 사람처럼 이름이 떴고 매진이 됐다 — 풀고 나니 사라졌다. 구매가 끝난 건지 결제 전 홀드인지 캘린더든 어디서든 볼 수 있게」.
