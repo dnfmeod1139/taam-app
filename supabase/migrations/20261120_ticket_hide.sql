@@ -26,6 +26,7 @@
 --            방문 전 반환 · 좌석 열기 · 조기 반환 = 0회. 초대 좌석(INV-)도 그 회원 소유 행이면 같다.
 --            🆕 수정 5차: **노쇼로 기록된 예약(visit_status='no_show')은 반환을 처리해도 방문이 아니다** — 반환 판정 함수(라이브)는 노쇼를 보지 않아
 --            노쇼 + 방문일 뒤 「반환」이 재방문으로 셌다(재방문 전용 회차가 열리고 첫 방문 전용 회차가 막혔다 · 파트너 화면에 방문 1 · 노쇼 1).
+--            🆕 수정 6차: **방문 취소(visit_status='cancelled')도 같다** — 안 온 손님이 방문 1회로 셌다(파트너 화면 방문 1 · 취소 0).
 --            셈은 _taam_visit_count_raw 한 곳 — 공개 대상 조건(_taam_visit_tier_raw)과 라이브 taam_visit_count(→ taam_visit_tier)가 같은 셈을 쓴다
 --            (taam_visit_count 는 아는 판 md5 9536e965… 일 때만 교체 · 호출자 검사는 그대로 · 함수로 부르는 곳은 taam_visit_tier 뿐 — 라이브 확인).
 --      · 연계(패키지): 살아 있는 패키지의 한 회차가 숨겨진 회원에게는 그 패키지의 다른 회차도 숨긴다(_taam_ticket_hide_why 'package') —
@@ -94,6 +95,8 @@
 --   이 파일은 두 표에 트리거를 건다. 구매는 tickets 를 쓴 뒤 그 트리거가 ticket_products 를 쓴다 —
 --   반대 순서로 잡으면 진행 중인 구매와 서로 기다린다(교착 → 구매가 실패할 수 있다).
 --   오래 기다리게 되면(긴 트랜잭션) 뒤에 줄 선 구매를 세우지 않고 이 파일이 실패한다 — 다시 돌리면 된다.
+--   🆕 수정 6차: auth.users 는 잠그지 않는다 — 새 표(ticket_access_staged)에 auth.users FK 를 두지 않는다(두면 파일이 끝날 때까지
+--   로그인·OTP·가입이 기다린다). 이 파일 동안 멈추는 것은 tickets · ticket_products 쓰기(구매·업로드)뿐이다.
 do $lock$
 begin
   perform set_config('lock_timeout', '15s', true);
@@ -178,7 +181,8 @@ alter table public.ticket_hide_log enable row level security;
 --   회원 한 명은 한 회차에 한 줄(차단 또는 전용). 규칙·구매 가드는 이 표를 보지 않는다(승인 대기 회차는 회원이 못 보고 못 산다 — round_open 가드).
 create table if not exists public.ticket_access_staged (
   ticket_id   text not null,
-  user_id     uuid not null references auth.users(id) on delete cascade,
+  user_id     uuid not null,          -- 🆕 수정 6차: FK 없음 — auth.users 를 참조하면 이 표를 만드는 순간 auth.users 에 SHARE ROW EXCLUSIVE 잠금이 걸려
+                                      --   이 파일이 끝날 때까지(한 트랜잭션) 로그인·OTP·가입이 기다렸다. 넣을 때(G-4)·옮길 때(G-11) 계정이 있는지 본다.
   access_type text not null check (access_type in ('allow', 'block')),
   note        text check (note is null or char_length(note) <= 200),
   added_by    uuid,                   -- FK 없음 — 옮길 때 그 계정이 없으면 비운다(명단 표의 added_by 는 auth.users FK)
@@ -186,6 +190,16 @@ create table if not exists public.ticket_access_staged (
   primary key (ticket_id, user_id)
 );
 alter table public.ticket_access_staged enable row level security;
+-- 수정 5차 판(FK 있음)으로 이미 만들어진 표면 그 FK 만 뺀다(있을 때만 — 없으면 auth.users 를 건드리지 않는다)
+do $fk$
+declare c record;
+begin
+  for c in select con.conname from pg_constraint con
+            where con.conrelid = 'public.ticket_access_staged'::regclass and con.contype = 'f'
+              and con.confrelid = 'auth.users'::regclass loop
+    execute format('alter table public.ticket_access_staged drop constraint %I', c.conname);
+  end loop;
+end $fk$;
 -- 이미 명단 표에 들어가 있던 승인 대기 회차의 줄(수정 3차 전 · 확인 표 ⑲)은 대기 명단으로 옮긴다 — 옛 함수로 그 회차 id 가 새지 않게.
 --   한 회원에게 두 줄(차단+전용)이면 차단이 이긴다(G-4 와 같다). 여러 번 돌려도 같다(옮긴 줄은 명단 표에서 지운다).
 do $stage$
@@ -215,6 +229,7 @@ create index if not exists idx_tp_audience_conditions on public.ticket_products 
 --      방문 후 반환은 티켓을 cancelled 로 쓰므로 ① 에 안 걸린다 · 한 행은 한 번만 센다(①·② 를 OR 로)
 --      🆕 수정 5차: 노쇼로 기록된 행(visit_status='no_show')은 ② 에서 뺀다 — 반환 판정 함수는 노쇼를 보지 않아(처리일 ≥ 방문일이면 참)
 --      노쇼 뒤 「반환」 처리가 방문 1회가 됐다. 화면 안내(「노쇼는 방문이 아닙니다」)와 같게 · 파트너 화면의 방문/노쇼가 한 줄을 둘 다 세던 것
+--      🆕 수정 6차: 방문 취소(visit_status='cancelled' — 미리 안 온다고 한 손님)도 같다 — 방문일 뒤 「반환」을 처리해도 방문이 아니다
 --   ③ 예약 요청(reservation_requests)의 방문 완료 — 종전 그대로
 --   보는 칸은 전부 회원이 못 쓰는 칸이다(visit_status · deposit_return · super_admin_processed_at · reservation_date — 가드가 지킨다).
 --   한 줄 판정(①·②)은 _taam_ticket_visited 하나 — 파트너 조회(H-2)의 방문 수·「방문」 거름도 같은 함수를 쓴다(수정 1차).
@@ -227,7 +242,7 @@ begin
         and jsonb_typeof(p_extra -> 'deposit_return') = 'object'
         and coalesce(p_extra -> 'deposit_return' ->> 'type', '') = 'returned'
         and coalesce(p_extra -> 'deposit_return' ->> 'early', '') <> 'true'
-        and coalesce(p_visit_status, '') <> 'no_show'
+        and coalesce(p_visit_status, '') not in ('no_show', 'cancelled')
         and coalesce(public._taam_seat_visited_return(p_extra, p_resdate, p_visit_status), false)),
     false);
 exception when others then
@@ -845,6 +860,9 @@ begin
       -- 승인 대기 회차 — 명단 표의 옛 줄(수정 3차 전)은 지우고 대기 명단에 한 줄로. 같은 종류면 메모만(누가·언제 그대로)
       delete from public.ticket_access_lists l where l.ticket_id = p_ticket_id and l.user_id = p_user;
       get diagnostics v_n = row_count; v_ch := v_ch + v_n;
+      if not exists (select 1 from auth.users u where u.id = p_user) then   -- 🆕 수정 6차: FK 대신(위 표 주석)
+        raise exception 'USER_NOT_FOUND: 회원을 찾을 수 없습니다' using errcode = 'P0001';
+      end if;
       begin
         insert into public.ticket_access_staged as s (ticket_id, user_id, access_type, note, added_by, added_at)
         values (p_ticket_id, p_user, v_type, v_note, v_actor, now())
@@ -1225,12 +1243,14 @@ begin
   if not exists (select 1 from public.ticket_access_staged s where s.ticket_id = new.id::text) then return null; end if;
   delete from public.ticket_access_lists l using public.ticket_access_staged s
    where s.ticket_id = new.id::text and l.ticket_id = s.ticket_id and l.user_id = s.user_id;
+  -- 🆕 수정 6차: 대기 줄의 회원 계정이 그 사이 지워졌으면 옮기지 않는다(대기 표에 FK 가 없다 · 명단 표는 auth.users FK) — 아래에서 같이 지운다
   insert into public.ticket_access_lists (ticket_id, user_id, access_type, added_by, added_at, note)
   select s.ticket_id, s.user_id, s.access_type,
          case when s.added_by is not null and exists (select 1 from auth.users u where u.id = s.added_by) then s.added_by end,
          s.added_at, s.note
     from public.ticket_access_staged s
-   where s.ticket_id = new.id::text;
+   where s.ticket_id = new.id::text
+     and exists (select 1 from auth.users u where u.id = s.user_id);
   perform set_config('taam.th_staged_op', 'apply', true);
   delete from public.ticket_access_staged s where s.ticket_id = new.id::text;
   perform set_config('taam.th_staged_op', '', true);

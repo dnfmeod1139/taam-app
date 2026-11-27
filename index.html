@@ -20642,7 +20642,10 @@ async function loadDeposit(){
         //   숨긴 뒤에 쌓여 있던 옛 알림이 남아 있을 수 있다(보낼 때는 서버·슈퍼어드민이 거른다). 숨김 답이 아직이면 잠깐 기다린다.
         try {
           if (typeof _thWait === 'function' && nres.data.some(function(n){
-                return /^(ticket_open|ticket_restock|repurchase_released|purchase_exception)$/.test(String(n.type || '')) && !shown[n.id] && !_mem[n.id]; })) await _thWait(3000);
+                // 🆕 수정 6차: 서버 답 대기열(_thNotifPend)에 이미 있는 알림은 기다리지 않는다 — 다시 판정은 _thFlushNotifPend 몫
+                //   (빼지 않으면 숨김 답이 안 오는 동안 loadDeposit 마다 3초씩 멈췄다)
+                return /^(ticket_open|ticket_restock|repurchase_released|purchase_exception)$/.test(String(n.type || '')) && !shown[n.id] && !_mem[n.id]
+                    && !(window._thNotifPend || {})[n.id]; })) await _thWait(3000);
         } catch(_thw){}
         var newOnes = nres.data.filter(function(n){
           if (shown[n.id] || _mem[n.id]) return false;
@@ -42294,6 +42297,9 @@ async function _audListsLoad(){
     _audL.data = null; _audL.missing = _thMissing(a.error, 'taam_ticket_access_list'); _audL.err = _thAdminErr(a.error);
   } else {
     _audL.data = a.data || {}; _audL.missing = false; _audL.err = '';
+    // 🆕 수정 6차 — 승인 대기 여부는 열 때 한 번이 아니라 다시 읽을 때마다 서버의 지금 상태로(창을 연 채 다른 곳에서 승인됐으면
+    //   확인창·안내가 「지금은 아무것도 바뀌지 않는다」고 거짓을 말했다 — 서버는 이미 명단에 바로 넣는다)
+    if(typeof _audL.data.pending === 'boolean') _audL.pending = _audL.data.pending;
   }
   _audL.stats = (s && !s.error && s.data && typeof s.data === 'object') ? s.data : null;
   _audListsRender();
@@ -42308,7 +42314,22 @@ function _audListRowHtml(r){
     + '<small>' + sub.join(' · ') + (sub.length ? '<br>' : '') + '<span style="color:#a69f94;">' + who + '</span></small></div>'
     + '<button type="button" class="un" data-aud-rm="' + _escHtml(String(r.user_id || '')) + '">해제</button></div>';
 }
+// 🆕 수정 6차 — 승인 대기 회차의 대기 명단 줄 수(게시 승인 때 적용). 통계(보임·숨김 수)·한 건 확인은 이 줄을 아직 세지 않는다.
+function _audStagedN(){
+  var d = _audL && _audL.data;
+  if(!d || !_audL.pending || !d.staging) return 0;
+  var n = 0;
+  [d.block, d.allow].forEach(function(arr){ (Array.isArray(arr) ? arr : []).forEach(function(r){ if(r && r.staged === true) n++; }); });
+  return n;
+}
+function _audPaintCountStaged(){
+  var sp = document.getElementById('audCntStaged');
+  if(!sp) return;
+  var n = (_audT && _audL.data && _audL.data.ticket_id && String(_audL.data.ticket_id) !== String(_audT.id)) ? 0 : _audStagedN();
+  sp.innerHTML = n ? '<br><span style="color:#9B6A1C;">대기 명단 ' + n + '명은 이 수에 아직 반영되지 않았습니다(게시 승인 때 적용)</span>' : '';
+}
 function _audListsRender(){
+  try { _audPaintCountStaged(); } catch(_pc){}
   var el = document.getElementById('audLists');
   if(!el || !_audT) return;
   // 🆕 2026-11-21 수정 4차 — 회원을 누르면 명단을 다시 읽어 이 칸을 통째로 다시 그린다. 그 뒤 확인창을 「취소」하거나 「이미 명단에 있습니다」면
@@ -42341,7 +42362,9 @@ function _audListsRender(){
       +  ' <span style="color:#a69f94;">(이용 제한 ' + (parseInt(w.ban, 10) || 0) + ' · 차단 ' + (parseInt(w.block, 10) || 0) + ' · 전용 밖 ' + (parseInt(w.allow_other, 10) || 0)
       +  ' · 조건 ' + cond + ((parseInt(w['package'], 10) || 0) ? ' · 패키지 ' + (parseInt(w['package'], 10) || 0) : '') + ')</span>'
       +  '<br><span style="color:#a69f94;">탈퇴·테스트 계정·슈퍼어드민을 뺀 회원 ' + (parseInt(st.members, 10) || 0) + '명 기준 · 등급 잠금(🔒)은 숨김이 아니라 세지 않습니다'
-      +  ((parseInt(st.managers, 10) || 0) ? ' · 이 매장 어드민 ' + (parseInt(st.managers, 10) || 0) + '명은 명단·조건과 무관하게 늘 보임' : '') + '</span></div>';
+      +  ((parseInt(st.managers, 10) || 0) ? ' · 이 매장 어드민 ' + (parseInt(st.managers, 10) || 0) + '명은 명단·조건과 무관하게 늘 보임' : '') + '</span>'
+      +  (_audStagedN() ? '<br><span id="audStatsStaged" style="color:#9B6A1C;">대기 명단 ' + _audStagedN() + '명은 이 수에 아직 반영되지 않았습니다(게시 승인 때 적용)</span>' : '')
+      +  '</div>';
   }
   // 🆕 2026-11-21 수정 3차 — 패키지 안내를 명단마다 따로: 차단 = 그 회원에게 패키지 전체가 안 보임 · 전용 = **명단 밖 전원**에게 패키지의 다른 회차까지 숨김
   //   (종전엔 한 문구 「여기서 숨기면 패키지 전체가 그 회원에게…」를 두 명단 위에 같이 띄워, 전용에서는 뜻이 거꾸로였다)
@@ -42434,6 +42457,7 @@ async function _audListPick(p){
     var pkMgr = !!(hw && hw.manager === true);                       // 이 회차 관리자 — 이미 managers 에 들었다
     var minus = (visNow && !pkTest && !pkMgr) ? 1 : 0;
     var others = (vis === null || visNow === null) ? null : Math.max(0, vis - (mgr || 0) - minus);
+    if(_audStagedN()) others = null;   // 🆕 수정 6차 — 대기 명단(승인 대기 회차)은 통계·한 건 확인에 아직 안 들어가 수가 틀린다 → 정확한 수를 말하지 않는다
     var mgrTail = mgr ? ' (이 매장 어드민 ' + mgr + '명은 명단과 무관하게 계속 보입니다)' : '';
     q += (q ? '\n\n' : '') + '전용 명단을 만듭니다 — '
        + (stays ? nm + ' 님은 지금 ' + (hw.why === 'ban' ? '이용 제한 중' : '연계 패키지의 다른 회차가 숨겨진 상태') + '이라 명단에 넣어도 이 티켓이 보이지 않습니다 → 아무 회원도 이 티켓을 볼 수 없게 됩니다' + mgrTail + '.'
@@ -42534,6 +42558,7 @@ function _tkbListsLoad(){
     var d = r.data || {};
     _tkbLists = { counts: (d.counts && typeof d.counts === 'object') ? d.counts : {}, bans: parseInt(d.bans_active, 10) || 0 };
     _tkbPaintLists();
+    try { _tkbPaintAud(); } catch(_pa){}   // 🆕 수정 6차 — 「대기 명단 미반영」 표시는 명단 수를 안 뒤에 정해진다
   }, function(){ _tkbListsP = null; });
 }
 function _tkbPaintLists(){
@@ -42767,7 +42792,8 @@ function _mhLogHtml(){
     if(x.ticket_id) extra.push(_mhRoundLabel({ ticket_id: x.ticket_id }));
     if(dt.type) extra.push(dt.type === 'block' ? '차단' : (dt.type === 'allow' ? '전용' : String(dt.type)));
     if(dt.staged === true) extra.push(dt.reason === 'round_deleted' ? '승인 대기 명단 — 회차 삭제로' : '승인 대기 명단(게시 승인 때 적용)');   // 🆕 수정 5차
-    var rs = dt.reason || (dt['new'] && dt['new'].reason); if(rs) extra.push('사유: ' + String(rs));
+    var rs = dt.reason || (dt['new'] && dt['new'].reason);
+    if(rs && !(dt.staged === true && rs === 'round_deleted')) extra.push('사유: ' + String(rs));   // 🆕 수정 6차 — 서버 내부 코드는 위 문구로 이미 적었다
     return '<div class="th-row"><div class="tx"><small style="margin-top:0;"><b style="font-size:12px;">' + _escHtml(LB[x.action] || String(x.action || '')) + '</b>'
       + (extra.length ? ' · ' + _escHtml(extra.join(' · ')) : '')
       + '<br><span style="color:#a69f94;">' + _escHtml(x._actor || (x.actor ? '설정자 미상' : '서버')) + ' · ' + _escHtml(_thKst(x.at)) + '</span></small></div></div>';
@@ -43924,10 +43950,17 @@ function _tkbPaintAud(){
   var el = document.getElementById('tkbBody');
   if(!el) return;
   Array.prototype.forEach.call(el.querySelectorAll('[data-tkb-aud]'), function(sp){
-    var n = _tkbAudN[sp.getAttribute('data-tkb-aud')];
+    var aid = sp.getAttribute('data-tkb-aud'), n = _tkbAudN[aid];
     var em = sp.querySelector('em');
     if(!em) return;
-    em.textContent = (typeof n === 'number') ? (n + '명') : '';
+    // 🆕 수정 6차 — 승인 대기 회차의 명단(대기 명단 · 게시 승인 때 적용)은 「N명」 셈에 아직 안 들어간다 → 그렇다고 적는다
+    var stg = false;
+    try {
+      var tt = (ticketDB || []).find(function(x){ return x && String(x.id) === String(aid); });
+      var cc = (_tkbLists && _tkbLists.counts) ? _tkbLists.counts[aid] : null;
+      stg = !!(tt && String(tt.status || '').toLowerCase() === 'pending' && cc && ((parseInt(cc.block, 10) || 0) + (parseInt(cc.allow, 10) || 0)) > 0);
+    } catch(_sg){}
+    em.textContent = (typeof n === 'number') ? (n + '명' + (stg ? ' (대기 명단 미반영)' : '')) : '';
   });
 }
 
@@ -44154,7 +44187,9 @@ async function _audCount(){
         + '<span class="l">명에게 이 티켓이 보입니다'
         + '<br><span style="color:#a69f94;">탈퇴·테스트 계정 제외 · 등급 잠금(🔒)도 보임으로 셉니다</span>'
         + (dirtyNow() ? '<br><span style="color:#D9BC85;">저장하면 새 조건으로 다시 셉니다</span>' : '')
+        + '<span id="audCntStaged"></span>'   // 🆕 수정 6차 — 대기 명단 미반영 안내(_audPaintCountStaged)
         + '</span>';
+      try { _audPaintCountStaged(); } catch(_pc){}
       return;
     }
     // 통계는 슈퍼어드민만 — 매장 어드민(FORBIDDEN)·옛 서버(함수 없음)는 아래 종전 수로
