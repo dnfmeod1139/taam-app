@@ -19,6 +19,18 @@
 //
 // 반환한 orderId / amount 로만 결제창을 열고, 승인은 toss-confirm 이 한다.
 //
+// 🆕 2026-11-21 (카드 결제 크롬 마무리 · 적대 리뷰 3차)
+//   · S1R3-MONEY-01 결과를 모르는 앞 카드 주문이 있으면 새 주문을 만들지 않는다(payment_pending) — 같은 홀드 또는 같은 회차에
+//       paid + unknown:*(승인됐고 처리 중이거나 도중에 멈춤 · 24시간 안) 또는 pending + unknown:*(결제키를 받아 승인 요청이 나감 · 표시 12분 안)인 주문.
+//     종전엔 멈춘 주문(카드 승인 · 예치금 차감 · 티켓 없음)을 두고 회원이 「결제하기」를 다시 누르면 새 주문이 같은 홀드를 사 **두 번 청구**됐다.
+//     멈춘 지(잡은 시각 claim_at) 10분이 넘었으면 toss-confirm 을 서버 토큰으로 불러 그 주문을 이어받아 끝내게 하고(좌석 확정 · 또는 좌석 상실 → 자동 취소·환원)
+//     다시 본다 — 끝났으면 진행(그 주문이 같은 회차를 샀으면 already_paid). 읽기가 실패하면 만들지 않는다(order_lookup_failed · retry — 앱은 좌석을 그대로 둔다).
+//   🔧 출시 검토(2026-11-21 S1SRV-R1-02) 승인 요청 중(pending + unknown:*) 표시가 12분을 넘은 주문은 토스에 주문번호로 물어 정한다 —
+//     승인됐으면 이어받기 · 결제가 없거나 끝났으면 걷기 · 모르면 막기(12분이 지났다고 그냥 걷으면 토스가 이미 승인한 결제를 두고 다시 청구됐다)
+//   · S1R3-SEC-02 복귀 토큰 — 앱이 결제창마다 만든 무작위 토큰(returnToken · 16진 32~64자)의 SHA-256 만 metadata.rt_hash 에 적는다.
+//     로그인 없는 결제 완료 화면(toss-return)은 그 토큰을 가진 복귀만 승인한다(남이 자기 결제창으로 이 주문을 끝내거나 닫지 못하게). 없으면(옛 앱) 적지 않는다(종전).
+//   · S1R3-SPLIT-04 응답에 serverNow(서버 시각) — 앱이 기기 시계와 서버 시계의 차이를 재 홀드 지킴 끝 시각을 바르게 센다.
+//
 // 필요한 시크릿: 없음 (SUPABASE_SERVICE_ROLE_KEY 는 런타임이 자동 주입)
 // ════════════════════════════════════════════════════════════
 
@@ -54,6 +66,8 @@ async function handle(req: Request): Promise<Response> {
     // 🆕 결제하기 시점에 잡아둔 좌석 홀드. 있으면 좌석 재검증을 건너뛴다 —
     //   자기 홀드가 잔여석에 잡혀 있어 "매진" 으로 잘못 거절되기 때문이다.
     const holdPurchaseId = String(body.holdPurchaseId || '').trim();
+    // 🆕 2026-11-21 (S1R3-SEC-02) 복귀 토큰(평문은 저장하지 않는다)
+    const returnToken = String(body.returnToken || '').trim().toLowerCase();
 
     if (!ticketId || pax <= 0) return json({ ok: false, error: 'missing_params' });
     // ── 통화 검증 ──
@@ -115,6 +129,27 @@ async function handle(req: Request): Promise<Response> {
     if (!ticket) return json({ ok: false, error: 'ticket_not_found' });
     if (ticket.status === 'closed' || ticket.status === 'expired') {
       return json({ ok: false, error: 'sales_closed' });
+    }
+
+    // ── 🆕 2026-11-21 (적대 리뷰 3차 S1R3-MONEY-01) 결과를 모르는 앞 카드 주문 — 있으면 새 주문을 만들지 않는다(두 번 청구 방지) ──
+    {
+      const fence = await pendingCardOrder(admin, user.id, holdPurchaseId, ticketId);
+      if (fence === null) return json({ ok: false, error: 'order_lookup_failed', retry: true });
+      if (fence) {
+        // 잡은 지 10분이 넘은 멈춘 주문 · 또는 토스는 승인(DONE)했는데 우리 기록은 승인 요청 중(12분 넘음)인 주문 — toss-confirm 이 이어받아 끝내게 하고 다시 본다(한 번)
+        if (fence.stuck) {
+          const healed = await askConfirm(String(fence.order_id), String(fence.payment_key || ''), Number(fence.amount) || 0);
+          const again = await pendingCardOrder(admin, user.id, holdPurchaseId, ticketId);
+          if (again === null) return json({ ok: false, error: 'order_lookup_failed', retry: true });
+          if (!again && healed && healed.ok === true && String((fence.metadata || {}).ticket_id || '') === ticketId) {
+            // 그 주문이 이 회차를 샀다 — 새로 결제하면 중복 가드에 막혀 승인 뒤 자동 취소된다
+            return json({ ok: false, error: 'already_paid', pendingOrderId: fence.order_id });
+          }
+          if (again) return json({ ok: false, error: 'payment_pending', retry: true, pendingOrderId: again.order_id });
+        } else {
+          return json({ ok: false, error: 'payment_pending', retry: true, pendingOrderId: fence.order_id });
+        }
+      }
     }
 
 
@@ -349,6 +384,8 @@ async function handle(req: Request): Promise<Response> {
         hold_purchase_id: holdPurchaseId || null,
         deposit_used: Math.max(0, total - shortage),
         ...(fxMeta ? { fx: fxMeta } : {}),
+        // 🆕 2026-11-21 (S1R3-SEC-02) 복귀 토큰의 해시 — toss-return 이 크롬의 결제 완료 화면이 보낸 토큰과 맞춘다
+        ...(/^[0-9a-f]{32,64}$/.test(returnToken) ? { rt_hash: await sha256Hex(returnToken) } : {}),
       },
     });
 
@@ -366,12 +403,92 @@ async function handle(req: Request): Promise<Response> {
       settleKrw: shortage,
       total,
       balance,
+      serverNow: new Date().toISOString(),   // 🆕 2026-11-21 (S1R3-SPLIT-04) 기기 시계 차이를 재는 기준
     });
 
   } catch (e) {
     console.error('[toss-order] 예외', e);
     return json({ ok: false, error: 'exception' });   // 원문은 로그에만 (2026-09-14)
   }
+}
+
+// 🆕 2026-11-21 (S1R3-SEC-02) 복귀 토큰 해시
+async function sha256Hex(v: string): Promise<string> {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v));
+  return Array.from(new Uint8Array(d)).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+// 🆕 2026-11-21 (적대 리뷰 3차 S1R3-MONEY-01) 같은 홀드 · 같은 회차에 결과를 모르는 카드 주문이 있나 — 그 주문(stuck = 잡은 지 10분 넘게 멈춤) · false(없음) · null(못 읽음)
+//   · paid + unknown:* (24시간 안) — 카드는 승인됐고 toss-confirm 이 처리 중이거나 도중에 멈췄다
+//   · pending + unknown:* (표시를 단 지 12분 안) — 결제키를 받아 승인을 요청했다(애매한 응답 · 진행 중 — 늦게 승인될 수 있다)
+//   🔧 2026-11-21 (출시 검토 S1SRV-R1-02) pending + unknown:* 이 12분을 넘었다고 **토스에 묻지 않고** 울타리를 걷지 않는다 —
+//     토스는 승인했는데(DONE) 승인 응답이 애매하고 조회도 실패해 pending 으로 남은 주문은 토스가 만료시키지 않는다. 종전엔 12분 뒤 같은 회차를
+//     새 주문으로 다시 결제하게 둬 **두 번 청구**됐다(앞 결제는 티켓·취소·알림 없이 남음). → 토스에 이 주문번호의 결제를 묻는다(GET /v1/payments/orders/{orderId}):
+//       승인(DONE) → stuck(토스가 알려 준 결제키로 toss-confirm 이 이어받아 끝낸다 — 좌석 확정 · 또는 좌석 상실 → 자동 취소·환원)
+//       결제 없음(404) · 끝남(취소 · 중단 · 만료) → 울타리를 걷는다(돈이 나가지 않았다)
+//       모름(조회 실패 · 시크릿 없음 · 진행 중 · 부분 취소) → 그대로 막는다(payment_pending — 24시간 창 안)
+//   결제키를 받기 전의 미결제(fail_reason 없음)는 막지 않는다 — 결제창을 닫고 떠난 주문이 대부분이고, 뒤늦게 승인되면 toss-confirm 이 좌석 상실로 자동 취소한다(종전)
+// deno-lint-ignore no-explicit-any
+async function pendingCardOrder(admin: any, uid: string, holdId: string, ticketId: string): Promise<Record<string, any> | false | null> {
+  try {
+    const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    const { data, error } = await admin.from('payment_orders')
+      .select('order_id, status, fail_reason, metadata, payment_key, amount, currency, created_at, updated_at')
+      .eq('user_id', uid).eq('purpose', 'ticket_topup').in('status', ['pending', 'paid'])
+      .like('fail_reason', 'unknown:%').gte('created_at', since).limit(30);
+    if (error || !Array.isArray(data)) return null;
+    const now = Date.now();
+    for (const o of data as Record<string, any>[]) {
+      const md = (o.metadata && typeof o.metadata === 'object') ? o.metadata as Record<string, unknown> : {};
+      const sameHold = !!holdId && (String(md.hold_purchase_id || '') === holdId || String(((md.card_dep || {}) as Record<string, unknown>).hold || '') === holdId);
+      const sameRound = !!ticketId && String(md.ticket_id || '') === ticketId;
+      if (!sameHold && !sameRound) continue;
+      if (!String(o.fail_reason || '').startsWith('unknown:')) continue;
+      if (o.status === 'pending') {
+        const t = Date.parse(String(o.updated_at || o.created_at || ''));
+        if (Number.isFinite(t) && now - t <= 12 * 60000) return { ...o, stuck: false };
+        // 🔧 2026-11-21 (출시 검토 S1SRV-R1-02) 12분이 지났다 — 토스에 이 주문의 결제를 묻고 정한다(위)
+        const tl = await tossOrderState(String(o.currency || 'KRW'), String(o.order_id || ''));
+        if (tl.state === 'none') continue;
+        if (tl.state === 'done' && tl.paymentKey) return { ...o, stuck: true, payment_key: tl.paymentKey, toss_done: true };
+        return { ...o, stuck: false };
+      }
+      const ca = Date.parse(String(md.claim_at || ''));
+      return { ...o, stuck: Number.isFinite(ca) && now - ca >= 10 * 60000 };
+    }
+    return false;
+  } catch (_e) { return null; }
+}
+// 🆕 2026-11-21 (출시 검토 S1SRV-R1-02) 토스에 이 주문번호의 결제를 묻는다 — 'done'(승인 · 결제키) · 'none'(결제 없음 · 취소 · 중단 · 만료) · 'unknown'(그 밖 — 못 읽음 · 진행 중 · 부분 취소)
+//   toss-invite-pay · toss-package-pay 의 주문번호 조회와 같은 규칙. 시크릿은 주문 통화의 MID 것
+async function tossOrderState(currency: string, orderId: string): Promise<{ state: 'done' | 'none' | 'unknown'; paymentKey?: string }> {
+  const cur = String(currency || 'KRW').toUpperCase();
+  const secret = Deno.env.get(cur === 'KRW' ? 'TOSS_SECRET_KEY' : 'TOSS_SECRET_KEY_' + cur) || '';
+  if (!secret || !orderId) return { state: 'unknown' };
+  try {
+    const r = await fetch('https://api.tosspayments.com/v1/payments/orders/' + encodeURIComponent(orderId), {
+      method: 'GET', headers: { Authorization: 'Basic ' + btoa(secret + ':') }, signal: AbortSignal.timeout(10000),
+    });
+    const b = await r.json().catch(() => ({})) as Record<string, unknown>;
+    if (r.status === 404 && /NOT_FOUND/.test(String(b?.code || ''))) return { state: 'none' };   // 그 주문번호의 결제가 없다(NOT_FOUND_PAYMENT) — 그 밖의 404 는 모름
+    if (!r.ok || String(b?.orderId || '') !== orderId) return { state: 'unknown' };
+    const st = String(b?.status || '');
+    if (st === 'DONE' && b?.paymentKey) return { state: 'done', paymentKey: String(b.paymentKey) };
+    if (/^(CANCELED|ABORTED|EXPIRED)$/.test(st)) return { state: 'none' };
+    return { state: 'unknown' };
+  } catch (_e) { return { state: 'unknown' }; }
+}
+// 멈춘 주문을 toss-confirm 이 서버 토큰으로 이어받게 한다(asOwner — 티켓 부족분 주문만 · 주인으로) — 응답 본문 · 못 부르면 null
+async function askConfirm(orderId: string, paymentKey: string, amount: number): Promise<Record<string, unknown> | null> {
+  const base = Deno.env.get('SUPABASE_URL') || '', key = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  if (!base || !key || !paymentKey) return null;
+  try {
+    const r = await fetch(base + '/functions/v1/toss-confirm', {
+      method: 'POST', headers: { apikey: key, Authorization: 'Bearer ' + key, 'Content-Type': 'application/json', 'x-taam-via': 'toss-order' },
+      body: JSON.stringify({ paymentKey, orderId, amount, asOwner: true }), signal: AbortSignal.timeout(40000),
+    });
+    const d = await r.json().catch(() => null);
+    return (d && typeof d === 'object') ? d as Record<string, unknown> : null;
+  } catch (_e) { return null; }
 }
 
 // 🔒 2026-09-14 CORS — 우리 오리진만 허용한다.
