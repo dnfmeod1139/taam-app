@@ -44835,8 +44835,28 @@ function _mhFormTake(){
 }
 function _mhFormPut(k){
   if(!k || !k.uid || k.uid !== _mh.uid) return;
-  Object.keys(k.v).forEach(function(id){ var e = document.getElementById(id); if(e) e.value = k.v[id]; });
+  Object.keys(k.v).forEach(function(id){ var e = document.getElementById(id); if(!e) return; if(id === 'mhUntil') _mhUntilSet(e, k.v[id] === '무기한' ? '' : k.v[id]); else e.value = k.v[id]; });
 }
+// 🆕 2026-11-28 기한 칸 — 무기한('')이면 글자 칸에 「무기한」(누르면 날짜 고르기로), 날짜면 날짜 칸
+function _mhUntilSet(inp, ymd){
+  if(!inp) return;
+  ymd = String(ymd || '');
+  if(!ymd){
+    inp.type = 'text'; inp.readOnly = true; inp.value = '무기한'; inp.style.fontWeight = '700';
+    inp.onfocus = function(){ _mhUntilEdit(inp); }; inp.onclick = function(){ _mhUntilEdit(inp); };
+  } else {
+    inp.onfocus = null; inp.onclick = null; inp.readOnly = false; inp.style.fontWeight = '';
+    if(inp.type !== 'date') inp.type = 'date';
+    inp.value = ymd;
+  }
+}
+function _mhUntilEdit(inp){
+  if(!inp || inp.type === 'date') return;
+  inp.onfocus = null; inp.onclick = null; inp.readOnly = false; inp.style.fontWeight = '';
+  inp.value = ''; inp.type = 'date';
+  try { if(typeof inp.showPicker === 'function') inp.showPicker(); } catch(_e){}
+}
+window._mhUntilEdit = _mhUntilEdit;
 function _mhRender(){
   var el = document.getElementById('mhidBody'); if(!el) return;
   var keep = _mhFormTake();
@@ -44871,9 +44891,11 @@ function _mhRender(){
     +  (_mh.fixed ? '' : '<button type="button" data-mh-act="change" style="border:0;background:transparent;font-family:inherit;font-size:11px;font-weight:800;color:#8a8580;cursor:pointer;">바꾸기</button>')
     +  '</div>';
   // ── 이용 제한 ──
-  h += '<div class="th-sec">이용 제한 — 모든 티켓 숨김</div>';
+  // 🔧 2026-11-28 「이용 제한 밑 칸에 무엇을 쓰나」 — 그 칸은 입력칸이 아니라 지금 상태 표시였다. 입력칸처럼 보이지 않게 「지금 상태」 한 줄로.
+  //   제한 회원에게는 티켓이 숨겨지지 않고 전부 「매진」으로 보인다(_thBanAll · 운영 요청 2026-11-28)
+  h += '<div class="th-sec">이용 제한 — 모든 티켓을 매진으로 표시</div>';
   var st;
-  if(!b) st = '<span style="color:#79736a;">없음</span>';
+  if(!b) st = '<span style="color:#79736a;">제한 없음</span>';
   else if(b.active){
     st = '<b style="color:#9B1C1C;">제한 중</b> · ' + _escHtml(b.reason || '사유 없음') + ' · ' + (b.until ? _escHtml(_thYmdDot(b.until)) + ' 까지' : '무기한')
        + '<br><span style="color:#a69f94;">' + (b.banned_by_name ? _escHtml(b.banned_by_name) : (b.banned_by ? '설정자 미상' : '서버')) + ' · ' + _escHtml(_thKst(b.banned_at)) + '</span>';
@@ -44881,13 +44903,16 @@ function _mhRender(){
     st = '<b style="color:#8A6216;">기한 지남</b> — ' + _escHtml(_thYmdDot(b.until)) + ' 까지였습니다 · ' + _escHtml(b.reason || '사유 없음')
        + '<br><span style="color:#a69f94;">지금은 제한이 걸려 있지 않습니다</span>';
   }
-  h += '<div class="th-row" id="mhBanState"><div class="tx"><small style="margin-top:0;font-size:12px;color:#17150f;">' + st + '</small></div></div>';
+  h += '<div id="mhBanState" style="font-size:12px;color:#17150f;line-height:1.6;margin:0 2px 4px;"><span style="font-weight:800;color:#a69f94;margin-right:6px;">지금 상태</span>' + st + '</div>'
+    +  '<div style="font-size:10.5px;color:#a69f94;line-height:1.6;margin:0 2px 2px;">제한을 걸면 이 회원에게 모든 티켓이 <b style="color:#79736a;">매진</b>으로 보이고 구매가 막힙니다. 이미 가진 예약 · 초대 · 결제 링크는 그대로입니다.</div>';
   if(u.partner) h += '<div class="th-warn">파트너(매장 어드민) 계정입니다 — 이용 제한을 걸어도 <b>자기 매장 회차는 계속 보입니다.</b></div>';
   h += '<div style="font-size:10.5px;font-weight:700;color:#888;margin:10px 0 4px;">사유 * <span style="font-weight:600;color:#a69f94;">(회원에게 보이지 않습니다 · 200자)</span></div>'
     +  '<input type="text" id="mhReason" class="th-inp" maxlength="200" placeholder="예) 노쇼 3회 · 결제 분쟁" value="' + _escHtml((b && b.reason) || '') + '">'
     +  '<div style="font-size:10.5px;font-weight:700;color:#888;margin:10px 0 4px;">이 날까지 제한 <span style="font-weight:600;color:#a69f94;">(비우면 무기한 · 그 날까지 포함)</span></div>'
     +  '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">'
-    +    '<input type="date" id="mhUntil" class="th-inp" style="width:auto;flex:1;min-width:150px;" min="' + today + '" value="' + _escHtml((b && b.active && b.until) ? String(b.until).slice(0, 10) : '') + '">'
+    +    ((b && b.active && !b.until)
+           ? '<input type="text" id="mhUntil" class="th-inp" readonly style="width:auto;flex:1;min-width:150px;font-weight:700;" min="' + today + '" value="무기한" onfocus="_mhUntilEdit(this)" onclick="_mhUntilEdit(this)">'
+           : '<input type="date" id="mhUntil" class="th-inp" style="width:auto;flex:1;min-width:150px;" min="' + today + '" value="' + _escHtml((b && b.active && b.until) ? String(b.until).slice(0, 10) : '') + '">')
     +    '<button type="button" class="un" data-mh-act="chip" data-v="0" style="border:1px solid #e0ddd6;background:#fff;border-radius:8px;padding:7px 10px;font-family:inherit;font-size:11.5px;font-weight:700;color:#79736a;cursor:pointer;">무기한</button>'
     +    '<button type="button" class="un" data-mh-act="chip" data-v="30" style="border:1px solid #e0ddd6;background:#fff;border-radius:8px;padding:7px 10px;font-family:inherit;font-size:11.5px;font-weight:700;color:#79736a;cursor:pointer;">30일</button>'
     +    '<button type="button" class="un" data-mh-act="chip" data-v="90" style="border:1px solid #e0ddd6;background:#fff;border-radius:8px;padding:7px 10px;font-family:inherit;font-size:11.5px;font-weight:700;color:#79736a;cursor:pointer;">90일</button>'
@@ -44900,7 +44925,7 @@ function _mhRender(){
   var rounds = Array.isArray(d.rounds) ? d.rounds : [], lists = Array.isArray(d.lists) ? d.lists : [];
   h += '<div class="th-sec">이 회원에게 숨긴 티켓</div>';
   if(d.all){
-    h += '<div class="th-warn" style="background:#FBEBE9;color:#9B1C1C;">이용 제한 중 — 이 회원에게는 <b>모든 티켓</b>이 숨겨져 있습니다.</div>';
+    h += '<div class="th-warn" style="background:#FBEBE9;color:#9B1C1C;">이용 제한 중 — 이 회원에게는 <b>모든 티켓이 매진</b>으로 보이고 구매가 막혀 있습니다.</div>';
   } else if(!rounds.length){
     h += '<div class="th-note">지금 숨겨진 예정 회차가 없습니다.</div>';
   } else {
@@ -44946,7 +44971,7 @@ function _mhRender(){
   }
 }
 function _mhFooter(){
-  return '<div class="th-note" style="margin-top:16px;border-top:1px solid #e8e2d6;padding-top:12px;">숨김은 <b style="color:#17150f;">조용히</b> 적용됩니다 — 회원에게 알림이 가지 않고, 숨긴 티켓은 목록에서 사라지며 구매는 서버가 막습니다. '
+  return '<div class="th-note" style="margin-top:16px;border-top:1px solid #e8e2d6;padding-top:12px;">숨김은 <b style="color:#17150f;">조용히</b> 적용됩니다 — 회원에게 알림이 가지 않습니다. 이용 제한은 모든 티켓이 <b style="color:#17150f;">매진</b>으로 보이고, 특정 티켓 숨기기는 그 티켓이 목록에서 사라집니다. 구매는 서버가 막습니다. '
     + '이미 가진 예약 · 초대 · 결제 링크는 그대로입니다.</div>';
 }
 // 숨길 회차 고르기 — 지나지 않은 회차(승인 대기·삭제 신청 제외) · 날짜순 · 매장 이름·날짜로 찾기
@@ -45022,7 +45047,7 @@ function _mhClick(ev){
   if(act === 'chip'){
     var inp = document.getElementById('mhUntil'); if(!inp) return;
     var v = parseInt(tg.getAttribute('data-v'), 10) || 0;
-    inp.value = v ? new Date(Date.now() + 9 * 3600 * 1000 + v * 86400000).toISOString().slice(0, 10) : '';
+    _mhUntilSet(inp, v ? new Date(Date.now() + 9 * 3600 * 1000 + v * 86400000).toISOString().slice(0, 10) : '');   // 🔧 2026-11-28 무기한이면 칸에 「무기한」
     return;
   }
   if(act === 'ban-save'){ mhBanSave(); return; }
@@ -45056,6 +45081,7 @@ async function mhBanSave(){
   if(_mh.busy || !_mh.uid) return;
   var reason = ((document.getElementById('mhReason') || {}).value || '').trim();
   var until = String((document.getElementById('mhUntil') || {}).value || '').trim();
+  if(until === '무기한') until = '';   // 🆕 2026-11-28 칸에 「무기한」이 적혀 있다
   if(!reason){ showToast('⚠', '사유 필요', '이용 제한 사유를 적어 주세요 (회원에게 보이지 않습니다)'); return; }
   if(reason.length > 200){ showToast('⚠', '사유가 깁니다', '사유는 200자까지입니다'); return; }
   if(until && !/^\d{4}-\d{2}-\d{2}$/.test(until)){ showToast('⚠', '기한 확인', '날짜를 다시 골라 주세요'); return; }
@@ -45070,7 +45096,7 @@ async function mhBanSave(){
   if(!fr || fr.error || !fr.data || typeof fr.data !== 'object'){ showToast('⚠', '저장 실패', '지금 상태를 확인하지 못했습니다 — 잠시 뒤 다시 시도해 주세요'); return; }
   var fb = fr.data.ban || null, shown = (_mh.data && _mh.data.ban) || null, changed = _mhBanChanged(shown, fb);
   if(!confirm((changed ? '⚠ 화면을 연 뒤 바뀌었습니다 — 지금: ' + _mhBanDesc(fb) + '\n저장하면 아래 내용으로 ' + (fb && fb.active ? '바뀝니다' : '다시 제한을 겁니다') + '.\n\n' : '')
-              + _mhName() + ' 님에게 모든 티켓을 숨깁니다(이용 제한).\n\n사유: ' + reason + '\n기한: ' + (until ? until.replace(/-/g, '.') + ' 까지' : '무기한')
+              + _mhName() + ' 님에게 모든 티켓이 매진으로 보이고 구매가 막힙니다(이용 제한).\n\n사유: ' + reason + '\n기한: ' + (until ? until.replace(/-/g, '.') + ' 까지' : '무기한')
               + '\n\n회원에게 알림은 가지 않습니다. 이미 가진 예약은 그대로입니다.')){
     if(changed){ _mh.data = fr.data; _mhRender(); }   // 지금 상태로 다시 그린다(적던 사유·기한은 그대로 — _mhRender 가 지킨다)
     return;
@@ -53351,7 +53377,7 @@ async function riSubmit(){
 //   그런데 지금은 어느 빌드가 떠 있는지 앱 안에서 알 방법이 없어, 매번
 //   시크릿창을 열어보고도 확신하지 못했다. 화면에 한 줄 박아둔다.
 //   ⚠ 웹은 빌드 단계가 없어(정적 배포) 자동 주입이 안 된다 — 바꿀 때 같이 올린다.
-var TAAM_WEB_BUILD = '2026.11.28-a';
+var TAAM_WEB_BUILD = '2026.11.28-b';
 
 async function openSentInvitesScreen(){
   if(_currentRole !== 'superadmin'){
@@ -60266,6 +60292,16 @@ function _thHidden(tid){
 }
 // 이름은 종전 그대로 — 호출부 다섯 곳(옛 상세·티켓 목록·사진 캘린더·회차 상세·패키지)이 이 이름을 쓴다
 function _ticketAccessOk(ticketId){ return !_thHidden(ticketId); }
+// 🆕 2026-11-28 이용 제한(전체) 회원 — 티켓을 숨기지 않고 **전부 매진으로** 보인다(운영 요청: 다 사라지면 회원이 이상하다고 느낀다).
+//   목록·캘린더·상세는 보이되 매진(SOLD OUT · 마감)으로 그리고, 결제는 종전대로 막힌다(_thHidden 은 그대로 true · 서버 TICKET_NOT_AVAILABLE).
+//   회차별 차단·전용 명단·공개 대상 조건은 종전대로 숨긴다. 패키지 · 메인 팝업 · 오픈 알림은 종전대로 뺀다.
+function _thBanAll(){
+  if(typeof _currentRole !== 'undefined' && _currentRole === 'superadmin') return false;
+  var s = window._th; return !!(s && s.all);
+}
+function _thListOk(tid){ return _thBanAll() ? true : !_thHidden(tid); }
+function _tkSoldView(t){ return !!t && (t.status === 'soldout' || _thBanAll()); }
+window._thBanAll = _thBanAll; window._tkSoldView = _tkSoldView;
 // 거절 문구는 이것 하나 — 초대·자격·제한 같은 말을 쓰지 않는다
 function _thNeutral(){
   var tt = (typeof window.t === 'function') ? window.t : function(k, fb){ return fb; };
@@ -60565,9 +60601,9 @@ function renderTicketGenres() {
     // 🎫 쉐프별 필터 (노드 → TAAM 티켓 진입 시)
     if (_ticketFilterByRestId && String(t.restId) !== String(_ticketFilterByRestId)) return false;
     if (_tkGenre && t.ticketGenre !== _tkGenre) return false;
-    if (_tkActiveOnly && (t.status === 'soldout' || _isTicketExpired(t))) return false;
-    // 🆕 v1.53.13: 화이트/블랙리스트 가드 — 자격 없는 회원에겐 카드 자체가 안 보임
-    if (typeof _ticketAccessOk === 'function' && !_ticketAccessOk(t.id)) return false;
+    if (_tkActiveOnly && ((typeof _tkSoldView === 'function' ? _tkSoldView(t) : t.status === 'soldout') || _isTicketExpired(t))) return false;
+    // 🆕 v1.53.13: 화이트/블랙리스트 가드 — 자격 없는 회원에겐 카드 자체가 안 보임 · 🔧 2026-11-28 제한(전체)은 매진으로 보인다
+    if (typeof _thListOk === 'function' ? !_thListOk(t.id) : (typeof _ticketAccessOk === 'function' && !_ticketAccessOk(t.id))) return false;
     if (_tkRegion) {
       var r = restaurantDB.find(function(x){ return String(x.id)===String(t.restId); });
       if (!r || r.region !== _tkRegion) return false;
@@ -67124,7 +67160,7 @@ function _ticketCardHtml(t,r){
   var name = _localizedName || (r?r.name:(t.rest||_cDefName));
   var photo=r?(r.photoHero||r.photoCard||r.photo||r.img||''):''; // 영상 우선이라 hero 우선
   var videoUrl = r ? (r.heroVideoUrl||'') : '';
-  var isSoldOut=(t.status==='soldout');
+  var isSoldOut=(typeof _tkSoldView === 'function') ? _tkSoldView(t) : (t.status==='soldout');   // 🔧 2026-11-28 제한(전체) 회원은 매진
   // 🆕 v1.53.7 2026.05.28: 예약 기한 만료 판단. 만료+매진 → SOLD OUT, 만료+미판매 → 기한 만료.
   var isExpired = (typeof _isTicketExpired === 'function') ? _isTicketExpired(t) : false;
   var isDead = isSoldOut || isExpired; // 둘 중 하나면 비활성 (흐림 + 클릭 차단)
@@ -67371,7 +67407,7 @@ function _pcalVisibleTickets(){
     var st = t.status || '';
     if(st === 'hidden' || st === 'pending' || st === 'deleteRequest') return false;
     if(typeof _tkSaleHidden === 'function' && _tkSaleHidden(t)) return false;
-    if(typeof _ticketAccessOk === 'function' && !_ticketAccessOk(t.id)) return false;
+    if(typeof _thListOk === 'function' ? !_thListOk(t.id) : (typeof _ticketAccessOk === 'function' && !_ticketAccessOk(t.id))) return false;   // 🔧 2026-11-28 제한(전체)은 매진으로 보인다
     return true;
   });
 }
@@ -67752,7 +67788,7 @@ function _pcalCalHtml(byDate, y, m, lowPri){
       // 그 날 대표 사진 — 판매중인 티켓 우선
       var pick = null;
       for(var j=0; j<list.length; j++){
-        var alive = (list[j].status !== 'soldout') &&
+        var alive = !_tkSoldView(list[j]) &&
                     !(typeof _isTicketExpired === 'function' && _isTicketExpired(list[j]));
         if(alive && _pcalPhoto(list[j])){ pick = list[j]; break; }
       }
@@ -68050,7 +68086,7 @@ function _pcalMonthListHtml(byDate){
 
     list.forEach(function(t, idx){
       var r = _pcalRest(t);
-      var dead = (t.status === 'soldout') ||
+      var dead = _tkSoldView(t) ||
                  (typeof _isTicketExpired === 'function' && _isTicketExpired(t));
 
       // 2행: 장르, 지역
@@ -68077,7 +68113,7 @@ function _pcalMonthListHtml(byDate){
       //   마감이면 가격 대신 도장 — 살 수 없는 것의 값은 소음이다.
       var _pp = (parseInt(t.mealFee||t.mealAmt||0) + parseInt(t.agencyFee||0) + parseInt(t.wineMin||0));
       if(dead){
-        h += '<div class="so-chip">' + (t.status === 'soldout' ? 'SOLD OUT' : 'CLOSED') + '</div>';
+        h += '<div class="so-chip">' + (_tkSoldView(t) ? 'SOLD OUT' : 'CLOSED') + '</div>';
       } else if(_pp > 0){
         h += '<div class="pr"><b>\u20A9' + _pp.toLocaleString() + '</b><span>/ \uC778</span></div>';
       }
@@ -68181,7 +68217,7 @@ function pcalOpenDay(y, m, d){
 
   list.forEach(function(t){
     var r = _pcalRest(t);
-    var dead = (t.status === 'soldout') ||
+    var dead = _tkSoldView(t) ||
                (typeof _isTicketExpired === 'function' && _isTicketExpired(t));
     var ph = _pcalPhoto(t);
     var bits = [];
@@ -68201,7 +68237,7 @@ function pcalOpenDay(y, m, d){
     h += '<div class="m"><div class="nm">' + _pcalEsc(_pcalRestName(t)) + '</div>'
        + '<div class="sub">' + bits.join(' · ') + '</div></div>';
     h += '<div class="rt"><div class="st' + (dead ? ' full' : '') + '">'
-       + (dead ? (t.status === 'soldout' ? '마감' : '기한 만료') : '자리 있음')
+       + (dead ? (_tkSoldView(t) ? '마감' : '기한 만료') : '자리 있음')
        + '</div><div class="go">›</div></div>';
     h += '</div>';
   });
@@ -68252,7 +68288,7 @@ function pcalOpenTicket(id){
 
   // 기존 상세와 같은 가드 (숨김 · 판매 종료 · 잠금 · 등급)
   //   🔧 2026-11-20 이 회원에게 숨긴 회차 — 이유를 말하지 않는다(종전 「초대 전용 / 참가 자격이 없는 자리입니다」)
-  if(typeof _ticketAccessOk === 'function' && !_ticketAccessOk(t.id)){
+  if(typeof _ticketAccessOk === 'function' && !_ticketAccessOk(t.id) && !(typeof _thBanAll === 'function' && _thBanAll())){   // 🔧 2026-11-28 제한(전체)은 매진 상세로 연다
     if(typeof _thNeutral === 'function') _thNeutral();
     return;
   }
@@ -68263,7 +68299,7 @@ function pcalOpenTicket(id){
   //   그 상태에서 외부 결제창을 닫고 돌아오면 자기 홀드 때문에 「마감」이 뜬다 —
   //   자기 자리를 자기가 못 사는 상태다. 실제로 그렇게 막혔다.
   var _myHold = (typeof _tkHoldsThisTicket === 'function') && _tkHoldsThisTicket(t);
-  var dead = expired || (t.status === 'soldout' && !_myHold);
+  var dead = expired || (_tkSoldView(t) && !_myHold);
   if(!dead){
     if(typeof tcIsLocked === 'function' && tcIsLocked(t) && _currentRole !== 'superadmin'){
       if(typeof tcShowLockPopup === 'function') tcShowLockPopup(t, r);
@@ -68454,7 +68490,7 @@ function _pcalDetailHtml(t, r, dead, expired){
   if(_pkHere && !dead){
     h += '<button class="pd-cta" onclick="pkOpen(\'' + _pkSafeId(_pkHere.id) + '\')">' + _pkEsc(_pkT('pkg.cta', '패키지로 예약')) + '</button>';
   } else if(dead){
-    h += '<button class="pd-cta off">' + (t.status === 'soldout' ? '마감' : '기한 만료') + '</button>';
+    h += '<button class="pd-cta off">' + (_tkSoldView(t) ? '마감' : '기한 만료') + '</button>';
   } else if((typeof _tkHoldsThisTicket === 'function') && _tkHoldsThisTicket(t)){
     // 🆕 내가 잡아둔 자리 — 계속 결제하거나, 그 자리에서 반납하고 나갈 수 있게 한다
     h += '<button onclick="tkCancelHold()" style="height:52px;padding:0 14px;margin-right:8px;border:1px solid #E0C9C9;'
@@ -69132,7 +69168,7 @@ function _magPaintDay(y, m, d, keep){
   var h = '<div style="padding:4px 20px 0;">';
   list.forEach(function(tk){
     var r = _pcalRest(tk);
-    var dead = (tk.status === 'soldout') ||
+    var dead = _tkSoldView(tk) ||
                (typeof _isTicketExpired === 'function' && _isTicketExpired(tk));
     var ph = _pcalPhoto(tk);
     var bits = [];
@@ -69142,7 +69178,7 @@ function _magPaintDay(y, m, d, keep){
     var _pp = (parseInt(tk.mealFee||tk.mealAmt||0) + parseInt(tk.agencyFee||0) + parseInt(tk.wineMin||0));
     // 마감이면 가격을 지운다 — 살 수 없는 것의 값은 정보가 아니라 소음이다.
     //   대신 사진 위에 도장(SOLD OUT / CLOSED)을 찍는다. 글자 한 줄보다 명확하다.
-    var _stamp = dead ? (tk.status === 'soldout' ? 'SOLD OUT' : 'CLOSED') : '';
+    var _stamp = dead ? (_tkSoldView(tk) ? 'SOLD OUT' : 'CLOSED') : '';
     h += '<div class="pcal-item' + (dead ? ' dead' : '') + '" onclick="magGoTicket(\'' + _pcalEsc(String(tk.id)) + '\')">';
     h += '<div class="ph">' + (ph ? '<img src="' + _pcalEsc(ph) + '" alt="">' : '')
        + (_stamp ? '<span class="so-stamp">' + _stamp + '</span>' : '') + '</div>';
@@ -74174,7 +74210,7 @@ async function _taamOpenTicketById(tid){
     var t = (window.ticketDB || []).filter(function(x){ return String(x.id) === String(tid); })[0];
     if(!t){ window._taamPendingTicket = String(tid); return; }   // 데이터가 아직이면 캘린더가 그려질 때 연다
     try { if(typeof _thWait === 'function') await _thWait(4000); } catch(_tw){}
-    if(typeof _thHidden === 'function' && _thHidden(t.id)){ _thNeutral(); return; }
+    if(typeof _thHidden === 'function' && _thHidden(t.id) && !(typeof _thBanAll === 'function' && _thBanAll())){ _thNeutral(); return; }   // 🔧 2026-11-28 제한(전체)은 매진 상세로
     if(typeof _popGoTicket === 'function') _popGoTicket(t);
     if(typeof pcalGoTicket === 'function') setTimeout(function(){ try{ pcalGoTicket(String(tid)); }catch(_e){} }, 480);
     else if(typeof openTicketDetail === 'function') openTicketDetail(String(tid));
