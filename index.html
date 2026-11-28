@@ -11403,6 +11403,7 @@ async function _tossChargeSavedCard(orderId, orderName){
       try { if (typeof loadPurchase === 'function') await loadPurchase(); } catch(_pe){}
       try { if (typeof renderTicketList === 'function') renderTicketList(); } catch(_re){}
       try { if (typeof _refreshUserGrade === 'function') _refreshUserGrade(); } catch(_ge){}
+      try { await _tkPaidGoCalendar(orderId); } catch(_gc){}   // 🆕 2026-11-28 결제 화면을 닫고 그 회차 날짜의 캘린더로
       return;
     }
 
@@ -11791,7 +11792,48 @@ async function _tossTicketPaidUi(already, orderId){
   try { if (typeof ticketHistRender === 'function') ticketHistRender(0); } catch(_re){}
   try { if (typeof renderTicketList === 'function') renderTicketList(); } catch(_re2){}
   try { if (typeof _refreshUserGrade === 'function') _refreshUserGrade(); } catch(_ge){}
+  try { await _tkPaidGoCalendar(orderId); } catch(_gc){}   // 🆕 2026-11-28 결제 화면을 닫고 그 회차 날짜의 캘린더로
 }
+// 🆕 2026-11-28 「결제가 끝났는데 앱에 결제창이 그대로 떠 있다」 — 티켓 카드 결제가 끝나면 결제 화면(결제 팝업 · 회차 상세)을 닫고
+//   그 회차 날짜의 캘린더 목록으로 돌아간다(그 날 목록을 못 그리면 달력 · 회차를 모르면 홈 화면만).
+//   ⚠ 돈·좌석은 건드리지 않는다 — 부르는 쪽이 결제를 확인하고 홀드 id 를 지운 뒤에만 부른다(상세 닫기의 좌석 반납이 돌 홀드가 없다).
+//   어드민 화면이 떠 있으면(슈퍼어드민 시험 결제 등) 화면을 옮기지 않는다.
+async function _tkPaidGoCalendar(orderId){
+  try {
+    if (window._tkSeatHoldId) return;   // 아직 쥔 홀드가 있다 — 상세 닫기가 그 좌석을 반납하지 않게 옮기지 않는다
+    try { if (typeof _tkCloseHoldUi === 'function') _tkCloseHoldUi(); } catch(_c0){}
+    try { var _ws = document.getElementById('tkPayWaitSheet'); if (_ws) _ws.remove(); } catch(_c1){}
+    var _adm = document.getElementById('adminScreen');
+    if (_adm && _adm.style.display && _adm.style.display !== 'none') return;
+    var det = document.getElementById('pcalDetail');
+    if (det && det.style.display && det.style.display !== 'none' && typeof pcalCloseTicket === 'function') pcalCloseTicket();
+    try { if (typeof closeTicketDetail === 'function') closeTicketDetail(); } catch(_c3){}
+    var hb = document.getElementById('gnbHome');
+    if (hb && !hb.classList.contains('active') && typeof gnbGo === 'function') { try { gnbGo('home', hb); } catch(_g){} }
+    // 어느 회차였나 — 주문에 적힌 회차(서버가 적는다) · 못 읽으면 지금 연 회차
+    var tid = '';
+    try {
+      if (orderId && window.sb) {
+        var r = await window.sb.from('payment_orders').select('metadata').eq('order_id', String(orderId)).maybeSingle();
+        tid = String((r && r.data && r.data.metadata && r.data.metadata.ticket_id) || '');
+      }
+    } catch(_q){}
+    if (!tid && typeof currentTicket !== 'undefined' && currentTicket) tid = String(currentTicket.id || '');
+    var t = null;
+    try { if (tid && Array.isArray(window.ticketDB)) t = window.ticketDB.filter(function(x){ return String(x.id) === tid; })[0] || null; } catch(_f){}
+    if (!t && tid && typeof ticketDB !== 'undefined' && Array.isArray(ticketDB)) t = ticketDB.filter(function(x){ return String(x.id) === tid; })[0] || null;
+    var v = (t && typeof _tkYMD === 'function') ? _tkYMD(t) : null;
+    if (typeof newHomeEnabled === 'function' && !newHomeEnabled()) return;   // 옛 홈 — 홈 탭까지만
+    if (v && typeof magOpenDay === 'function') {
+      var _s = document.getElementById('magSheet');
+      var _before = _s && _s.classList.contains('day') && _magDayYMD && _magDayYMD.join('.') === [v.y, v.m, v.d].join('.');
+      if (!_before) magOpenDay(v.y, v.m, v.d);
+      if (_magDayYMD && _magDayYMD.join('.') === [v.y, v.m, v.d].join('.')) return;
+    }
+    if (typeof magOpenSheet === 'function') magOpenSheet();   // 그 날 목록을 못 그렸다 — 달력으로
+  } catch(_e){ console.warn('[결제 뒤 이동] 실패:', _e && _e.message); }
+}
+window._tkPaidGoCalendar = _tkPaidGoCalendar;
 
 // ═══════════════════════════════════════════════════════════════
 // 🆕 2026-11-16 앱 밖(크롬)으로 빠진 카드 결제 — 로그인 없이 승인을 마무리한다 (Edge toss-return)
@@ -13355,6 +13397,7 @@ async function _tkCardFinish(oid, st){
     try { if (typeof ticketHistRender === 'function') ticketHistRender(0); } catch(_re){}
     try { if (typeof _tkSyncFromServer === 'function') _tkSyncFromServer(true); } catch(_se){}
     try { if (typeof renderTicketList === 'function') renderTicketList(); } catch(_re2){}
+    try { await _tkPaidGoCalendar(oid); } catch(_gc){}   // 🆕 2026-11-28 결제 화면을 닫고 그 회차 날짜의 캘린더로
     return;
   }
   var _fr = String(_tkCardFr[String(oid)] || '');
@@ -53308,7 +53351,7 @@ async function riSubmit(){
 //   그런데 지금은 어느 빌드가 떠 있는지 앱 안에서 알 방법이 없어, 매번
 //   시크릿창을 열어보고도 확신하지 못했다. 화면에 한 줄 박아둔다.
 //   ⚠ 웹은 빌드 단계가 없어(정적 배포) 자동 주입이 안 된다 — 바꿀 때 같이 올린다.
-var TAAM_WEB_BUILD = '2026.11.27-b';
+var TAAM_WEB_BUILD = '2026.11.28-a';
 
 async function openSentInvitesScreen(){
   if(_currentRole !== 'superadmin'){
