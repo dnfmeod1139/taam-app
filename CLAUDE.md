@@ -487,6 +487,10 @@ DB 값은 `'A'` 그대로고 **이름만** 「게스트 회원」이다. 값을 
   배포 직전 운영 확인: 교체 함수 md5 30개 = 시험 판 · 새로 숨겨지는 회원×회차 0 · 결제 중 홀드 0 · 지금 명단 차단 0 · 전용 1(지난 회차) · 이용 제한 0.
 - 검토: 적대 리뷰 6회차(16 → 15 → 8 → 4 → 8 → 6 · 7회차 새 발견 0). 회귀: `bash sql/_test/t_ticket_hide.sh`(327건) · 스크래치 `tickethide/app/th.js`(216) · `r2~r6/run.sh`.
 - ⚠ 새 회원 화면에서 회차를 보이거나 팔 때 `_thHidden(id)` 를 거친다(`_ticketAccessOk` 이름 그대로) · 새 구매 경로는 서버 가드가 받친다.
+- **이용 제한(전체)은 숨김이 아니라 「전부 매진」으로 보인다 (2026-11-28 운영 요청 · 빌드 `2026.11.28-b` · `main` 64bef0d · 2026-11-29 Vercel READY ✅).** 「티켓이 전부 안 보이면 회원이 문제가 있다고 생각한다」.
+  `_thBanAll()`(제한 회원 · 슈퍼어드민 아님) → 목록·캘린더(`_pcalVisibleTickets` 는 `_thListOk`)에 보이고 `_tkSoldView(t)` 로 SOLD OUT · 마감 · 상세는 열리되 「마감」(딥링크도) · 결제는 종전대로 막힘(`_thHidden` 은 그대로 true · 서버 TICKET_NOT_AVAILABLE).
+  회차별 차단·전용 명단·공개 대상 조건은 종전대로 숨김 · 패키지·메인 팝업·오픈 알림은 종전대로 뺀다. 제한 창: 「없음」 칸은 입력칸이 아니라 지금 상태라 「지금 상태 · 제한 없음」 한 줄로 · 「무기한」을 누르면 기한 칸에 「무기한」(`_mhUntilSet`/`_mhUntilEdit` · 저장 때 빈 값).
+  ⚠ 회원 화면에 매진 여부를 새로 그릴 때는 `t.status === 'soldout'` 대신 `_tkSoldView(t)`.
 
 ### 카드 결제가 크롬으로 빠지던 것(카카오페이 등) — 크롬 마무리 · 좌석 지킴 · 앱 1.04 결제 내비게이션 (2026-11-27 · 빌드 `2026.11.27-b` · `20261116_card_hold_keep.sql` · Edge `toss-return`(새) · `toss-confirm` · `toss-order` · `send-push`)
 
@@ -498,6 +502,10 @@ DB 값은 `'A'` 그대로고 **이름만** 「게스트 회원」이다. 값을 
 - **2026-11-27 라이브 ✅** — 서버 먼저 `main` 7b6762e(Supabase #111: 확인 표 ①~③-3 ✅ · `새로 적용 1 · state=ok` · Edge 넷 `Deployed Functions` · toss-return v1 verify_jwt false · toss-confirm/toss-order v28 · send-push v53) → 앱 39bce6c(Vercel production READY · 빌드 `2026.11.27-b`).
   배포 직전 운영 확인: 홀드 함수 md5 `cc348e93`(옛 판) · 티켓 숨기기 기록됨 · check-failed 0 · 결과 모르는 카드 주문 0. iOS 1.04 는 이 push 로 Codemagic TestFlight 자동 · Android 1.04 는 Codemagic 「TAAM Android Play Build」 수동 → Play Console 수동.
 - 회귀: `sql/_test/paynavshot.js` · `bash sql/_test/t_card_hold_keep.sh` · `bash native/test/t_paynav.sh` · 스크래치 `tossret_rel/`(Edge h·h2·h3 · 앱 ta·ta3 등).
+- **결제가 끝나면 결제 화면을 닫고 그 회차 날짜 캘린더로 (2026-11-28 · 빌드 `2026.11.28-a` → `-b` 와 함께 2026-11-29 라이브 ✅).** 「결제가 완료돼도 앱에 결제창이 떠 있고 뒤로가기는 종료된 세션」(아이폰 1.03 · 카카오페이 ₩1,000 실결제는 서버 정상 — 사파리에서 toss-return 이 승인).
+  1.03 은 토스 페이지가 앱 WebView 에 남는다(우리 코드가 그 위에서 못 돈다 — 1.04 가 근본 해결). 우리 화면으로 돌아오는 모든 결제 완료 갈래(`_tossTicketPaidUi` · `_tkCardFinish` paid · 등록 카드)가 `_tkPaidGoCalendar(orderId)` —
+  결제 팝업·대기 시트·상세를 닫고 홈 탭 → 그 회차 날짜 목록(`magOpenDay` · 못 그리면 달력) · 쥔 홀드가 있거나 어드민 화면이면 옮기지 않는다.
+- **카드 환불은 반자동 그대로 (2026-11-28 운영 결정).** 회원 취소 → 예치금 몫 자동 · 카드 몫은 「카드 환불 대기」 → 슈퍼어드민이 앱 「💳 토스 승인취소 실행」(상점관리자 불필요). 회원 취소 순간 자동 승인취소는 하지 않는다.
 
 ### 결제 전 좌석 홀드는 「구매」가 아니다 — 캘린더·티켓 리스트에서 따로 보인다 (2026-11-12 · 리뷰 반영 11-13 · 빌드 `2026.11.13-a` · 앱 + 서버 가드 `20261113_ticket_hold_rest_pin.sql`)
 
