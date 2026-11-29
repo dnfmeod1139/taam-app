@@ -28451,6 +28451,40 @@ function _tseBlockReason(t, g, R, soloUsed){
 }
 window._tseAvailableSizes = _tseAvailableSizes;
 window._tseFillable = _tseFillable;
+// 🆕 2026-11-29 인원 고정 티켓 — 업로드에서 정한 인원이 한 가지뿐이면(2인석만 · 3인만 …) 회원은 인원을 바꿀 수 없다.
+//   + / − 를 누르면 숫자를 바꾸지 않고 「N인 전용석입니다」 팝업만 띄운다.
+//   설정 기준(_tdCalcAllowedPax)이다 — 자유 구성에서 잔여석 때문에 잠깐 한 가지만 남은 회차는 여기 들지 않는다.
+function _tkFixedPax(t){
+  try {
+    var a = (typeof _tdCalcAllowedPax === 'function') ? _tdCalcAllowedPax(t) : [];
+    return (a.length === 1 && a[0] > 0) ? a[0] : 0;
+  } catch(_e){ return 0; }
+}
+function _tkFixedPaxPopup(n){
+  var old = document.getElementById('tkFixedPaxPop'); if (old) old.remove();
+  var L = function(ko, en, ja){ return (typeof _popL === 'function') ? _popL(ko, en, ja) : ko; };
+  var el = document.createElement('div');
+  el.id = 'tkFixedPaxPop';
+  el.setAttribute('data-no-tx', '1');
+  el.style.cssText = 'position:fixed;inset:0;z-index:9900;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;';
+  el.onclick = function(e){ if (e.target === el) el.remove(); };
+  el.innerHTML =
+    '<div style="background:#fff;border-radius:18px;width:100%;max-width:300px;padding:26px 22px 18px;text-align:center;font-family:var(--font-main);">'
+    + '<div style="font-size:17px;font-weight:800;color:#1a1a18;margin-bottom:8px;">' + L(n + '인 전용석입니다', 'For ' + n + ' guests only', n + '名様専用席です') + '</div>'
+    + '<div style="font-size:13px;color:#777;line-height:1.6;margin-bottom:18px;">' + L('이외의 인원은 조절할 수 없습니다.', 'The number of guests cannot be changed.', 'これ以外の人数には変更できません。') + '</div>'
+    + '<button type="button" onclick="var p=document.getElementById(\'tkFixedPaxPop\');if(p)p.remove();" style="width:100%;padding:13px;background:#1a1a18;border:none;border-radius:12px;font-size:14px;font-weight:800;color:#fff;cursor:pointer;">' + L('확인', 'OK', 'OK') + '</button>'
+    + '</div>';
+  document.body.appendChild(el);
+}
+// + / − 를 눌렀을 때: 인원 고정 티켓이면 팝업을 띄우고 true(이동하지 않는다)
+function _tkFixedPaxBlock(t, delta){
+  var n = _tkFixedPax(t);
+  if (!n || !delta) return false;
+  _tdPax = n;
+  _tkFixedPaxPopup(n);
+  return true;
+}
+window._tkFixedPax = _tkFixedPax;
 function _tdStepPax(cur, delta){
   // 허용 목록이 있으면 그 안에서만 이동 (1→2→4), 없으면 null(기존 ±1 로직)
   if(_tdAllowedPax && _tdAllowedPax.length){
@@ -29653,6 +29687,7 @@ function updateBuyBar() {
 }
 
 function adjustPax(delta){
+  if (_tkFixedPaxBlock(currentTicket, delta)) { var _fn = document.getElementById('tdPaxNum'); if (_fn) _fn.textContent = _tdPax; return; }   // 🆕 2026-11-29 인원 고정 티켓
   var _sp = _tdStepPax(_tdPax, delta);   // 🆕 좌석 유형 제한 시 1→2→4 단위 이동
   // 🆕 잔여석 상한은 _tdApplyPax 가 건다 (_tdMaxPax 는 정원 상한)
   var _next = (_sp !== null) ? _sp : Math.max(_tdMinPax, Math.min(_tdMaxPax, _tdPax + delta));
@@ -29940,6 +29975,7 @@ function sheetCopyAddr() {
 function sheetAdjPax(delta) {
   var t = currentTicket;
   if (!t) return;
+  if (_tkFixedPaxBlock(t, delta)) { var _fs = document.getElementById('sheetPaxNum'); if (_fs) _fs.textContent = _tdPax; return; }   // 🆕 2026-11-29 인원 고정 티켓
   var min = t.minPax || 1;
   var max = parseInt(t.maxPax || t.totalPax || 0) || 99;   // 정원 상한
   var _sp = _tdStepPax(_tdPax, delta);   // 🆕 좌석 유형 제한 시 1→2→4 단위 이동
@@ -53410,7 +53446,7 @@ async function riSubmit(){
 //   그런데 지금은 어느 빌드가 떠 있는지 앱 안에서 알 방법이 없어, 매번
 //   시크릿창을 열어보고도 확신하지 못했다. 화면에 한 줄 박아둔다.
 //   ⚠ 웹은 빌드 단계가 없어(정적 배포) 자동 주입이 안 된다 — 바꿀 때 같이 올린다.
-var TAAM_WEB_BUILD = '2026.11.29-a';
+var TAAM_WEB_BUILD = '2026.11.29-b';
 
 async function openSentInvitesScreen(){
   if(_currentRole !== 'superadmin'){
@@ -69558,6 +69594,7 @@ window.pcalRefreshPay = pcalRefreshPay;
 function pcalAdjPax(delta){
   var t = currentTicket;
   if(!t) return;
+  if(_tkFixedPaxBlock(t, delta)){ var _fp = document.getElementById('pdPaxNum'); if(_fp) _fp.textContent = _tdPax; return; }   // 🆕 2026-11-29 인원 고정 티켓 — 「N인 전용석」 팝업
   var min = t.minPax || 1;
   var max = parseInt(t.maxPax || t.totalPax || 0) || 99;   // 정원 상한
   var sp = (typeof _tdStepPax === 'function') ? _tdStepPax(_tdPax, delta) : null;
