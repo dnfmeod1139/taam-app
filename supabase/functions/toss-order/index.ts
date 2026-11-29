@@ -327,9 +327,19 @@ async function handle(req: Request): Promise<Response> {
       }
     }
 
+    // ── ⑤-0 선납 카드 결제 티켓 (2026-11-29) ──
+    //   card_only 회차는 예치금을 쓰지 않는다 — 잔액을 0 으로 보고 티켓 금액 전액을 카드로 청구한다(deposit_used 0).
+    //   예치금 차감은 DB 가드(trg_taam_guard_ledger_card_only)도 막는다. 컬럼이 없는 DB 에서는 종전대로.
+    let cardOnly = false;
+    try {
+      const { data: coRow, error: coErr } = await admin.from('ticket_products')
+        .select('card_only').eq('id', ticketId).maybeSingle();
+      if (!coErr && coRow && (coRow as Record<string, unknown>).card_only === true) cardOnly = true;
+    } catch (_coe) { /* 컬럼 미설치 — 종전대로 */ }
+
     // ── ⑤ 부족분 ──
-    const balance = (Number(prof.membership_deposit_balance) || 0)
-      + (Number(prof.general_deposit_balance) || 0);
+    const balance = cardOnly ? 0 : ((Number(prof.membership_deposit_balance) || 0)
+      + (Number(prof.general_deposit_balance) || 0));
     const shortage = Math.max(0, total - balance);
 
     if (shortage <= 0) {
@@ -383,6 +393,7 @@ async function handle(req: Request): Promise<Response> {
         // 승인 후 이 홀드를 실제 구매로 전환한다
         hold_purchase_id: holdPurchaseId || null,
         deposit_used: Math.max(0, total - shortage),
+        ...(cardOnly ? { card_only: true } : {}),
         ...(fxMeta ? { fx: fxMeta } : {}),
         // 🆕 2026-11-21 (S1R3-SEC-02) 복귀 토큰의 해시 — toss-return 이 크롬의 결제 완료 화면이 보낸 토큰과 맞춘다
         ...(/^[0-9a-f]{32,64}$/.test(returnToken) ? { rt_hash: await sha256Hex(returnToken) } : {}),
