@@ -507,6 +507,17 @@ DB 값은 `'A'` 그대로고 **이름만** 「게스트 회원」이다. 값을 
   결제 팝업·대기 시트·상세를 닫고 홈 탭 → 그 회차 날짜 목록(`magOpenDay` · 못 그리면 달력) · 쥔 홀드가 있거나 어드민 화면이면 옮기지 않는다.
 - **카드 환불은 반자동 그대로 (2026-11-28 운영 결정).** 회원 취소 → 예치금 몫 자동 · 카드 몫은 「카드 환불 대기」 → 슈퍼어드민이 앱 「💳 토스 승인취소 실행」(상점관리자 불필요). 회원 취소 순간 자동 승인취소는 하지 않는다.
 
+### 선납 카드 결제 티켓 — 예치금을 쓰지 않고 카드로만 (2026-11-29 · `20261129_ticket_card_only.sql` · Edge `toss-order` · 빌드 `2026.11.29-a`)
+
+「티켓 업로드 때 체크박스 하나 — 체크된 티켓은 예치금 사용 못 하고 바로 카드 결제로 · 기존 티켓도 티켓 리스트 → 수정에서」.
+- 컬럼 `ticket_products.card_only`(기본 false) · 업로드·수정 폼 「결제 방식 · 선납 카드 결제 티켓」 스위치(`tuSetCardOnly` · `_tuCardOnly`) · 저장은 ovs_prices 처럼 **별도 update**(컬럼 없는 서버에서도 본 저장이 안 깨진다) · 파트너는 승인된 회차면 수정 큐로 · 티켓 리스트 「💳 카드 전용」 배지 · 업로드 확인창 줄.
+- 회원 결제(`openTdPayPopup`): 카드 전용이면 잔액과 상관없이 `after = −합계` → 카드 팝업(「카드 결제 전용 티켓입니다」 · 「티켓 금액 ₩ 을 카드로」 · 세 벌 `_tkCoL`) · 예치금 확인 팝업·`completePurchase` 예치금 길로 안 간다 · 결제 상세(`pcalRefreshPay`·`refreshSheetSummary`)는 예치금 줄 대신 「결제 방식 · 카드 결제 전용」(`_tkCardOnlyRowsHtml`).
+- 서버가 지킨다: **toss-order** 가 card_only 면 잔액을 0 으로 보고 전액 청구(`deposit_used` 0 · metadata `card_only`) · **`trg_taam_guard_ledger_card_only`**(deposit_transactions BEFORE INSERT) — card_only 회차의 회원 구매 예치금 차감(`ticket_purchase` 음수 · 회차는 metadata.ticket_id → 같은 구매 id 좌석 행)을 `CARD_ONLY_TICKET` 으로 거절(예치금 전액 확정 RPC 는 롤백 · 카드 섞인 옛 주문은 toss-confirm 이 deposit_short → 카드 자동 취소). 예외: 초대(invite_id · INV-) · 패키지(package_order · extra_data.pkg) · 운영 행 · 양수 줄 · SQL Editor `set local taam.card_only_bypass = '1'`.
+- 앱 받침: 서버가 예치금을 빼고 센 주문(옛 Edge)이면 결제창을 열지 않고 홀드 반납 · 「카드 전용 결제 준비 중」.
+- ⚠ 이번 판이 **안 다루는 것**: 초대(예치금 결제 · 예치금+카드)와 패키지는 카드 전용 회차여도 종전대로 예치금을 쓴다(어드민 채널 · 운영 판단) — 필요하면 따로.
+- 같은 날 예치금 충전 안내 계좌 교체: `DEPOSIT_BANK_INFO` = 카카오뱅크 3333-07-0014558 · 김우종(운영 요청 · 충전 안내·예치금 부족 안내 두 팝업이 같은 값을 쓴다).
+- 회귀: `bash sql/_test/t_card_only.sh`(17건) · 스크래치 `cardonly/co.js`(23건 — 폼·저장·로더·두 팝업·일반 회차 종전·결제 상세 세 언어·옛 서버 막음·계좌 두 팝업·복사).
+
 ### 결제 전 좌석 홀드는 「구매」가 아니다 — 캘린더·티켓 리스트에서 따로 보인다 (2026-11-12 · 리뷰 반영 11-13 · 빌드 `2026.11.13-a` · 앱 + 서버 가드 `20261113_ticket_hold_rest_pin.sql`)
 
 「미타니를 안가람 회원이 홀드했는데 결제가 안 됐는데도 캘린더에 구매한 사람처럼 이름이 떴고 매진이 됐다 — 풀고 나니 사라졌다. 구매가 끝난 건지 결제 전 홀드인지 캘린더든 어디서든 볼 수 있게」.
