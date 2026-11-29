@@ -9230,10 +9230,11 @@ async function slLoad(force){
       r.data.forEach(function(row){
         if (String(row.status || '') === 'cancelled') return;
         var k = String(row.ticket_product_id || ''); if (!k) return;
-        var a = agg[k] || (agg[k] = { used: 0, hold: 0, n1: 0, n2: 0, n4: 0, solo: 0 });
+        var a = agg[k] || (agg[k] = { used: 0, hold: 0, n: {}, solo: 0 });
         var pax = parseInt(row.party_size, 10) || 0;
         a.used += pax;
-        if (pax === 1) { a.n1++; a.solo++; } else if (pax === 2) a.n2++; else if (pax === 4) a.n4++;
+        a.n[pax] = (a.n[pax] || 0) + 1;   // 🔧 2026-11-29 인원별 판매 수(1~12인석)
+        if (pax === 1) a.solo++;
         if (String(row.status || '').toLowerCase() === 'hold' && /^PAY/.test(String(row.purchase_id || ''))) a.hold += pax;
       });
     } catch (e) { failed = true; _sl.err = String(e && e.message || e); }
@@ -9247,7 +9248,7 @@ async function slLoad(force){
   list.forEach(function(t){
     var cap = parseInt(t.totalPax || t.assignedPax, 10) || 0;
     if (cap <= 0) { noCap++; return; }
-    var a = agg[String(t.id)] || { used: 0, hold: 0, n1: 0, n2: 0, n4: 0, solo: 0 };
+    var a = agg[String(t.id)] || { used: 0, hold: 0, n: {}, solo: 0 };
     var man = (mrec && mrec.ok) ? (mrec.map[String(t.id)] || 0) : 0, manAmb = (mrec && mrec.ok) ? (mrec.amb[String(t.id)] || 0) : 0;
     var used = a.used + man;
     var remain = Math.max(0, cap - used);
@@ -9258,13 +9259,8 @@ async function slLoad(force){
       sizes = (typeof _tseAvailableSizes === 'function') ? _tseAvailableSizes(t, remain, a.solo) : null;
       if (sizes && sizes.length) detail = '예약 가능 ' + sizes.join('·') + '명';
       else if (remain > 0 && sizes) detail = '남은 자리로 팀을 받을 수 없음(자유석 규칙)';
-    } else if (sl && ((parseInt(sl.s1, 10) || 0) + (parseInt(sl.s2, 10) || 0) + (parseInt(sl.s4, 10) || 0)) > 0) {
-      var fx = [];
-      [[1, sl.s1, a.n1], [2, sl.s2, a.n2], [4, sl.s4, a.n4]].forEach(function(x){
-        var tot = parseInt(x[1], 10) || 0; if (tot <= 0) return;
-        fx.push(x[0] + '인석 ' + Math.max(0, tot - x[2]));
-      });
-      detail = fx.join(' · ');
+    } else if (sl && _tkSlotPairs(sl).length) {
+      detail = _tkSlotPairs(sl).map(function(x){ return x[0] + '인석 ' + Math.max(0, x[1] - (a.n[x[0]] || 0)); }).join(' · ');
     }
     rows.push({ t: t, id: String(t.id), y: v.y, m: v.m, d: v.d, key: v.y * 10000 + v.m * 100 + v.d, hm: hm, slot: _slSlot(hm),
                 rest: _slRestName(t), cap: cap, used: used, man: man, manAmb: manAmb, hold: a.hold, remain: remain, detail: detail,
@@ -17319,7 +17315,7 @@ window.closePromoCarousel = function(){
       <label class="rp-label">좌석 구성</label>
       <!-- 🆕 2026.07: 좌석 구성 방식 — 고정(1·2·4인석) / 자유(허용 인원 직접 선택) -->
       <div style="display:flex;gap:6px;margin-bottom:10px;">
-        <button type="button" id="tuSeatModeSlot" onclick="tuSetSeatMode('slot')" style="flex:1;padding:10px 0;border:1px solid #1a1a18;border-radius:10px;background:#1a1a18;color:#fff;font-family:inherit;font-size:12px;font-weight:700;cursor:pointer;">고정 구성 (1·2·4인석)</button>
+        <button type="button" id="tuSeatModeSlot" onclick="tuSetSeatMode('slot')" style="flex:1;padding:10px 0;border:1px solid #1a1a18;border-radius:10px;background:#1a1a18;color:#fff;font-family:inherit;font-size:12px;font-weight:700;cursor:pointer;">고정 구성 (1~12인석)</button>
         <button type="button" id="tuSeatModeFlex" onclick="tuSetSeatMode('flex')" style="flex:1;padding:10px 0;border:1px solid #e0ddd5;border-radius:10px;background:#fff;color:#8a8478;font-family:inherit;font-size:12px;font-weight:700;cursor:pointer;">자유 구성 (인원 풀)</button>
       </div>
       <!-- 자유 구성 패널 -->
@@ -17349,42 +17345,10 @@ window.closePromoCarousel = function(){
         <div id="tuFlexSummary" style="margin-top:12px;padding-top:10px;border-top:1px dashed #e0ddd5;font-size:11.5px;color:#8a8478;"></div>
       </div>
       <div class="tu-slot-section" id="tuSlotPanel">
-        <!-- 1인석 -->
-        <div class="tu-slot-row">
-          <div class="tu-slot-left">
-            <div class="tu-slot-name">1인석</div>
-            <div class="tu-slot-sub">1 SEAT</div>
-          </div>
-          <div class="tu-slot-stepper">
-            <button class="tu-slot-btn" onclick="tuSlotChange('s1',-1)">−</button>
-            <div class="tu-slot-count" id="tuSlot_s1">0</div>
-            <button class="tu-slot-btn" onclick="tuSlotChange('s1',1)">+</button>
-          </div>
-        </div>
-        <!-- 2인석 -->
-        <div class="tu-slot-row">
-          <div class="tu-slot-left">
-            <div class="tu-slot-name">2인석</div>
-            <div class="tu-slot-sub">2 SEATS</div>
-          </div>
-          <div class="tu-slot-stepper">
-            <button class="tu-slot-btn" onclick="tuSlotChange('s2',-1)">−</button>
-            <div class="tu-slot-count" id="tuSlot_s2">0</div>
-            <button class="tu-slot-btn" onclick="tuSlotChange('s2',1)">+</button>
-          </div>
-        </div>
-        <!-- 4인석 -->
-        <div class="tu-slot-row">
-          <div class="tu-slot-left">
-            <div class="tu-slot-name">4인석</div>
-            <div class="tu-slot-sub">4 SEATS</div>
-          </div>
-          <div class="tu-slot-stepper">
-            <button class="tu-slot-btn" onclick="tuSlotChange('s4',-1)">−</button>
-            <div class="tu-slot-count" id="tuSlot_s4">0</div>
-            <button class="tu-slot-btn" onclick="tuSlotChange('s4',1)">+</button>
-          </div>
-        </div>
+        <!-- 🔧 2026-11-29 고정 인원석 1~12인석 — 칩으로 인원석을 고르면 그 줄이 생긴다 (tuSlotRender) -->
+        <div style="font-size:12px;font-weight:700;color:#6b6b6b;">인원석 고르기 <span style="font-weight:400;color:#b5afa2;">(고른 인원으로만 구매 · 한 가지만 고르면 「N인 전용석」)</span></div>
+        <div id="tuSlotChips" style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 6px;"></div>
+        <div id="tuSlotRows"></div>
         <!-- 합계 -->
         <div class="tu-slot-summary">
           <div class="tu-slot-sum-label">배정 합계</div>
@@ -28368,6 +28332,15 @@ function initCarouselDrag(){
 var _tdMinPax=1, _tdMaxPax=12, _tdPax=1;   // 🔧 2026.08: 10 → 12 (카운터석 12석 매장 편입)
 // 🆕 2026.07: 좌석 유형(slots s1/s2/s4) 기반 허용 인원 — 2인석만 있는 티켓에 1인 판매되던 버그 차단
 var _tdAllowedPax = [];   // 예: [2] = 2인석만, [1,2,4], [] = slots 미설정(구버전 → min~max 자유)
+// 🆕 2026-11-29 고정 인원석 1~12인석 — slots 의 s1…s12 중 개수가 있는 것 [[인원, 개수], …] (자유 구성은 빈 배열)
+var TK_SLOT_MAX = 12;
+function _tkSlotPairs(sl){
+  var out = [];
+  if(!sl || typeof sl !== 'object' || sl.mode === 'flex') return out;
+  for(var n = 1; n <= TK_SLOT_MAX; n++){ var c = parseInt(sl['s' + n], 10) || 0; if(c > 0) out.push([n, c]); }
+  return out;
+}
+window._tkSlotPairs = _tkSlotPairs;
 function _tdCalcAllowedPax(t){
   var a = [];
   try {
@@ -28375,7 +28348,7 @@ function _tdCalcAllowedPax(t){
     if(t && t.slots && t.slots.mode === 'flex' && Array.isArray(t.slots.allowed) && t.slots.allowed.length){
       return t.slots.allowed.slice().sort(function(x,y){ return x - y; });
     }
-    [1,2,4].forEach(function(n){ if(t && t.slots && parseInt(t.slots['s'+n]) > 0) a.push(n); });
+    _tkSlotPairs(t && t.slots).forEach(function(x){ a.push(x[0]); });   // 🔧 2026-11-29 1·2·4 → 1~12인석
   } catch(_e){}
   return a;
 }
@@ -52270,7 +52243,7 @@ function uploadTicket(){
   }
   if(!_tuTicketGenre){showToast('⚠','선택 필요','티켓 장르를 선택해주세요');return;}
   var total=parseInt(document.getElementById('tuTotalPax').value||0);
-  var assigned = _tuSlots.s1*1 + _tuSlots.s2*2 + _tuSlots.s4*4;
+  var assigned = _tuSlotAssigned();
   if(total<=0){showToast('⚠','입력 필요','총 좌석 수를 입력해주세요');return;}
   if(_tuSeatMode === 'flex'){
     // 🆕 자유 구성: 허용 인원 필수 + 총 좌석 이내 인원만
@@ -52319,9 +52292,9 @@ function uploadTicket(){
     var _faMM = _tuFlexAllowed.filter(function(n){ return n <= total; });
     minP = _faMM[0] || 1; maxP = _faMM[_faMM.length-1] || total;
   } else {
-    if(_tuSlots.s4>0) maxP=4;
-    else if(_tuSlots.s2>0) maxP=2;
-    else maxP=1;
+    var _sp2 = _tkSlotPairs(_tuSlots);   // 🔧 2026-11-29 1~12인석
+    minP = _sp2.length ? _sp2[0][0] : 1;
+    maxP = _sp2.length ? _sp2[_sp2.length-1][0] : 1;
   }
 
   _pendingTicket={
@@ -52340,7 +52313,7 @@ function uploadTicket(){
           allowed:_tuFlexAllowed.filter(function(n){ return n <= total; }),
           solo:(_tuFlexAllowed.indexOf(1) >= 0 ? _tuFlexSolo : 0),
           strict:!!_tuFlexStrict }
-      : { s1:_tuSlots.s1, s2:_tuSlots.s2, s4:_tuSlots.s4 }),
+      : _tuSlotsForSave()),
     assignedPax:assigned,
     mealFee:meal,agencyFee:agency,wineMin:wine,
     overseasAgencyUsd:(function(){ var v=(document.getElementById('tuOverseasAgencyUsd')||{}).value||''; v=String(v).replace(/[^0-9]/g,''); return v ? parseInt(v,10) : null; })(),   // 🆕 해외 대행비 예외(USD)
@@ -52421,10 +52394,7 @@ function uploadTicket(){
     _pendingPkgLink = _pkPlan;
   }
 
-  var slotParts=[];
-  if(_tuSlots.s1>0) slotParts.push('1인석×'+_tuSlots.s1);
-  if(_tuSlots.s2>0) slotParts.push('2인석×'+_tuSlots.s2);
-  if(_tuSlots.s4>0) slotParts.push('4인석×'+_tuSlots.s4);
+  var slotParts=_tkSlotPairs(_tuSlots).map(function(x){ return x[0]+'인석×'+x[1]; });
   var slotLabel = slotParts.join(' / ')+'  ('+assigned+'석/'+total+'석)';
 
   var _tcpRows=[
@@ -53446,7 +53416,7 @@ async function riSubmit(){
 //   그런데 지금은 어느 빌드가 떠 있는지 앱 안에서 알 방법이 없어, 매번
 //   시크릿창을 열어보고도 확신하지 못했다. 화면에 한 줄 박아둔다.
 //   ⚠ 웹은 빌드 단계가 없어(정적 배포) 자동 주입이 안 된다 — 바꿀 때 같이 올린다.
-var TAAM_WEB_BUILD = '2026.11.29-b';
+var TAAM_WEB_BUILD = '2026.11.29-c';
 
 async function openSentInvitesScreen(){
   if(_currentRole !== 'superadmin'){
@@ -56476,10 +56446,7 @@ function renderTicketList(){
         slots += ' <span style="font-size:9px;font-weight:800;color:'+(_isStrict?'#5C0A14':'#8a6d3b')+';">'
               +  (_isStrict?'🧩엄격':'🌊완화') + '</span>';
       } else {
-        var sp=[];
-        if(t.slots.s1>0)sp.push('1인×'+t.slots.s1);
-        if(t.slots.s2>0)sp.push('2인×'+t.slots.s2);
-        if(t.slots.s4>0)sp.push('4인×'+t.slots.s4);
+        var sp=_tkSlotPairs(t.slots).map(function(x){ return x[0]+'인×'+x[1]; });
         if(sp.length)slots=' · '+sp.join(' ');
       }
     }
@@ -57333,11 +57300,9 @@ function tuEditTicket(id){
     tuSetSeatMode('slot');
   }
   if(t.slots && t.slots.mode !== 'flex'){
-    _tuSlots={s1:t.slots.s1||0,s2:t.slots.s2||0,s4:t.slots.s4||0};
-    ['s1','s2','s4'].forEach(function(k){
-      var el=document.getElementById('tuSlot_'+k);
-      if(el)el.textContent=_tuSlots[k];
-    });
+    _tuSlots={};
+    _tkSlotPairs(t.slots).forEach(function(x){ _tuSlots['s'+x[0]] = x[1]; });   // 🔧 2026-11-29 1~12인석
+    tuSlotRender();
     tuUpdateSlotSummary();
   }
 
@@ -58017,13 +57982,68 @@ function tuOpenTimeWheel() {
 }
 
 // ── 좌석 슬롯 ──
-var _tuSlots = { s1: 0, s2: 0, s4: 0 };
-var _tuSlotSeats = { s1: 1, s2: 2, s4: 4 }; // 슬롯별 좌석 수
+// 🔧 2026-11-29 고정 인원석 1~12인석 — { s1:개수, s3:개수, … } (개수가 있는 칸만 · 칩으로 고른 인원석이 줄로 보인다)
+var _tuSlots = {};
+var _tuSlotOn = {};   // 칩으로 고른 인원석(개수 0 이어도 줄을 보여 준다)
+function _tuSlotAssigned(){
+  var s = 0; for(var n = 1; n <= TK_SLOT_MAX; n++) s += (parseInt(_tuSlots['s'+n], 10) || 0) * n; return s;
+}
+// 저장 모양 — 옛 빌드가 읽는 s1·s2·s4 는 늘 두고(0 포함), 나머지는 개수가 있을 때만
+function _tuSlotsForSave(){
+  var o = { s1: parseInt(_tuSlots.s1,10)||0, s2: parseInt(_tuSlots.s2,10)||0, s4: parseInt(_tuSlots.s4,10)||0 };
+  for(var n = 1; n <= TK_SLOT_MAX; n++){ var c = parseInt(_tuSlots['s'+n], 10) || 0; if(c > 0) o['s'+n] = c; }
+  return o;
+}
+function tuSlotToggle(n){
+  var k = 's' + n;
+  if(_tuSlotOn[n] || (parseInt(_tuSlots[k],10)||0) > 0){
+    delete _tuSlotOn[n]; delete _tuSlots[k];
+  } else {
+    _tuSlotOn[n] = true;
+    var total = parseInt((document.getElementById('tuTotalPax')||{}).value || 0);
+    if(total > 0 && _tuSlotAssigned() + n > total){
+      _tuSlots[k] = 0;
+      tuShowSlotError('⚠️ 총 좌석 수 ' + total + '석이 모자라 ' + n + '인석을 넣지 못했어요. 총 좌석 수를 먼저 늘려 주세요.');
+    } else {
+      _tuSlots[k] = 1;
+    }
+  }
+  tuSlotRender();
+  tuUpdateSlotSummary();
+}
+window.tuSlotToggle = tuSlotToggle;
+function tuSlotRender(){
+  for(var m = 1; m <= TK_SLOT_MAX; m++){ if((parseInt(_tuSlots['s'+m],10)||0) > 0) _tuSlotOn[m] = true; }
+  var chips = document.getElementById('tuSlotChips');
+  if(chips){
+    var h = '';
+    for(var n = 1; n <= TK_SLOT_MAX; n++){
+      var on = !!_tuSlotOn[n];
+      h += '<button type="button" onclick="tuSlotToggle(' + n + ')" style="width:44px;padding:9px 0;border-radius:9px;font-family:inherit;font-size:12.5px;font-weight:800;cursor:pointer;'
+        + (on ? 'border:1px solid #1a1a18;background:#1a1a18;color:#fff;' : 'border:1px solid #e0ddd5;background:#fff;color:#b5afa2;')
+        + '">' + n + '</button>';
+    }
+    chips.innerHTML = h;
+  }
+  var rows = document.getElementById('tuSlotRows');
+  if(rows){
+    var r = '';
+    for(var k = 1; k <= TK_SLOT_MAX; k++){
+      if(!_tuSlotOn[k]) continue;
+      r += '<div class="tu-slot-row"><div class="tu-slot-left"><div class="tu-slot-name">' + k + '인석</div><div class="tu-slot-sub">' + k + (k === 1 ? ' SEAT' : ' SEATS') + '</div></div>'
+        + '<div class="tu-slot-stepper"><button type="button" class="tu-slot-btn" onclick="tuSlotChange(\'s' + k + '\',-1)">−</button>'
+        + '<div class="tu-slot-count" id="tuSlot_s' + k + '">' + (parseInt(_tuSlots['s'+k],10)||0) + '</div>'
+        + '<button type="button" class="tu-slot-btn" onclick="tuSlotChange(\'s' + k + '\',1)">+</button></div></div>';
+    }
+    rows.innerHTML = r || '<div style="font-size:12px;color:#b5afa2;padding:10px 0 4px;">위에서 인원석을 골라 주세요 (예: 3 → 3인석)</div>';
+  }
+}
+window.tuSlotRender = tuSlotRender;
 
 // ── 🆕 2026.07: 자유 구성(인원 풀) 모드 ──
 //   총 좌석에서 인원수만큼 자유 차감. 허용 인원(칩)으로만 구매 가능.
 //   1인은 팀 수 제한(solo) + '마지막 1석 1인 판매'(lastSingle) 옵션.
-var _tuSeatMode = 'slot';                    // 'slot'(고정 1·2·4인석) | 'flex'(자유)
+var _tuSeatMode = 'slot';                    // 'slot'(고정 1~12인석) | 'flex'(자유)
 var _tuFlexAllowed = [2,3,4,5,6,7,8];        // 허용 인원 (칩 선택)
 var _tuFlexSolo = 1;                         // 1인 허용 팀 수
 var _tuFlexStrict = true;                    // 🆕 true=엄격(조각 방지) / false=완화(자유+잔여1석 1인 개방)
@@ -58051,6 +58071,7 @@ function tuSetSeatMode(m){
   var sp = document.getElementById('tuSlotPanel'); if(sp) sp.style.display = (_tuSeatMode==='flex')?'none':'block';
   var er = document.getElementById('tuSlotError'); if(er && _tuSeatMode==='flex') er.textContent='';
   if(_tuSeatMode === 'flex') tuFlexRender();
+  else if(typeof tuSlotRender === 'function') tuSlotRender();   // 🆕 2026-11-29 1~12인석 칩
 }
 function tuFlexToggleChip(n){
   var i = _tuFlexAllowed.indexOf(n);
@@ -58109,25 +58130,25 @@ function tuFlexRender(){
 }
 
 function tuSlotChange(type, delta) {
-  var newVal = (_tuSlots[type] || 0) + delta;
+  var newVal = (parseInt(_tuSlots[type], 10) || 0) + delta;
   if (newVal < 0) return;
   var total = parseInt(document.getElementById('tuTotalPax').value || 0);
-  var currentAssigned = _tuSlots.s1 * 1 + _tuSlots.s2 * 2 + _tuSlots.s4 * 4;
-  var diff = (newVal - _tuSlots[type]) * _tuSlotSeats[type];
+  var currentAssigned = _tuSlotAssigned();
+  var diff = (newVal - (parseInt(_tuSlots[type], 10) || 0)) * (parseInt(String(type).slice(1), 10) || 0);
   // 총 좌석 입력된 경우: + 버튼 시 초과 불가
   if (total > 0 && delta > 0 && currentAssigned + diff > total) {
     tuShowSlotError('⚠️ 총 좌석 수 ' + total + '석을 초과해요. (' + (currentAssigned + diff) + '석 배정 중)');
     return;
   }
   _tuSlots[type] = newVal;
-  document.getElementById('tuSlot_' + type).textContent = newVal;
+  var _sce = document.getElementById('tuSlot_' + type); if (_sce) _sce.textContent = newVal;
   tuUpdateSlotSummary();
 }
 
 function tuUpdateSlotSummary() {
   if(typeof _tuSeatMode !== 'undefined' && _tuSeatMode === 'flex' && typeof tuFlexRender === 'function') tuFlexRender();   // 🆕 flex 요약 동기화
   var total = parseInt(document.getElementById('tuTotalPax').value || 0);
-  var assigned = _tuSlots.s1 * 1 + _tuSlots.s2 * 2 + _tuSlots.s4 * 4;
+  var assigned = _tuSlotAssigned();
   var sumVal = document.getElementById('tuSlotSumVal');
   var errEl = document.getElementById('tuSlotError');
   if (sumVal) {
@@ -58150,11 +58171,8 @@ function tuShowSlotError(msg) {
 }
 
 function tuResetSlots() {
-  _tuSlots = { s1: 0, s2: 0, s4: 0 };
-  ['s1','s2','s4'].forEach(function(k){
-    var el = document.getElementById('tuSlot_' + k);
-    if (el) el.textContent = '0';
-  });
+  _tuSlots = {}; _tuSlotOn = {};
+  tuSlotRender();
   var sumVal = document.getElementById('tuSlotSumVal');
   if (sumVal) { sumVal.textContent = '0석'; sumVal.className = 'tu-slot-sum-val'; }
   var errEl = document.getElementById('tuSlotError');
@@ -60695,9 +60713,7 @@ function renderTicketGenres() {
     // 🎫 인원 필터: 선택 인원을 수용할 수 있는 슬롯이 있는지 확인
     if (_tkPax && t.slots) {
       var maxCap = 0;
-      if (t.slots.s1 > 0) maxCap = Math.max(maxCap, 1);
-      if (t.slots.s2 > 0) maxCap = Math.max(maxCap, 2);
-      if (t.slots.s4 > 0) maxCap = Math.max(maxCap, 4);
+      _tkSlotPairs(t.slots).forEach(function(x){ maxCap = Math.max(maxCap, x[0]); });
       if (maxCap < _tkPax) return false;
     }
     return !!t.ticketGenre;
@@ -67274,10 +67290,7 @@ function _ticketCardHtml(t,r){
   // 인원 슬롯 표시
   var paxStr = '';
   if (t.slots) {
-    var paxArr = [];
-    if (t.slots.s1 > 0) paxArr.push('1');
-    if (t.slots.s2 > 0) paxArr.push('2');
-    if (t.slots.s4 > 0) paxArr.push('4');
+    var paxArr = _tkSlotPairs(t.slots).map(function(x){ return String(x[0]); });
     if (paxArr.length) {
       var _pxUnit = _cIsEn ? '' : (_cIsJa ? '名' : '명');
       paxStr = paxArr.join('·') + _pxUnit;
@@ -68145,7 +68158,7 @@ function _pcalPaxLabel(t){
     if(t.slots && t.slots.mode === 'flex' && Array.isArray(t.slots.allowed) && t.slots.allowed.length){
       a = t.slots.allowed.slice();
     } else if(t.slots){
-      [1,2,4].forEach(function(n){ if(parseInt(t.slots['s'+n], 10) > 0) a.push(n); });
+      _tkSlotPairs(t.slots).forEach(function(x){ a.push(x[0]); });   // 🔧 2026-11-29 1~12인석
     }
   } catch(e){}
   if(a.length){
@@ -68329,10 +68342,7 @@ function pcalOpenDay(y, m, d){
     if(r && (r.zoneEn || r.cityEn)) bits.push(_pcalEsc(r.zoneEn || r.cityEn));
     if(t.time) bits.push(_pcalEsc(t.time));
     if(t.slots){
-      var sp = [];
-      if(t.slots.s1 > 0) sp.push('1인×' + t.slots.s1);
-      if(t.slots.s2 > 0) sp.push('2인×' + t.slots.s2);
-      if(t.slots.s4 > 0) sp.push('4인×' + t.slots.s4);
+      var sp = _tkSlotPairs(t.slots).map(function(x){ return x[0] + '인×' + x[1]; });
       if(sp.length) bits.push(sp.join(' '));
     }
     if(t.ticketGenre) bits.push(_pcalEsc(_pcalGenreTx(t.ticketGenre)));
@@ -75948,7 +75958,7 @@ function renderPartnerTicketList() {
     // 🆕 2026-10-29(3차 리뷰) 수정 신청을 거두는 입구(종전엔 서버 RPC 만 있고 누를 곳이 없었다)
     if(t.pendingEdit && Object.keys(t.pendingEdit).length && t.status!=='pending') _acts += '<button class="rest-action-edit" style="background:#EAF1FF;color:#1F5BD6;" onclick="partnerCancelEditRequest(\''+t.id+'\')">신청 거두기</button>';
     var slots='';
-    if(t.slots){var sp=[];if(t.slots.s1>0)sp.push('1인×'+t.slots.s1);if(t.slots.s2>0)sp.push('2인×'+t.slots.s2);if(t.slots.s4>0)sp.push('4인×'+t.slots.s4);if(sp.length)slots=' · '+sp.join(' ');}
+    if(t.slots){var sp=_tkSlotPairs(t.slots).map(function(x){return x[0]+'인×'+x[1];});if(sp.length)slots=' · '+sp.join(' ');}
     return '<div class="rest-list-item">'
       +'<div class="rest-list-info">'
         +'<div class="rest-list-name"'+(isSold?' style="opacity:.4;"':'')+'>'+_raEsc(t.rest)+' <span style="font-family:var(--font-main);font-size:9px;color:'+(isSold?'#E53935':'#c8a96e')+';">'+(isSold?'SOLD OUT':t.type)+'</span>'+_wait+'</div>'
