@@ -44812,13 +44812,13 @@ function _tkbPaintLists(){
 }
 
 // ── ② 회원별 — 이용 제한 · 이 회원에게 숨긴 티켓 (#mhidPopup) ──
-var _mh = { uid: '', fixed: false, data: null, err: '', missing: false, busy: false, seq: 0, roundOpen: false, round: '', log: null, logOpen: false };
+var _mh = { uid: '', fixed: false, data: null, err: '', missing: false, busy: false, seq: 0, roundOpen: false, round: '', sel: {}, selOrder: [], log: null, logOpen: false };
 function mhidOpen(opts){
   opts = opts || {};
   if(!_thSuper()){ if(typeof showToast === 'function') showToast('🔒', '슈퍼어드민 전용', '이용 제한 · 숨긴 티켓은 슈퍼어드민만 다룹니다'); return; }
   var old = document.getElementById('mhidPopup'); if(old) old.remove();
   var uid = _thUuid(opts.uid);
-  _mh = { uid: uid, fixed: !!uid, data: null, err: '', missing: false, busy: false, seq: (_mh.seq || 0) + 1, roundOpen: false, round: '', log: null, logOpen: false };
+  _mh = { uid: uid, fixed: !!uid, data: null, err: '', missing: false, busy: false, seq: (_mh.seq || 0) + 1, roundOpen: false, round: '', sel: {}, selOrder: [], log: null, logOpen: false };
   _thPickerReset();
   var el = document.createElement('div');
   el.id = 'mhidPopup';
@@ -44990,10 +44990,11 @@ function _mhRender(){
   if(_mh.roundOpen){
     h += '<div class="th-box" id="mhRoundBox">'
       +  '<input type="search" id="mhRoundQ" class="th-inp" autocomplete="off" placeholder="매장 이름 · 날짜로 찾기" aria-label="티켓 찾기">'
+      +  '<div id="mhRoundSel" style="font-size:11px;color:#79736a;margin:6px 2px 2px;"></div>'
       +  '<div id="mhRoundRes" class="th-pk-res"></div>'
       +  '<input type="text" id="mhRoundNote" class="th-inp" maxlength="200" placeholder="메모 (선택 · 200자) — 회원에게 보이지 않습니다" style="margin-top:6px;">'
       +  '<div style="display:flex;gap:8px;margin-top:8px;">'
-      +    '<button type="button" id="mhRoundGo" data-mh-act="round-add" style="flex:2;padding:11px;background:#17150f;border:none;border-radius:10px;font-family:inherit;font-size:12.5px;font-weight:800;color:#fff;cursor:pointer;">이 티켓 숨기기</button>'
+      +    '<button type="button" id="mhRoundGo" data-mh-act="round-add" style="flex:2;padding:11px;background:#17150f;border:none;border-radius:10px;font-family:inherit;font-size:12.5px;font-weight:800;color:#fff;cursor:pointer;">선택한 티켓 숨기기</button>'
       +    '<button type="button" data-mh-act="round-cancel" style="flex:1;padding:11px;background:#fff;border:1.5px solid #e0ddd6;border-radius:10px;font-family:inherit;font-size:12.5px;font-weight:800;color:#79736a;cursor:pointer;">닫기</button>'
       +  '</div></div>';
   } else {
@@ -45035,14 +45036,28 @@ function _mhRoundPaint(){
   var res = document.getElementById('mhRoundRes'); if(!res) return;
   var q = (document.getElementById('mhRoundQ') || {}).value || '';
   var list = _mhRoundCands(q);
+  // 🆕 2026-12-04 여러 개 고르기 — 고른 수 · 「선택 해제」 · 버튼 글자
+  var n = (_mh.selOrder || []).length;
+  var sl = document.getElementById('mhRoundSel');
+  if(sl) sl.innerHTML = n ? ('<b style="color:#17150f;">' + n + '개 선택</b> · <span data-mh-act="round-clear" role="button" style="font-weight:800;text-decoration:underline;cursor:pointer;">선택 해제</span>')
+                          : '숨길 티켓을 눌러 고르세요 — 여러 개 고를 수 있습니다';
+  var go = document.getElementById('mhRoundGo');
+  if(go && !_mh.busy) go.textContent = n ? ('선택한 ' + n + '개 숨기기') : '선택한 티켓 숨기기';
   if(!list.length){ res.innerHTML = '<div class="th-note">맞는 티켓이 없습니다</div>'; return; }
   res.innerHTML = list.map(function(x){
-    var on = String(_mh.round) === String(x.t.id);
-    return '<div class="th-pk-row' + (x.blocked ? ' off' : '') + '" data-mh-act="round-pick" data-tid="' + _escHtml(String(x.t.id)) + '" role="button" style="' + (on ? 'background:#17150f;color:#faf8f3;border-radius:8px;' : '') + '">'
-      + _escHtml(x.label)
+    var on = !!(_mh.sel || {})[String(x.t.id)];
+    return '<div class="th-pk-row' + (x.blocked ? ' off' : '') + '" data-mh-act="round-pick" data-tid="' + _escHtml(String(x.t.id)) + '" role="checkbox" aria-checked="' + (on ? 'true' : 'false') + '" style="display:flex;gap:8px;align-items:flex-start;' + (on ? 'background:#17150f;color:#faf8f3;border-radius:8px;' : '') + '">'
+      + '<span aria-hidden="true" style="flex:none;width:16px;height:16px;margin-top:2px;border:1.5px solid ' + (on ? '#faf8f3' : '#c9c2b6') + ';border-radius:4px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;line-height:1;">' + (on ? '✓' : '') + '</span>'
+      + '<span style="flex:1;min-width:0;">' + _escHtml(x.label)
       + (x.t.status === 'soldout' ? ' <span class="th-tag">매진</span>' : '') + (x.t.status === 'hidden' ? ' <span class="th-tag">숨김(연계 대기)</span>' : '')
-      + (x.blocked ? ' <span class="th-tag red">이미 차단</span>' : '') + (x.allowed ? ' <span class="th-tag">이 회원 전용</span>' : '') + '</div>';
+      + (x.blocked ? ' <span class="th-tag red">이미 차단</span>' : '') + (x.allowed ? ' <span class="th-tag">이 회원 전용</span>' : '') + '</span></div>';
   }).join('');
+}
+function _mhSelToggle(tid){
+  if(!tid) return;
+  _mh.sel = _mh.sel || {}; _mh.selOrder = _mh.selOrder || [];
+  if(_mh.sel[tid]){ delete _mh.sel[tid]; _mh.selOrder = _mh.selOrder.filter(function(x){ return x !== tid; }); }
+  else { if(_mh.selOrder.length >= 50){ showToast('⚠', '한 번에 50개까지', '나눠서 숨겨 주세요'); return; } _mh.sel[tid] = 1; _mh.selOrder.push(tid); }
 }
 function _mhLogHtml(){
   if(_mh.log === null) return '<div class="th-note">불러오는 중…</div>';
@@ -45083,7 +45098,7 @@ function _mhClick(ev){
   var tg = (ev.target && ev.target.closest) ? ev.target.closest('[data-mh-act]') : null;
   if(!tg) return;
   var act = tg.getAttribute('data-mh-act');
-  if(act === 'change'){ _mh.uid = ''; _mh.fixed = false; _mh.data = null; _mh.err = ''; _mh.missing = false; _mh.seq++; _mhRender(); return; }
+  if(act === 'change'){ _mh.uid = ''; _mh.fixed = false; _mh.roundOpen = false; _mh.sel = {}; _mh.selOrder = []; _mh.data = null; _mh.err = ''; _mh.missing = false; _mh.seq++; _mhRender(); return; }
   if(act === 'chip'){
     var inp = document.getElementById('mhUntil'); if(!inp) return;
     var v = parseInt(tg.getAttribute('data-v'), 10) || 0;
@@ -45093,9 +45108,11 @@ function _mhClick(ev){
   if(act === 'ban-save'){ mhBanSave(); return; }
   if(act === 'ban-clear'){ mhBanClear(); return; }
   if(act === 'list-rm'){ mhListRemove(tg.getAttribute('data-tid')); return; }
-  if(act === 'round-open'){ _mh.roundOpen = true; _mh.round = ''; _mhRender(); var q = document.getElementById('mhRoundQ'); if(q){ try { q.focus(); } catch(_f){} } return; }
-  if(act === 'round-cancel'){ _mh.roundOpen = false; _mh.round = ''; _mhRender(); return; }
-  if(act === 'round-pick'){ _mh.round = String(tg.getAttribute('data-tid') || ''); _mhRoundPaint(); return; }
+  if(act === 'round-open'){ _mh.roundOpen = true; _mh.round = ''; _mh.sel = {}; _mh.selOrder = []; _mhRender(); var q = document.getElementById('mhRoundQ'); if(q){ try { q.focus(); } catch(_f){} } return; }
+  if(act === 'round-cancel'){ _mh.roundOpen = false; _mh.round = ''; _mh.sel = {}; _mh.selOrder = []; _mhRender(); return; }
+  // 🆕 2026-12-04 여러 개 고르기 — 누를 때마다 켜고 끈다(찾기 글자를 바꿔도 고른 것은 남는다)
+  if(act === 'round-pick'){ if(_mh.busy) return; _mhSelToggle(String(tg.getAttribute('data-tid') || '')); _mhRoundPaint(); return; }
+  if(act === 'round-clear'){ if(_mh.busy) return; _mh.sel = {}; _mh.selOrder = []; _mhRoundPaint(); return; }
   if(act === 'round-add'){ mhRoundAdd(); return; }
   if(act === 'log'){
     _mh.logOpen = !_mh.logOpen;
@@ -45246,59 +45263,91 @@ async function mhListRemove(tid){
   } catch(e){ showToast('⚠', '저장 실패', _thAdminErr(e)); }
   finally { _mh.busy = false; }
 }
+// 🆕 2026-12-04 여러 개 한 번에 숨기기(운영 요청). 회차마다 종전 규칙 그대로 —
+//   ① 저장 직전 그 회차 명단을 새로 읽는다(못 읽으면 아무것도 저장하지 않는다 · 지워진 회차는 빼고 알린다)
+//   ② 이미 차단 + 메모 없음/같은 메모 → 건너뜀(운영 메모를 빈 값으로 지우지 않는다) · 메모가 다르면 메모만 바꾼다
+//   ③ 이 회원이 「전용」 명단이면 차단으로 옮긴다 — 마지막 전용 회원이면 경고(전용 명단이 없어져 모든 회원에게 열린다)
+//   한 번 묻고 회차마다 서버 RPC(taam_ticket_access_set) — 실패한 것은 고른 채 남긴다.
 async function mhRoundAdd(){
   if(_mh.busy || !_mh.uid) return;
-  var tid = String(_mh.round || '');
-  if(!tid){ showToast('⚠', '티켓 선택', '숨길 티켓을 목록에서 고르세요'); return; }
+  var ids = (_mh.selOrder || []).slice();
+  if(!ids.length){ showToast('⚠', '티켓 선택', '숨길 티켓을 목록에서 고르세요'); return; }
+  var uid = _mh.uid;
   var note = ((document.getElementById('mhRoundNote') || {}).value || '').trim();
   if(note.length > 200){ showToast('⚠', '메모가 깁니다', '메모는 200자까지입니다'); return; }
-  var t = (window.ticketDB || []).filter(function(k){ return String(k.id) === tid; })[0];
-  var label = t ? _mhRoundLabel({ ticket_id: tid }) : ('회차 ' + tid);
-  // 🆕 2026-11-21 수정 2차 — 그 회원이 이 회차의 전용 회원이면 차단으로 옮기는 것이다. 마지막 전용 회원이면 전용 명단이 없어져 회차가 모든 회원에게 열린다 — 미리 말한다
-  _mh.busy = true;
-  var fl = await _thFreshList(tid);
-  _mh.busy = false;
-  // 🆕 2026-11-21 수정 4차 — 다시 읽기에 실패하면 멈춘다(공개 대상 모달과 같다). 팝업을 연 때의 명단으로 정하면
-  //   ① 그 사이 풀린 차단을 「이미 차단」이라며 보내지 않아 차단 요청이 사라졌고(수정 3차가 만든 길)
-  //   ② 그 사이 다른 어드민이 메모와 함께 건 차단을 「없음」으로 보고 빈 메모로 보내 그 운영 메모를 지웠다.
-  // 🆕 2026-11-21 수정 5차 — 그 사이 지워진 회차(이 기기 목록에만 남음)는 다시 해도 안 된다 — 그렇게 말하고 목록을 새로 읽는다
-  if(!fl.ok && fl.gone){
-    showToast('⚠', '저장 실패', _thAdminErr({ message: 'TICKET_NOT_FOUND' }));
-    _mh.round = '';
-    try { if(typeof _tkSyncFromServer === 'function') await _tkSyncFromServer(true); } catch(_sy){}
-    _mhRender();
-    return;
-  }
-  if(!fl.ok){ showToast('⚠', '명단을 다시 읽지 못했습니다', '잠시 후 다시 시도하세요'); return; }
-  var cur = fl.type(_mh.uid);
-  var extra = '';
-  if(cur === 'block'){
-    // 🆕 2026-11-21 수정 3차 — 이미 차단된 회차를 다시 고르면: 메모가 비어 있으면 아무것도 보내지 않는다(종전엔 빈 메모로 저장해 운영 메모가 말없이 지워졌다).
-    //   메모를 적었으면 지금 메모를 보여 주고 바꿀지 묻는다.
-    if(!note){ showToast('ⓘ', '이미 차단 명단에 있습니다', label); return; }
-    var curNote = fl.note(_mh.uid);
-    if(curNote === note){ showToast('ⓘ', '이미 차단 명단에 있습니다', label + ' · 같은 메모'); return; }
-    extra = '\n\n이미 「차단」 명단에 있습니다 — 메모만 바꿉니다.\n지금 메모: ' + (curNote || '(없음)') + '\n새 메모: ' + note;
-  }
-  else if(cur === 'allow') extra = '\n\n이 회원은 지금 이 티켓의 「전용」 명단에 있습니다 — 전용에서 빼고 차단으로 옮깁니다.'
-    + (fl.allow.length <= 1 ? '\n' + _TH_LAST_ALLOW.replace('빼면', '옮기면') : '');
-  if(!confirm(_mhName() + ' 님에게 이 티켓을 숨깁니다(차단).\n\n' + label + extra + '\n\n회원에게 알림은 가지 않습니다.')) return;
-  _mh.busy = true;
-  var g = document.getElementById('mhRoundGo'); if(g){ g.disabled = true; g.textContent = '저장 중…'; }
+  var labelOf = function(tid){ var t = (window.ticketDB || []).filter(function(k){ return String(k.id) === tid; })[0]; return t ? _mhRoundLabel({ ticket_id: tid }) : ('회차 ' + tid); };
+  var setBtn = function(txt, dis){ var g = document.getElementById('mhRoundGo'); if(g){ g.disabled = !!dis; if(txt) g.textContent = txt; } };
+  var plan = [], gone = [], same = [], readFail = false;
+  _mh.busy = true; setBtn('확인 중…', true);
   try {
-    var d = await _mhAccessSet(tid, 'block', note);
-    if(d){
-      var wn = Array.isArray(d.warn) ? d.warn : [], msg = [label];
-      if(d.prev === 'allow') msg.push('전용 명단에서 옮겼습니다');
-      if(d.prev === 'block') msg.push(d.changed === false ? '이미 차단돼 있습니다(바뀐 것 없음)' : '메모를 바꿨습니다');
-      if(wn.indexOf('manager') >= 0) msg.push('이 매장 어드민이라 영향을 받지 않습니다');
-      if(wn.indexOf('package') >= 0) msg.push('연계 패키지 전체가 숨겨집니다');
-      showToast('✓', d.prev === 'block' ? '차단 명단' : '티켓을 숨겼습니다', msg.join(' · '));
-      _mh.roundOpen = false; _mh.round = '';
-      _thAdminChanged(); await _mhLoad();
+    for(var i = 0; i < ids.length; i++){
+      var tid = ids[i];
+      var fl = await _thFreshList(tid);
+      if(_mh.uid !== uid) return;
+      if(!fl.ok && fl.gone){ gone.push(tid); continue; }
+      if(!fl.ok){ readFail = true; break; }
+      var cur = fl.type(uid);
+      if(cur === 'block'){
+        var curNote = fl.note(uid);
+        if(!note || curNote === note){ same.push(tid); continue; }
+        plan.push({ tid: tid, kind: 'memo', cur: curNote });
+      } else if(cur === 'allow') plan.push({ tid: tid, kind: 'move', last: fl.allow.length <= 1 });
+      else plan.push({ tid: tid, kind: 'new' });
     }
-  } catch(e){ showToast('⚠', '저장 실패', _thAdminErr(e)); }
-  finally { _mh.busy = false; var g2 = document.getElementById('mhRoundGo'); if(g2){ g2.disabled = false; g2.textContent = '이 티켓 숨기기'; } }
+  } finally { _mh.busy = false; setBtn('', false); _mhRoundPaint(); }
+  if(readFail){ showToast('⚠', '명단을 다시 읽지 못했습니다', '잠시 후 다시 시도하세요 — 아무것도 저장하지 않았습니다'); return; }
+  var drop = function(list){ list.forEach(function(tid){ delete _mh.sel[tid]; }); _mh.selOrder = _mh.selOrder.filter(function(x){ return !!_mh.sel[x]; }); };
+  if(gone.length){ drop(gone); try { if(typeof _tkSyncFromServer === 'function') await _tkSyncFromServer(true); } catch(_sy){} }
+  if(same.length) drop(same);
+  if(!plan.length){
+    var why = [];
+    if(same.length) why.push('이미 차단 ' + same.length + '개');
+    if(gone.length) why.push('지워진 회차 ' + gone.length + '개');
+    showToast('ⓘ', '새로 숨길 티켓이 없습니다', why.join(' · '));
+    _mhRender(); return;
+  }
+  var lines = plan.slice(0, 12).map(function(x){ return '· ' + labelOf(x.tid) + (x.kind === 'move' ? ' — 전용 → 차단' : (x.kind === 'memo' ? ' — 이미 차단 · 메모만 바꿈' : '')); });
+  if(plan.length > 12) lines.push('· 외 ' + (plan.length - 12) + '개');
+  var extra = '';
+  var lastAllow = plan.filter(function(x){ return x.kind === 'move' && x.last; });
+  if(plan.some(function(x){ return x.kind === 'move'; })) extra += '\n\n「전용 → 차단」: 이 회원을 그 티켓의 전용 명단에서 빼고 차단으로 옮깁니다.';
+  if(lastAllow.length) extra += '\n' + _TH_LAST_ALLOW.replace('빼면', '옮기면') + '\n(해당: ' + lastAllow.map(function(x){ return labelOf(x.tid); }).join(', ') + ')';
+  if(plan.some(function(x){ return x.kind === 'memo'; })) extra += '\n\n「메모만 바꿈」의 새 메모: ' + note;
+  if(same.length) extra += '\n\n이미 차단된 ' + same.length + '개는 건너뜁니다.';
+  if(gone.length) extra += '\n지워진 회차 ' + gone.length + '개는 뺐습니다.';
+  if(!confirm(_mhName() + ' 님에게 티켓 ' + plan.length + '개를 숨깁니다(차단).\n\n' + lines.join('\n') + extra + '\n\n회원에게 알림은 가지 않습니다.')) { _mhRoundPaint(); return; }
+  var okN = 0, fails = [], pkg = false, mgr = false;
+  _mh.busy = true;
+  try {
+    for(var j = 0; j < plan.length; j++){
+      setBtn('저장 중… ' + (j + 1) + '/' + plan.length, true);
+      var r;
+      try { r = await window.sb.rpc('taam_ticket_access_set', { p_ticket_id: String(plan[j].tid), p_user: uid, p_type: 'block', p_note: note || null }); } catch(e){ r = { error: e }; }
+      if(r && !r.error && r.data && r.data.ok === true){
+        okN++; delete _mh.sel[plan[j].tid];
+        var wn = Array.isArray(r.data.warn) ? r.data.warn : [];
+        if(wn.indexOf('package') >= 0) pkg = true;
+        if(wn.indexOf('manager') >= 0) mgr = true;
+      } else fails.push({ tid: plan[j].tid, err: _thAdminErr((r && r.error) || '응답이 올바르지 않습니다') });
+    }
+  } finally {
+    _mh.busy = false;
+    _mh.selOrder = (_mh.selOrder || []).filter(function(x){ return !!_mh.sel[x]; });
+    setBtn('', false);
+  }
+  var msg = [];
+  if(okN) msg.push(okN + '개 숨김');
+  if(same.length) msg.push('이미 차단 ' + same.length + '개 건너뜀');
+  if(pkg) msg.push('연계 패키지 전체가 숨겨집니다');
+  if(mgr) msg.push('이 매장 어드민이라 영향을 받지 않는 회차가 있습니다');
+  if(fails.length){
+    msg.push('실패 ' + fails.length + '개(고른 채 남김) — ' + labelOf(fails[0].tid) + ': ' + fails[0].err);
+    showToast('⚠', okN ? '일부만 숨겼습니다' : '저장 실패', msg.join(' · '));
+  } else {
+    showToast('✓', '티켓을 숨겼습니다', msg.join(' · '));
+    _mh.roundOpen = false; _mh.round = ''; _mh.sel = {}; _mh.selOrder = [];
+  }
+  if(okN){ _thAdminChanged(); await _mhLoad(); } else _mhRender();
 }
 window.mhidOpen = mhidOpen; window.mhidClose = mhidClose; window.mhBanSave = mhBanSave; window.mhBanClear = mhBanClear; window.mhListRemove = mhListRemove; window.mhRoundAdd = mhRoundAdd;
 window._thAdminChanged = _thAdminChanged; window._thAdminErr = _thAdminErr;
@@ -53416,7 +53465,7 @@ async function riSubmit(){
 //   그런데 지금은 어느 빌드가 떠 있는지 앱 안에서 알 방법이 없어, 매번
 //   시크릿창을 열어보고도 확신하지 못했다. 화면에 한 줄 박아둔다.
 //   ⚠ 웹은 빌드 단계가 없어(정적 배포) 자동 주입이 안 된다 — 바꿀 때 같이 올린다.
-var TAAM_WEB_BUILD = '2026.11.29-c';
+var TAAM_WEB_BUILD = '2026.12.04-a';
 
 async function openSentInvitesScreen(){
   if(_currentRole !== 'superadmin'){
